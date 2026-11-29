@@ -6,6 +6,8 @@ from pathlib import Path
 from dotenv import load_dotenv
 from openai import OpenAI
 
+from app.core.config import llm_chat_extras
+
 
 ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(ROOT / ".env")
@@ -181,8 +183,9 @@ def _complete(prompt: str) -> str | None:
     response = client.chat.completions.create(
         model=MODEL,
         messages=[{"role": "user", "content": prompt}],
-        max_tokens=1200,
-        reasoning_effort="low",
+        # OpenAI's gpt-6-luna only accepts max_completion_tokens; AICredits accepts it too.
+        max_completion_tokens=1200,
+        **llm_chat_extras(MODEL),
     )
 
     content = response.choices[0].message.content
