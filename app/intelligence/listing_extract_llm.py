@@ -39,7 +39,7 @@ Reply with ONE JSON object and nothing else:
 
 
 def listing_extract(page: dict) -> dict | None:
-    images = "\n".join(page.get("images", [])[:120])
+    images = "\n".join(page.get("images", [])[:150])
     prompt = PROMPT.format(
         url=page.get("url", ""),
         title=page.get("title", ""),
