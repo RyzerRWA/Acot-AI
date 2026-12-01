@@ -11,8 +11,8 @@ from urllib.parse import urlparse
 from playwright.async_api import async_playwright
 
 KEYWORDS = re.compile(r"price|bedroom|bathroom|sqft|size|area|amenit|developer|latitude|lng|lon\b|floor.?plan|photo|image|community|location", re.I)
-IMAGE_URL = re.compile(r"https:(?:\\?/){2}[^\"'\s<>]+?\.(?:jpe?g|png|webp)(?:\?[^\"'\s<>]*)?", re.I)
-NOT_PHOTO = re.compile(r"\.svg|logo|icon|avatar|sprite|placeholder|flag", re.I)
+IMAGE_URL = re.compile(r"https?:(?:\\?/){2}[^\"'\s<>\\]+?\.(?:jpe?g|png|webp)(?:\?[^\"'\s<>\\]*)?", re.I)
+NOT_PHOTO = re.compile(r"\.svg(?:$|\?)|(?:^|[/_.-])(logo|icon|favicon|avatar|sprite|placeholder|flag|badge|spinner|loader)(?:[/_.-]|$)", re.I)
 
 
 class PageCaptureError(RuntimeError):
@@ -88,8 +88,10 @@ async def capture(url: str, timeout_ms: int = 45_000) -> dict:
                 await page.wait_for_timeout(3_000)
             if len(await page.inner_text("body")) <= 500 or re.search(r"security check|request blocked|access denied|incapsula|captcha", await page.title() + (await page.inner_text("body"))[:500], re.I):
                 raise PageCaptureError("This site blocks automatic reading, so ACOT can't import from it. Fill the form by hand.")
-            # Galleries and price widgets often load on scroll.
-            await page.mouse.wheel(0, 4000)
+            # Galleries, lazy-loaded images and price widgets often load on scroll.
+            for y in (1200, 2600, 4200):
+                await page.mouse.wheel(0, y)
+                await page.wait_for_timeout(400)
             try:
                 await page.wait_for_load_state("networkidle", timeout=8_000)
             except Exception:
@@ -103,10 +105,51 @@ async def capture(url: str, timeout_ms: int = 45_000) -> dict:
                 }"""
             )
             meta = await page.evaluate(
-                """() => Object.fromEntries([...document.querySelectorAll('meta[property^="og:"], meta[name="description"]')]
+                """() => Object.fromEntries([...document.querySelectorAll('meta[property^="og:"], meta[name="description"], meta[name="twitter:image"]')]
                     .map(m => [m.getAttribute('property') || m.getAttribute('name'), (m.content || '').slice(0, 500)]))"""
             )
-            img_tags = await page.evaluate("() => [...document.images].map(i => i.currentSrc || i.src)")
+            img_tags = await page.evaluate(
+                """() => {
+                  const out = [];
+                  const abs = (raw) => {
+                    if (!raw || raw.startsWith('data:')) return '';
+                    try { return new URL(raw.trim(), location.href).href; } catch { return ''; }
+                  };
+                  const bestSrcset = (ss) => {
+                    if (!ss) return '';
+                    const parts = ss.split(',').map(s => s.trim()).filter(Boolean);
+                    let best = '';
+                    let bestW = -1;
+                    for (const part of parts) {
+                      const [u, desc] = part.split(/\\s+/);
+                      const w = desc && desc.endsWith('w') ? parseInt(desc, 10) : 0;
+                      if (w >= bestW) { bestW = w; best = u; }
+                    }
+                    return abs(best || parts[parts.length - 1]?.split(/\\s+/)[0] || '');
+                  };
+                  for (const img of document.images) {
+                    for (const attr of ['currentSrc', 'src']) {
+                      const u = abs(img[attr]);
+                      if (u) out.push(u);
+                    }
+                    for (const attr of ['data-src', 'data-lazy-src', 'data-original', 'data-url']) {
+                      const u = abs(img.getAttribute(attr));
+                      if (u) out.push(u);
+                    }
+                    const ss = bestSrcset(img.getAttribute('srcset') || img.getAttribute('data-srcset'));
+                    if (ss) out.push(ss);
+                  }
+                  for (const s of document.querySelectorAll('picture source')) {
+                    const ss = bestSrcset(s.getAttribute('srcset') || s.getAttribute('data-srcset'));
+                    if (ss) out.push(ss);
+                  }
+                  for (const el of document.querySelectorAll('[style*="background-image"]')) {
+                    const m = (el.getAttribute('style') || '').match(/url\\(["']?([^"')]+)["']?\\)/i);
+                    if (m) { const u = abs(m[1]); if (u) out.push(u); }
+                  }
+                  return out;
+                }"""
+            )
             title = await page.title()
             text = await page.inner_text("body")
         finally:
@@ -118,11 +161,23 @@ async def capture(url: str, timeout_ms: int = 45_000) -> dict:
     # Most useful first: schema.org data, then the site's own API answers, then app state embedded in the page.
     data = "\n".join(ld + api + state)
 
-    found = [meta.get("og:image", ""), *img_tags, *images, *(m.replace("\\/", "/") for m in IMAGE_URL.findall(data))]
+    raw_found = [
+        meta.get("og:image:secure_url", ""),
+        meta.get("og:image", ""),
+        meta.get("twitter:image", ""),
+        *img_tags,
+        *images,
+        *(m.replace("\\/", "/") for m in IMAGE_URL.findall(data)),
+    ]
     seen: dict[str, None] = {}
-    for u in found:
-        if u and u.startswith("https:") and not NOT_PHOTO.search(u):
-            seen.setdefault(u, None)
+    for u in raw_found:
+        if not u:
+            continue
+        cleaned = u.replace("&amp;", "&").strip()
+        if cleaned.startswith("http://"):
+            cleaned = "https://" + cleaned[len("http://"):]
+        if cleaned.startswith("https://") and not NOT_PHOTO.search(cleaned):
+            seen.setdefault(cleaned, None)
 
     return {
         "url": url,
