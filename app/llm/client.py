@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import os
 import time
 from collections import OrderedDict
@@ -7,15 +8,14 @@ from threading import Lock
 
 from openai import AsyncOpenAI
 
-from app.core.config import AICREDITS_API_KEY, AICREDITS_BASE_URL, chat_model, llm_chat_extras
+from app.core.config import OPENAI_API_KEY, OPENAI_BASE_URL, chat_model, llm_chat_extras
 from app.subscription.token_usage import (
     add_tokens,
     get_tokens,
 )
 
-# Limits concurrent in-flight LLM calls to AICredits. The provider's
-# concurrency cap is ~5, so anything above that risks HTTP 429s.
-_LLM_CONCURRENCY = int(os.getenv("AICREDITS_MAX_CONCURRENCY", "10"))
+# Limits concurrent in-flight model calls.
+_LLM_CONCURRENCY = int(os.getenv("OPENAI_MAX_CONCURRENCY", "10"))
 _llm_semaphore = asyncio.Semaphore(_LLM_CONCURRENCY)
 
 # How long a request may wait for a free LLM slot before we give
@@ -23,7 +23,7 @@ _llm_semaphore = asyncio.Semaphore(_LLM_CONCURRENCY)
 # as clients hanging until their own timeout (e.g. 120s).
 
 _LLM_QUEUE_TIMEOUT_SECONDS = float(
-    os.getenv("AICREDITS_QUEUE_TIMEOUT_SECONDS", "15")
+    os.getenv("OPENAI_QUEUE_TIMEOUT_SECONDS", "15")
 )
 
 # Whether a cached LLM response counts against the caller's usage quota.
@@ -42,24 +42,17 @@ class LLMQueueTimeoutError(RuntimeError):
     """No LLM slot freed up within the queue budget."""
 
 
-class AICreditsClient:
-    """
-    ACOT LLM client using AICredits and openai/gpt-6-luna.
-
-    AICredits is an OpenAI-compatible gateway:
-        https://api.aicredits.in/v1
-    """
+class OpenAIClient:
+    """ACOT chat client with bounded concurrency and response caching."""
 
     def __init__(self):
 
-        if not AICREDITS_API_KEY:
-            raise ValueError(
-                "AICREDITS_API_KEY is not configured."
-            )
+        if not OPENAI_API_KEY:
+            raise ValueError("OPENAI_API_KEY is not configured.")
 
         self.client = AsyncOpenAI(
-            base_url=AICREDITS_BASE_URL,
-            api_key=AICREDITS_API_KEY,
+            base_url=OPENAI_BASE_URL,
+            api_key=OPENAI_API_KEY,
         )
 
         self.model = chat_model()
@@ -71,7 +64,7 @@ class AICreditsClient:
         # Output token limit.
         self.max_output_tokens = int(
             os.getenv(
-                "AICREDITS_MAX_OUTPUT_TOKENS",
+                "OPENAI_MAX_OUTPUT_TOKENS",
                 "800",
             )
         )
@@ -245,6 +238,7 @@ class AICreditsClient:
         model: str,
         prompt: str,
         max_output_tokens=None,
+        response_format=None,
     ):
 
         response = await self.client.chat.completions.create(
@@ -262,6 +256,7 @@ class AICreditsClient:
                 else self.max_output_tokens
             ),
             temperature=0,  # same question, same answer
+            **({"response_format": response_format} if response_format else {}),
             **llm_chat_extras(model),
         )
 
@@ -286,19 +281,19 @@ class AICreditsClient:
 
         if not response:
             raise RuntimeError(
-                "AICredits returned an empty response."
+                "OpenAI returned an empty response."
             )
 
         if not response.choices:
             raise RuntimeError(
-                "AICredits returned no choices."
+                "OpenAI returned no choices."
             )
 
         message = response.choices[0].message
 
         if not message:
             raise RuntimeError(
-                "AICredits returned an empty message."
+                "OpenAI returned an empty message."
             )
 
         content = self._message_text(
@@ -307,7 +302,7 @@ class AICreditsClient:
 
         if not content:
             raise RuntimeError(
-                "AICredits returned no text content."
+                "OpenAI returned no text content."
             )
 
         return content.strip()
@@ -347,7 +342,7 @@ class AICreditsClient:
 
         if not stream:
             raise RuntimeError(
-                "AICredits returned an empty response."
+                "OpenAI returned an empty response."
             )
 
         async for chunk in stream:
@@ -479,7 +474,7 @@ class AICreditsClient:
             or "rate limit" in lowered
         ):
             return (
-                f"AICredits rate limit reached "
+                f"OpenAI rate limit reached "
                 f"for model '{model}': {message}"
             )
 
@@ -490,12 +485,12 @@ class AICreditsClient:
             or "unauthorized" in lowered
         ):
             return (
-                f"AICredits authentication/access "
+                f"OpenAI authentication/access "
                 f"error for model '{model}': {message}"
             )
 
         return (
-            f"AICredits generation failed on "
+            f"OpenAI generation failed on "
             f"model '{model}': {message}"
         )
 
@@ -507,6 +502,8 @@ class AICreditsClient:
         self,
         prompt: str,
         max_output_tokens=None,
+        *,
+        response_format=None,
     ):
 
         if not prompt:
@@ -517,7 +514,7 @@ class AICreditsClient:
         model = self.model
 
         cache_key = self._cache_key(
-            prompt,
+            prompt + (json.dumps(response_format, sort_keys=True) if response_format else ""),
             model,
         )
 
@@ -528,7 +525,7 @@ class AICreditsClient:
         if cached is not None:
 
             print(
-                f"AICredits cache hit: {model}"
+                f"OpenAI cache hit: {model}"
             )
 
             cached_text, cached_tokens = cached
@@ -565,7 +562,7 @@ class AICreditsClient:
                     ]
 
                     print(
-                        f"AICredits temporary "
+                        f"OpenAI temporary "
                         f"failure on {model}. "
                         f"Retrying in "
                         f"{delay:.1f}s "
@@ -585,6 +582,7 @@ class AICreditsClient:
                             max_output_tokens=(
                                 max_output_tokens
                             ),
+                            **({"response_format": response_format} if response_format else {}),
                         )
                     )
                 finally:
@@ -625,10 +623,16 @@ class AICreditsClient:
                 break
 
         raise RuntimeError(
-            "AICredits generation failed on "
+            "OpenAI generation failed on "
             f"model '{model}'. "
             f"Last error: {last_error}"
         ) from last_error
+
+    async def generate_structured(self, prompt: str, schema: dict) -> str:
+        return await self.generate(prompt, max_output_tokens=1200, response_format={
+            "type": "json_schema",
+            "json_schema": {"name": "acot_route", "strict": True, "schema": schema},
+        })
 
     # =========================================================
     # STREAM
@@ -666,7 +670,7 @@ class AICreditsClient:
         if cached is not None:
 
             print(
-                f"AICredits cache hit: {model}"
+                f"OpenAI cache hit: {model}"
             )
 
             cached_text, cached_tokens = cached
@@ -701,7 +705,7 @@ class AICreditsClient:
                     ]
 
                     print(
-                        f"AICredits temporary "
+                        f"OpenAI temporary "
                         f"failure on {model}. "
                         f"Retrying in "
                         f"{delay:.1f}s "
@@ -741,7 +745,7 @@ class AICreditsClient:
                 if not response:
 
                     raise RuntimeError(
-                        "AICredits returned no text content."
+                        "OpenAI returned no text content."
                     )
 
                 self._set_cached(
@@ -788,7 +792,7 @@ class AICreditsClient:
                 break
 
         raise RuntimeError(
-            "AICredits generation failed on "
+            "OpenAI generation failed on "
             f"model '{model}'. "
             f"Last error: {last_error}"
         ) from last_error

@@ -27,6 +27,7 @@ ALIASES = {
     "dip": "Dubai Investments Park",
     "bb": "Business Bay",
     "marina": "Dubai Marina",
+    "maritime city": "Dubai Maritime City",
     "downtown": "Downtown Dubai",
     "palm": "Palm Jumeirah",
     "dubai hills": "Dubai Hills Estate",

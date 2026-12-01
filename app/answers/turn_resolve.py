@@ -48,6 +48,31 @@ _ACTIONS = frozenset({
     "small_talk",
 })
 
+
+def _resolution_schema() -> dict:
+    properties = {
+        "action": {"type": "string", "enum": sorted(_ACTIONS)},
+        "subject": {"type": "string", "enum": ["shown_projects", "named_project", "area", "unspecified"]},
+    }
+    for field in ("goal", "place", "kind", "stat", "developer", "project", "clarify_ask"):
+        properties[field] = {"type": ["string", "null"]}
+    for field in ("beds", "budget_aed", "month", "year", "months"):
+        properties[field] = {"type": ["integer", "null"]}
+    for field in ("ready_only", "prefer_cheaper"):
+        properties[field] = {"type": "boolean"}
+    properties["confidence"] = {"type": "number"}
+    properties["attribute"] = {"type": ["string", "null"], "enum": [
+        "developer", "price", "handover", "bedrooms", "amenities", "status", "size", None,
+    ]}
+    return {"type": "object", "properties": properties,
+            "required": list(properties), "additionalProperties": False}
+
+
+def _shown_projects(memory) -> list[dict]:
+    return [dict(item) for item in (getattr(memory, "active_candidates", None) or [])
+            if isinstance(item, dict) and item.get("name")
+            and str(item.get("entity_type") or "project").lower() == "project"]
+
 _SALES_SIGNAL = re.compile(
     r"\b(?:sales?|sold|transactions?|deals?)\b",
     re.I,
@@ -187,7 +212,7 @@ def _parse_month_year(text: str) -> tuple[int | None, int | None]:
 
 # Strip sale/browse filler so leftover tokens like "AC3" can resolve as a place/project.
 _SALES_PLACE_FILLER = re.compile(
-    r"\b(?:show|me|tell|find|list|give|the|top|best|latest|recent|last|newest|"
+    r"\b(?:i|want|need|asked|asking|was|would|like|show|me|tell|find|list|give|the|top|best|latest|recent|last|newest|"
     r"recorded|please|can|you|could|what|are|is|any|all|how|many|"
     r"transactions?|transcations?|sales?|sold|details?|info|information|about|"
     r"for|in|at|of|dubai|apartments?|bedroom|bedrooms?|studio|studios?)\b",
@@ -370,6 +395,10 @@ def _clean_resolution(data: dict[str, Any], question: str) -> dict[str, Any]:
             "clarify_ask": clarify_ask,
             "source_question": question,
             "source": data.get("source") or "llm",
+            "subject": data.get("subject") or "unspecified",
+            "attribute": data.get("attribute") if data.get("attribute") in {
+                "developer", "price", "handover", "bedrooms", "amenities", "status", "size",
+            } else None,
             "route": data.get("route"),
             "stat": stat,
             "project": project,
@@ -595,7 +624,7 @@ def offline_resolve_turn(
     return None
 
 
-async def resolve_turn(
+async def _resolve_turn(
     question: str | None,
     conversation_memory=None,
     *,
@@ -605,12 +634,9 @@ async def resolve_turn(
 
     Returns None when understanding is too weak — caller falls through.
     """
-    try:
-        from app.retrieval.hybrid.question_text import repair_typed_question
-
-        text = repair_typed_question((question or "").strip())
-    except Exception:
-        text = (question or "").strip()
+    # Semantic routing must see what the user wrote. Fuzzy repair can change valid
+    # words (e.g. deals -> details) and therefore change the requested action.
+    text = (question or "").strip()
     if not text:
         return None
 
@@ -711,10 +737,14 @@ calendar month, so set month and year).
 Prior dialogue state (may be empty):
 {json.dumps(state, default=str)}
 
+Current displayed project references (use these for "these properties", "their", "those buildings"):
+{json.dumps([{k: p.get(k) for k in ('id', 'name', 'community')} for p in _shown_projects(conversation_memory)], default=str)}
+
 User message:
 {text}
 
 Return ONLY JSON with keys:
+- subject: shown_projects for the current displayed set, named_project for an explicitly named project, area for an area-wide request, otherwise unspecified
 - action: one of data_freshness, handovers, rent_stat, area_market, area_rank, top_projects, project_detail, guidance, search, project_count, sales_list, sales_count, sales_stat, developer_rank, attribute, recommend, agents, predict, general, clarify, small_talk
 - goal: family|budget|afford|invest|ready|compare|open_buy or null
 - place: Dubai community/area name or null (use canonical names like "Jumeirah Village Circle" for JVC when clear)
@@ -731,6 +761,10 @@ Return ONLY JSON with keys:
 - project: a specific project/building name the user named (e.g. "Hanover Square"), else null
 - months: lookback window in months when the user gave one ("last 12 months" = 12, "last year" = 12), else null
 - confidence: number from 0 to 1 (how sure you are of action+slots)
+- attribute: developer, price, handover, bedrooms, amenities, status, size, or null.
+  For a question about facts of the displayed projects, set action=attribute,
+  subject=shown_projects and the requested attribute, whatever wording is used.
+  For example, asking who built them requests developer; it does not ask why they were recommended.
 - clarify_ask: one short question for the user when action is clarify, else null
 
 Rules (meaning + state — never require exact wording):
@@ -770,6 +804,8 @@ Rules (meaning + state — never require exact wording):
 - sales volume / number of transactions → sales_count
 - how many sold / sale count → sales_count with place/beds/month/year when given
 - list/show recent sales → sales_list (need a place; clarify if none)
+- Recorded deals or transaction history of displayed properties → sales_list, subject shown_projects.
+  The displayed project references supply the subject. Do not request an area or repeat a project search.
 - Asking for the cheapest / lowest / highest / average / "least I'd pay" / "which one is cheapest"
   among a project, area, OR the projects already shown after a sales answer
   → sales_stat (NOT another sales_list). Set stat. Leave project null when comparing "which one / these".
@@ -798,7 +834,8 @@ Rules (meaning + state — never require exact wording):
 - Never invent places. Prefer one clear question over guessing.
 """
         try:
-            raw = await llm_generate(prompt)
+            structured = getattr(getattr(llm_generate, "__self__", None), "generate_structured", None)
+            raw = await structured(prompt, _resolution_schema()) if structured else await llm_generate(prompt)
             raw = (raw or "").strip()
             if raw.startswith("```"):
                 raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I).strip()
@@ -831,15 +868,71 @@ Rules (meaning + state — never require exact wording):
     return offline or llm_general
 
 
+async def resolve_turn(question, conversation_memory=None, *, llm_generate=None):
+    """Validate the routing decision against the original request and trusted session state."""
+    resolution = await _resolve_turn(question, conversation_memory, llm_generate=llm_generate)
+    if not resolution:
+        return None
+    resolution = dict(resolution)
+    resolution["source_question"] = question
+    text = question or ""
+    # Record requests must survive a model choosing search because the sentence mentions properties.
+    records = re.search(r"\b(?:transactions?|transcations?|sale history|sales history|recorded sales|(?:recent|latest|newest)\s+sales)\b", text, re.I)
+    aggregate = _SALES_STAT_SIGNAL.search(text) or re.search(r"\b(?:how many|count|volume)\b", text, re.I)
+    if records and not aggregate and resolution.get("action") in {"search", "project_detail", "attribute", "general", "clarify"}:
+        resolution["action"] = "sales_list"
+    references = re.search(r"\b(?:these|those|their|them|this\s+(?:properties|projects)|shown|displayed)\b", text, re.I)
+    if resolution.get("action") in {"sales_list", "sales_count"} and not references and not resolution.get("project"):
+        from app.answers.clarify import _citywide_dubai_ask
+        state = conversation_memory.get_dialogue_state() if conversation_memory and hasattr(conversation_memory, "get_dialogue_state") else {}
+        if _citywide_dubai_ask(text):
+            resolution.update(place="Dubai", subject="area", confidence=0.9, clarify_ask=None)
+        elif (records and not has_explicit_sales_place_token(text) and state.get("place")
+              and (state.get("action") in {"clarify", "sales_list", "sales_count"}
+                   or re.search(r"\b(?:asked|meant|wanted)\b", text, re.I))):
+            # A chosen area or a correction such as "I asked recent sales" refers
+            # to that market, not automatically to the cards from the wrong answer.
+            resolution.update(place=state["place"], subject="area", confidence=0.9, clarify_ask=None)
+    if resolution.get("action") == "sales_list" and (references or resolution.get("subject") == "shown_projects"):
+        from app.retrieval.propai_catalog import place_named
+
+        if not place_named(text) and not resolution.get("project"):
+            projects = _shown_projects(conversation_memory)
+            if projects:
+                resolution["subject"] = "shown_projects"
+                resolution["project_refs"] = projects
+            else:
+                resolution.update(action="clarify", confidence=0.4,
+                                  clarify_ask="Which projects would you like transaction details for?")
+    if resolution.get("action") == "search":
+        from app.retrieval.propai_catalog import exact_catalog_area
+
+        # An area named in this turn is stronger evidence than an inherited or
+        # model-suggested place. Require a complete area label so a multi-area
+        # request or a named building cannot be narrowed by a substring.
+        named = re.search(
+            r"\b(?:in|at|within)\s+(.+?)(?=\s+(?:under|below|up to|above|over|with|instead|please)\b|[?!;]|$)",
+            text, re.I,
+        )
+        area = exact_catalog_area(named[1].strip(" .,")) if named else None
+        if not area and resolution.get("place"):
+            area = exact_catalog_area(resolution["place"])
+        if area:
+            resolution["place"], resolution["catalog_place_level"] = area
+    return resolution
+
+
 def state_updates_from_resolution(resolution: dict[str, Any] | None) -> dict[str, Any]:
     """Dialogue-state fields to persist from a turn resolution."""
     if not resolution:
         return {}
     updates = {
         "action": resolution.get("action"),
+        "pending_action": resolution.get("pending_action"),
         "goal": resolution.get("goal"),
         "kind": resolution.get("kind"),
         "place": resolution.get("place"),
+        "catalog_place_level": resolution.get("catalog_place_level"),
         "beds": resolution.get("beds"),
         "budget_aed": resolution.get("budget_aed"),
         "month": resolution.get("month"),

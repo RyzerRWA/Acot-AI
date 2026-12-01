@@ -18,8 +18,10 @@ _SQL = {
     """,
     "raw": """
         select row_key,
-               payload->>'project_name_en' as name,
-               payload->>'area_name_label' as area,
+               coalesce(nullif(btrim(payload->>'project_name_en'), ''),
+                        nullif(btrim(payload->>'project_name_label'), '')) as name,
+               coalesce(nullif(btrim(payload->>'area_name_label'), ''),
+                        nullif(btrim(payload->>'area_name_prop-ai'), '')) as area,
                payload->>'developer_name' as developer,
                round((1 - (embedding <=> %s::vector))::numeric, 3) as score
         from propai_raw

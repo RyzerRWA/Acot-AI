@@ -906,6 +906,9 @@ def is_incomplete_home_browse(question: str | None) -> bool:
     text = (question or "").strip()
     if not text:
         return False
+    # A request for records about homes already shown must retain its action.
+    if re.search(r"\b(?:transactions?|transcations?|trancations?|transctions?|sales?|sold|sale history)\b", text, re.I):
+        return False
     if parse_budget_aed(text):
         return False
     place = extract_place(text)

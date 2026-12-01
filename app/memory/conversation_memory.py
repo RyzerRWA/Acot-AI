@@ -101,6 +101,7 @@ class ConversationMemory:
         self.last_user_question: Optional[str] = None
         self.last_standalone_question: Optional[str] = None
         self.pending_place_choice: Optional[str] = None
+        self.pending_project_choice: Optional[Dict[str, Any]] = None
 
         # Active task slots (place, beds, action…) — not sentence patterns.
         from app.memory.dialogue_state import empty_dialogue_state
@@ -1849,6 +1850,7 @@ Rules:
         self.last_user_question = None
         self.last_standalone_question = None
         self.pending_place_choice = None
+        self.pending_project_choice = None
         from app.memory.dialogue_state import empty_dialogue_state
 
         self.dialogue_state = empty_dialogue_state()

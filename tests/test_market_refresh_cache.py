@@ -1,4 +1,10 @@
 """The admin refresh box reuses its row counts instead of recounting full tables on every check."""
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
 import app.market_refresh as mr
 
 
@@ -19,3 +25,50 @@ def test_counts_expire_after_ttl(monkeypatch):
     monkeypatch.setattr(mr, "_data_cache", (mr.time.monotonic() - mr.DATA_TTL - 1, {"old": True}))
     assert mr._data() == {}
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("embedding_fails", [False, True])
+def test_refresh_backfills_after_sync_and_preserves_synced_data(monkeypatch, embedding_fails):
+    events = []
+
+    def execute(sql, params=None):
+        if sql.startswith("select job"):
+            return []
+        if sql.startswith("refresh materialized view"):
+            events.append(("view", sql.split(".")[-1]))
+        if sql.startswith("update public.propai_refresh_runs"):
+            events.append(("result", (params[0], params[3])))
+
+    def backfill():
+        events.append(("embeddings", None))
+        if embedding_fails:
+            raise RuntimeError("embedding model unavailable")
+        return 4
+
+    sync = SimpleNamespace(
+        state=lambda *_: (None, None, None, None, 0),
+        run=lambda job, _: events.append(("sync", job)),
+    )
+    conn = SimpleNamespace(execute=execute)
+    monkeypatch.setattr(mr, "_sync", lambda: sync)
+    monkeypatch.setattr(mr, "_count", lambda _: 10)
+    monkeypatch.setattr(mr, "_get_pool", lambda: SimpleNamespace(connection=lambda: nullcontext(conn)))
+    monkeypatch.setattr(mr.httpx, "Client", lambda **_: nullcontext(object()))
+    monkeypatch.setattr(mr, "_backfill_embeddings", backfill)
+    monkeypatch.setattr(mr, "_data_cache", None)
+    monkeypatch.setenv("PROPAI_API_KEY", "test")
+    lock = Mock()
+
+    mr._run("schedule", 1, lock)
+
+    assert events[:-1] == [
+        *(("sync", job) for job in mr.JOBS),
+        *(("view", view) for view in mr.VIEWS),
+        ("embeddings", None),
+    ]
+    assert events[-1] == (
+        "result",
+        ("partial", "Market data refreshed, but some embeddings could not be generated.")
+        if embedding_fails else ("ok", None),
+    )
+    lock.close.assert_called_once()

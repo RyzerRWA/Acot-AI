@@ -160,6 +160,8 @@ def strip_stock_opener(text):
 
 async def stream_spoken_reply(llm, question, prepared, user_name=None, language=None):
     """Yield the spoken reply as the model writes it, minus any "Good question" opener."""
+    from app.answers.public_language import PUBLIC_ANSWER_STYLE, PublicAnswerStream
+
     prompt = build_spoken_prompt(
         question,
         spoken_facts(prepared),
@@ -169,23 +171,33 @@ async def stream_spoken_reply(llm, question, prepared, user_name=None, language=
         language=language,
     )
     head = ""
-    async for delta in llm.stream(prompt, max_output_tokens=MAX_SPOKEN_TOKENS):
+    reply_stream = PublicAnswerStream()
+    async for delta in llm.stream(f"{PUBLIC_ANSWER_STYLE}\n\n{prompt}", max_output_tokens=MAX_SPOKEN_TOKENS):
         if not delta:
             continue
-        if head is None:
-            yield delta
-            continue
         # Hold back the first few words until we can see whether they are an opener.
-        head += delta
-        if len(head) >= OPENER_LOOKAHEAD:
-            yield strip_stock_opener(head)
+        if head is not None:
+            head += delta
+            if len(head) < OPENER_LOOKAHEAD:
+                continue
+            delta = strip_stock_opener(head)
             head = None
+        text = reply_stream.push(delta)
+        if text:
+            yield text
     if head:
-        yield strip_stock_opener(head)
+        text = reply_stream.push(strip_stock_opener(head))
+        if text:
+            yield text
+    text = reply_stream.finish()
+    if text:
+        yield text
 
 
 async def _fixed(text):
-    yield text
+    from app.answers.public_language import public_answer_text
+
+    yield public_answer_text(text)
 
 
 class SpokenReply:

@@ -2,6 +2,7 @@ import asyncio
 
 import run
 from app.retrieval.propai_catalog import _numbered
+from app.retrieval import propai_catalog as catalog
 
 
 def test_numbered_fields_skip_gaps_and_placeholders():
@@ -12,3 +13,100 @@ def test_numbered_fields_skip_gaps_and_placeholders():
 def test_compare_and_agent_asks_never_take_the_named_project_path():
     for question in ("Compare Serenz by Danube and Sartoria", "Top agents for Serenz by Danube"):
         assert asyncio.run(run._named_project_turn(question, None, None)) is None
+
+
+SPRING = [
+    {"name": "Spring", "key": "spring-dso", "catalog_key": "project-dso", "master_project": "Dubai Silicon Oasis",
+     "developer": "DSO Developer"},
+    {"name": "Spring", "key": "spring-ar3", "catalog_key": "project-ar3", "master_project": "Arabian Ranches III",
+     "developer": "Ranches Developer"},
+]
+
+
+def test_duplicate_property_name_requires_community_even_with_old_cards(monkeypatch):
+    from app.memory.conversation_memory import ConversationMemory
+
+    monkeypatch.setattr(catalog, "project_mention_candidates", lambda _: SPRING)
+    monkeypatch.setattr(catalog, "place_named", lambda _: None)
+    memory = ConversationMemory(None)
+    memory.active_candidates = [{"name": "Spring", "community": "Dubai Silicon Oasis", "entity_type": "project"}]
+    result = asyncio.run(run._named_project_turn("Who developed Spring?", memory, {}))
+    assert "Which project do you mean?" in result["fast_answer"]
+    assert "Dubai Silicon Oasis" in result["fast_answer"] and "Arabian Ranches III" in result["fast_answer"]
+    assert not result["structured_summary"]["projects"]
+    monkeypatch.setattr(catalog, "exact_catalog_area", lambda name: (name, "master") if name == "Arabian Ranches III" else None)
+    assert run._apply_pending_project_choice("Arabian Ranches III", memory) == "Who developed Spring in Arabian Ranches III"
+    assert memory.pending_project_choice is None
+
+
+def test_explicit_area_uses_correct_project_developer(monkeypatch):
+    monkeypatch.setattr(catalog, "project_mention_candidates", lambda _: SPRING)
+    monkeypatch.setattr(catalog, "place_named", lambda text: "Arabian Ranches III" if "Arabian Ranches III" in text else None)
+    result = asyncio.run(run._named_project_turn("Who developed Spring in Arabian Ranches III?", None, {}))
+    assert "Ranches Developer" in result["fast_answer"] and "DSO Developer" not in result["fast_answer"]
+    assert result["structured_summary"]["projects"][0]["community"] == "Arabian Ranches III"
+
+
+def test_named_sales_uses_verified_project_identity_and_requested_window(monkeypatch):
+    monkeypatch.setattr(catalog, "project_mention_candidates", lambda _: SPRING)
+    monkeypatch.setattr(catalog, "place_named", lambda text: "Dubai Silicon Oasis" if "Dubai Silicon Oasis" in text else None)
+    calls = []
+
+    def sales(**kwargs):
+        calls.append(kwargs)
+        return {"sales": [{"project": "Spring", "date": "2026-11-12", "price": 850_000}]}
+
+    monkeypatch.setattr(catalog, "latest_sales", sales)
+    result = asyncio.run(run._named_project_turn("Show me recent sales for Spring in Dubai Silicon Oasis", None, {}))
+    assert calls[0]["project_key"] == "spring-dso" and calls[0]["months"] == 12
+    assert result["structured_summary"]["transactions"][0]["price"] == 850_000
+
+
+def test_wrong_community_or_missing_numbered_phase_never_substitutes(monkeypatch):
+    monkeypatch.setattr(catalog, "fetch", lambda *args: SPRING)
+    monkeypatch.setattr(catalog, "known_dubai_label", lambda _: None)
+    monkeypatch.setattr(catalog, "exact_catalog_area", lambda _: None)
+    monkeypatch.setattr(catalog, "place_named", lambda text: "Business Bay" if "Business Bay" in text else None)
+    result = asyncio.run(run._named_project_turn("What is the handover date of Spring in Business Bay?", None, {}))
+    assert "couldn’t verify" in result["fast_answer"] and "Business Bay" in result["fast_answer"]
+    assert not result["structured_summary"]["projects"]
+    assert not catalog.project_mention_candidates("What is the handover date of Spring Phase 2?")
+    missing = asyncio.run(run._named_project_turn("What is the handover date of Spring Phase 2?", None, {}))
+    assert "Spring Phase 2" in missing["fast_answer"] and not missing["structured_summary"]["projects"]
+
+
+def test_property_detail_rejects_single_partial_lookup_match(monkeypatch):
+    monkeypatch.setattr(catalog, "agent_projects", lambda *a, **kw: ([{"name": "Sunset View II"}], 1))
+    result = run._project_detail_turn("Tell me about Sunset View I", None, "Sunset View I")
+    assert not result["structured_summary"]["projects"] and "Sunset View II" not in result["fast_answer"]
+
+
+def test_starting_price_does_not_fall_back_to_recent_sale(monkeypatch):
+    monkeypatch.setattr(catalog, "project_mention_candidates", lambda _: [SPRING[0]])
+    monkeypatch.setattr(catalog, "place_named", lambda _: None)
+    monkeypatch.setattr(catalog, "project_fact_sheet", lambda _: {"sales": {"median_12m": 850_000}})
+    result = asyncio.run(run._named_project_turn("What is the starting price of Spring?", None, {}))
+    assert "don’t have a verified starting price" in result["fast_answer"]
+    assert "850,000" not in result["fast_answer"]
+
+
+def test_pool_listing_does_not_imply_a_heated_pool():
+    from app.answers.project_facts import verified_fact_answer
+
+    sheet = {"amenities": ["Swimming pool", "Gym"]}
+    assert "Yes." in verified_fact_answer("Does Spring have a pool?", SPRING[0], sheet)
+    assert "can’t confirm **heated pool**" in verified_fact_answer("Does Spring have a heated pool?", SPRING[0], sheet)
+
+
+def test_unverified_model_amount_is_rejected(monkeypatch):
+    from app.memory.conversation_memory import ConversationMemory
+
+    class Model:
+        async def generate(self, prompt):
+            return "Spring starts at AED 3,777,777."
+
+    monkeypatch.setattr(catalog, "project_mention_candidates", lambda _: [SPRING[0]])
+    monkeypatch.setattr(catalog, "place_named", lambda _: None)
+    monkeypatch.setattr(catalog, "project_fact_sheet", lambda _: {"layouts": [{"starting_price_from": 850_000}]})
+    result = asyncio.run(run._named_project_turn("Tell me about Spring", ConversationMemory(Model()), {}))
+    assert "couldn’t verify" in result["fast_answer"] and "3,777,777" not in result["fast_answer"]
