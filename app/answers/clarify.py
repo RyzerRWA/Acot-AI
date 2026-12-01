@@ -36,7 +36,16 @@ def _citywide_dubai_ask(text: str | None) -> bool:
     if not re.search(r"\bdubai\b", asked, re.I):
         return False
     named = extract_place(asked)
-    return not named or str(named).strip().lower() == "dubai"
+    if named and str(named).strip().lower() != "dubai":
+        return False
+    from app.retrieval.propai_catalog import place_named
+
+    catalog_place = (place_named(asked) or "").lower()
+    return not (
+        catalog_place != "dubai"
+        and re.search(r"\bdubai\b", catalog_place)
+        and catalog_place in asked.lower()
+    )
 
 
 def enrich_resolution_from_state(
@@ -66,12 +75,12 @@ def enrich_resolution_from_state(
         # Sales SQL ignores budget; sticky AED from a prior browse only
         # pollutes clarify ("Understood … under AED 5M").
         sales_place = _sales_place_hint(text)
-        if sales_place:
+        if citywide:
+            out["place"] = "Dubai"
+        elif sales_place:
             out["place"] = sales_place
         elif has_explicit_sales_token(text):
             # "sales in AC3" must not re-list sticky JVC when AC3 is unresolved.
-            out["place"] = None
-        elif citywide:
             out["place"] = None
         elif not out.get("place") and state.get("place"):
             # Continue an active sales thread only. Do not paste browse/recommend
@@ -153,7 +162,7 @@ def enrich_resolution_from_state(
     if out.get("goal") is None and state.get("goal"):
         out["goal"] = state["goal"]
     # Incomplete browse after a locked place → search, don't re-ask.
-    if out.get("action") == "clarify" and out.get("place"):
+    if out.get("action") == "clarify" and out.get("place") and is_incomplete_home_browse(text):
         place = str(out["place"]).strip().lower()
         if place and place != "dubai":
             out["action"] = "search"

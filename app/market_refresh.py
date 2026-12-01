@@ -1,6 +1,6 @@
 """
 Keep the Dubai market data current: pull new and revised sales, rents and projects from Prop-AI, then rebuild the
-figures built from them (project prices, transaction-only projects, community stats).
+figures built from them and fill missing embeddings for vector search.
 
 It runs by itself every MARKET_REFRESH_EVERY_HOURS (default 48) and on demand from the admin panel. One run at a time:
 a database lock stops a second one, even from another copy of the service. Each run may spend at most
@@ -62,6 +62,12 @@ def _count(job: str) -> int:
     return fetch(f"select count(*)::int as n from {TABLE[job]}{where}")[0]["n"]
 
 
+def _backfill_embeddings() -> int:
+    from scripts.embed_propai_tables import TABLES, embed_table
+
+    return sum(embed_table(table, None) for table in TABLES)
+
+
 def _ensure_table():
     global _table_ready
     if _table_ready:
@@ -110,6 +116,12 @@ def _run(trigger: str, run_id: int, lock: psycopg.Connection):
         for view in VIEWS:  # the figures people see are built from the rows just loaded
             with _get_pool().connection() as c:
                 c.execute(f"refresh materialized view public.{view}")
+        try:
+            log.info("market refresh saved %s new embeddings", _backfill_embeddings())
+        except Exception:  # synced market data is usable; retry missing vectors during the next refresh
+            log.exception("market refresh embedding backfill failed")
+            status = "partial"
+            error = "Market data refreshed, but some embeddings could not be generated."
     except Exception as exc:  # noqa: BLE001 - recorded and shown in the admin, never silent
         log.exception("market refresh failed")
         status, error = "failed", str(exc)[:300]

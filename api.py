@@ -15,6 +15,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from run import initialize_acot, ask_acot, stream_acot, _slim_stream_response
+from app.answers.public_language import public_summary_text
 from app.llm.client import LLMQueueTimeoutError
 from app import market_refresh
 from app.listings import session_store
@@ -44,7 +45,8 @@ from app.subscription.token_usage import (
 logger = logging.getLogger("acot.api")
 
 # How many full chats may run at once. Each chat still takes several model
-# calls, and those stay capped by AICREDITS_MAX_CONCURRENCY. Past this limit
+# calls, and those stay capped by OPENAI_MAX_CONCURRENCY. Past this limit
+# calls, and those stay capped by LLM_MAX_CONCURRENCY. Past this limit
 # the API answers "busy" in a couple of seconds instead of holding the
 # client until the 110s stream abort.
 _CHAT_LIMIT = int(os.getenv("ACOT_MAX_INFLIGHT_CHATS", "40"))
@@ -126,7 +128,7 @@ class AskRequest(BaseModel):
     user_name: str | None = Field(default=None, max_length=120)
     # "voice": also stream a short spoken reply (`speech` events) for voice mode.
     mode: Literal["text", "voice"] = "text"
-    # Voice mode: the language of the spoken reply, whatever the user speaks. None: follow the question.
+    # Reply language for written and spoken answers. None: follow the question.
     language: Literal["en", "hi"] | None = None
     # The app page the chat was started from ("Ask ACOT about this"). Fixed values only.
     page: Literal["market", "agent"] | None = None
@@ -193,7 +195,8 @@ def get_api_components():
         # log without mutating global state.
         _api_components = initialize_acot()
 
-        # Reuse the same AICredits client used by QueryPlanner.
+        # Reuse the same OpenAI client used by QueryPlanner.
+        # Reuse the same LLM client used by QueryPlanner.
         _api_components["ai_analysis_engine"] = AIAnalysisEngine(
             llm=_api_components["query_planner"]._llm_client
         )
@@ -424,6 +427,9 @@ async def build_ai_summary(question, response, ai_analysis_engine):
                 "acot_score": None,
             }
 
+        for key in ("data_description", "acot_recommendation", "acot_score"):
+            if key in analysis:
+                analysis[key] = public_summary_text(analysis[key])
         return analysis
 
     except Exception as exc:
@@ -540,7 +546,8 @@ async def ask_endpoint(request: AskRequest):
 
         response = await ask_acot(
             question,
-            components
+            components,
+            language=request.language,
         )
 
         # ----------------------------------------------------

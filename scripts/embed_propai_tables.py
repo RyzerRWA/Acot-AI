@@ -18,7 +18,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.database.postgres import _get_pool, fetch
-from app.rag.embeddings.embedding_model import EmbeddingModel
 
 TABLES = ("places", "raw", "status", "brokers")
 
@@ -55,17 +54,21 @@ def _rows(kind: str, limit: int | None) -> tuple[str, list[tuple], list[str]]:
             if text:
                 keys.append((row["level"], row["location_key"]))
                 texts.append(text)
-        update = "update propai_places set embedding = %s::vector where level = %s and location_key = %s"
+        update = "update propai_places set embedding = %s::vector where level = %s and location_key = %s and embedding is null"
         return update, keys, texts
 
     if kind == "raw":
         sql = (
-            "select dataset, row_key, payload->>'project_name_en' as name, "
+            "select dataset, row_key, "
+            "coalesce(nullif(btrim(payload->>'project_name_en'), ''), "
+            "nullif(btrim(payload->>'project_name_label'), '')) as name, "
             "payload->>'developer_name' as developer, payload->>'master_project_en' as master, "
-            "payload->>'area_name_label' as area, payload->>'offplan_status' as status, "
+            "coalesce(nullif(btrim(payload->>'area_name_label'), ''), "
+            "nullif(btrim(payload->>'area_name_prop-ai'), '')) as area, payload->>'offplan_status' as status, "
             "left(payload->>'project_description_en', 400) as description "
-            "from propai_raw where embedding is null and dataset = 'projects' "
-            f"and coalesce(payload->>'project_name_en', '') <> '' order by row_key{cap}"
+            "from public.propai_raw where embedding is null and dataset = 'projects' "
+            "and (nullif(btrim(payload->>'project_name_en'), '') is not null "
+            f"or nullif(btrim(payload->>'project_name_label'), '') is not null) order by row_key{cap}"
         )
         found = fetch(sql)
         keys, texts = [], []
@@ -75,7 +78,10 @@ def _rows(kind: str, limit: int | None) -> tuple[str, list[tuple], list[str]]:
             if text:
                 keys.append((row["dataset"], row["row_key"]))
                 texts.append(text)
-        update = "update propai_raw set embedding = %s::vector where dataset = %s and row_key = %s"
+        update = (
+            "update public.propai_raw set embedding = %s::vector "
+            "where dataset = %s and row_key = %s and embedding is null"
+        )
         return update, keys, texts
 
     if kind == "status":
@@ -97,7 +103,7 @@ def _rows(kind: str, limit: int | None) -> tuple[str, list[tuple], list[str]]:
             if text:
                 keys.append((row["project_number"],))
                 texts.append(text)
-        update = "update propai_project_status set embedding = %s::vector where project_number = %s"
+        update = "update propai_project_status set embedding = %s::vector where project_number = %s and embedding is null"
         return update, keys, texts
 
     sql = (
@@ -112,7 +118,7 @@ def _rows(kind: str, limit: int | None) -> tuple[str, list[tuple], list[str]]:
         if text:
             keys.append((row["brn"],))
             texts.append(text)
-    update = "update propai_brokers set embedding = %s::vector where brn = %s"
+    update = "update propai_brokers set embedding = %s::vector where brn = %s and embedding is null"
     return update, keys, texts
 
 
@@ -123,12 +129,14 @@ def _vector(values) -> str:
     return "[" + ",".join(f"{number:.7f}" for number in numbers) + "]"
 
 
-def embed_table(kind: str, limit: int | None) -> None:
+def embed_table(kind: str, limit: int | None) -> int:
     update, keys, texts = _rows(kind, limit)
     print(f"{kind}: {len(texts)} rows to embed")
     if not texts:
         print(f"{kind}: nothing left")
-        return
+        return 0
+    from app.rag.embeddings.embedding_model import EmbeddingModel
+
     model = EmbeddingModel()
     vectors = model.model.encode(texts, show_progress_bar=True, batch_size=64)
     wrote = 0
@@ -138,11 +146,13 @@ def embed_table(kind: str, limit: int | None) -> None:
                 (_vector(vectors[index]), *keys[index])
                 for index in range(start, min(start + 200, len(texts)))
             ]
-            with conn.transaction():
-                conn.cursor().executemany(update, batch)
-            wrote += len(batch)
-            print(f"{kind}: wrote {wrote}/{len(texts)}")
+            with conn.transaction(), conn.cursor() as cursor:
+                cursor.executemany(update, batch)
+                updated = cursor.rowcount
+            wrote += updated
+            print(f"{kind}: processed {start + len(batch)}/{len(texts)}, saved {wrote}", flush=True)
     print(f"{kind}: done, {wrote} embeddings saved")
+    return wrote
 
 
 def main():
