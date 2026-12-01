@@ -177,11 +177,11 @@ ACCOUNT INTELLIGENCE:
 # LLM CALL
 # ============================================================
 
-def _complete(prompt: str) -> str | None:
+def _complete(prompt: str, max_tokens: int = 1200) -> str | None:
     response = client.chat.completions.create(
         model=MODEL,
         messages=[{"role": "user", "content": prompt}],
-        max_tokens=1200,
+        max_tokens=max_tokens,
         reasoning_effort="low",
     )
 

@@ -28,6 +28,8 @@ RUN pip install --no-cache-dir --upgrade pip \
         cuda-toolkit cuda-bindings cuda-pathfinder triton \
         2>/dev/null || true \
     && python -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available())"
+# Headless browser for "Import from link" (reads a listing page and its network JSON).
+RUN python -m playwright install --with-deps --only-shell chromium
 
 COPY . .
 

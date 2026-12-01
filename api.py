@@ -770,6 +770,51 @@ def account_summary(
         )
 
 
+class ProjectInterestRequest(BaseModel):
+    project: str = Field(..., min_length=1, max_length=200)
+    questions: list[str] = Field(..., min_length=1, max_length=200)
+
+
+@app.post("/api/project-interest")
+def project_interest_route(request: ProjectInterestRequest):
+    """Admin review of a project chat: how ready the investor looks to buy. Null fields when unknown."""
+    from app.intelligence.project_interest_llm import ProjectInterestUnavailable, project_interest
+
+    try:
+        result = project_interest(request.project, request.questions)
+    except ProjectInterestUnavailable as exc:
+        raise HTTPException(status_code=503, detail=f"No AI model answered: {exc}") from exc
+    if result is None:
+        raise HTTPException(status_code=502, detail="The model gave no usable interest score.")
+    return result
+
+
+class ListingFromUrlRequest(BaseModel):
+    url: str = Field(..., min_length=10, max_length=1000)
+
+
+@app.post("/api/listing-from-url")
+async def listing_from_url_route(request: ListingFromUrlRequest, x_internal_key: str | None = Header(default=None)):
+    """Import from link: open the page in a background browser, keep its JSON and images, map them into the form."""
+    from starlette.concurrency import run_in_threadpool
+
+    from app.intelligence.listing_extract_llm import ListingExtractUnavailable, listing_extract
+    from app.intelligence.page_capture import PageCaptureError, capture
+
+    _internal_only(x_internal_key)
+    try:
+        page = await capture(request.url)
+    except PageCaptureError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    try:
+        result = await run_in_threadpool(listing_extract, page)
+    except ListingExtractUnavailable as exc:
+        raise HTTPException(status_code=503, detail=f"No AI model answered: {exc}") from exc
+    if not result:
+        raise HTTPException(status_code=502, detail="The model couldn't read that page.")
+    return {"result": result, "images": page["images"]}
+
+
 @app.post("/api/account/summary/refresh/{user_id}")
 def account_summary_refresh(user_id: str):
 
