@@ -22,6 +22,9 @@ Image URLs on the page (pick only from these):
 
 Reply with ONE JSON object and nothing else:
 {{"projectName": building or development name (not the ad headline) or null,
+ "status": "off_plan" or "ready" or null,
+ "handover": off-plan handover like "Q3 2028" or null,
+ "ownership": "freehold" or "leasehold" or null,
  "developerName": developer company or null (never the agency or agent),
  "community": area/community name like "Dubai Marina" or null,
  "latitude": number or null, "longitude": number or null,
