@@ -34,6 +34,11 @@ RUN apt-get update \
     && python -m playwright install --with-deps --only-shell chromium \
     && rm -rf /var/lib/apt/lists/*
 
+# Bake the embedding model into the image so cold starts don't hit HuggingFace.
+ENV HF_HOME=/app/.hf-cache
+RUN python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('all-MiniLM-L6-v2')"
+ENV HF_HUB_OFFLINE=1
+
 COPY . .
 
 ENV PORT=8080

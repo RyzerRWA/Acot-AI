@@ -30,7 +30,7 @@ def mp3_path(job_id: str) -> Path:
 
 
 def file_url(job_id: str, *, base_url: str = "") -> str:
-    """Public-ish path Nest can fetch. base_url e.g. http://127.0.0.1:8090"""
+    """Public-ish path Nest can fetch. base_url e.g. the public VIDEO_API_URL"""
     rel = f"/api/video/files/{job_id}.mp4"
     if base_url:
         return f"{base_url.rstrip('/')}{rel}"
