@@ -127,6 +127,19 @@ def test_dubai_citywide_ask_does_not_inherit_sticky_jvc():
     assert enriched["action"] == "search"
 
 
+def test_dubai_prefix_in_catalog_area_keeps_the_explicit_place(monkeypatch):
+    from app.retrieval import propai_catalog
+
+    place = "Dubai Maritime City"
+    monkeypatch.setattr(propai_catalog, "place_named", lambda question: place)
+    resolution = {
+        "action": "search", "place": place,
+        "source_question": f"Show 2-bedroom projects in {place}",
+    }
+    enriched = enrich_resolution_from_state(resolution, {"place": "Jumeirah Village Circle"})
+    assert enriched["place"] == place
+
+
 def test_latest_sales_details_is_sales_list_not_cheapest():
     """Typo repair must not turn 'latest' into 'lowest' (edit distance 2)."""
     from app.retrieval.hybrid.question_text import repair_typed_question

@@ -196,7 +196,7 @@ async def advice_answer(question: str, conversation_memory, llm_generate) -> str
     """The model's answer, or None (no model, or it failed) so the caller falls through to the normal paths."""
     if llm_generate is None:
         return None
-    today = datetime.now(ZoneInfo("Asia/Dubai")).strftime("%-d %B %Y")
+    today = datetime.now(ZoneInfo("Asia/Dubai")).strftime("%d %B %Y").lstrip("0")
     history = _history(conversation_memory)
     calcs = ""
     if advice_kind(question) in {"calc", "challenge"} or _money_count(question) >= 2:
@@ -210,7 +210,11 @@ async def advice_answer(question: str, conversation_memory, llm_generate) -> str
         if block:
             calcs = ("Exact results, computed by code from the buyer's numbers. Quote these figures (rounded: money to "
                      "whole AED, % to 2 decimals) and never recompute them yourself:\n" + block + "\n\n")
-    prompt = _PROMPT.format(history=history, question=question.strip(), today=today, calcs=calcs)
+    from app.answers.public_language import PUBLIC_ANSWER_STYLE
+
+    prompt = PUBLIC_ANSWER_STYLE + "\n\n" + _PROMPT.format(
+        history=history, question=question.strip(), today=today, calcs=calcs,
+    )
     try:
         text = await llm_generate(prompt)
     except Exception as exc:
@@ -301,7 +305,7 @@ def documents_block(info: dict | None) -> str | None:
     for doc in docs:
         label = doc["kind"] + (f" {doc['n']} of {doc['of']}" if doc["of"] > 1 else "")
         lines.append(f"- {label}: [{doc['file']}]({doc['url']})")
-    lines += ["", "These are the developer's published files as held by Prop-AI. Floor plans are filed per building; "
+    lines += ["", "Floor plans are filed per building; "
               "ACOT cannot read page numbers inside the files, so open the floor plans to find the layout you need. "
               "Links are valid for about an hour; ask again for a fresh link."]
     return "\n".join(lines)
