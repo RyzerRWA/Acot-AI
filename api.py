@@ -484,7 +484,7 @@ def health_check():
     return {
         "status": "ok",
         "service": "ACOT",
-        "message": "ACOT FastAPI backend is running. in open ai creditinale new api key onfigure"
+        "message": "ACOT FastAPI backend is running. in open ai creditinale new api key pradeep configure"
     }
 
 
