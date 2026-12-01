@@ -118,6 +118,7 @@ _DOMAIN_WORDS = (
 # Real words that are never "corrected", but are not correction targets either (a target pulls
 # look-alikes: "central" became "rental"). "rents" and "parents" were being rewritten to "agents".
 _KEEP_WORDS = {
+    "deal", "deals", "closed", "closing", "developed", "built", "crescent",
     "rent", "rents", "rental", "rentals", "renting", "tenant", "tenants", "lease", "leases",
     "yield", "yields", "sale", "sales", "sold", "parents", "family", "families", "schools", "central",
     "date", "dates", "rate", "rates", "area", "areas", "data",

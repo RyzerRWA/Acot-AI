@@ -47,9 +47,11 @@ RECOMMEND_KINDS = frozenset({
 def empty_dialogue_state() -> dict[str, Any]:
     return {
         "action": None,
+        "pending_action": None,
         "goal": None,
         "kind": None,
         "place": None,
+        "catalog_place_level": None,
         "beds": None,
         "budget_aed": None,
         "month": None,
@@ -61,6 +63,8 @@ def empty_dialogue_state() -> dict[str, Any]:
         # Last-N for sales_list ("last 5 sales"); None → default page size.
         "limit": None,
         "last_result": None,
+        "sales_scope": None,
+        "sales_window": None,
         "source_question": None,
         # Family-areas ranking flags (kids / avoid_towers / villas).
         "focus": None,
@@ -91,6 +95,9 @@ def normalize_dialogue_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     action = _clean_text(raw.get("action"))
     if action in ACTIONS:
         base["action"] = action
+    pending = _clean_text(raw.get("pending_action"))
+    if action == "clarify" and pending in ACTIONS - {"clarify", "general"}:
+        base["pending_action"] = pending
     goal = _clean_text(raw.get("goal"))
     if goal in GOALS:
         base["goal"] = goal
@@ -98,6 +105,9 @@ def normalize_dialogue_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     if kind in RECOMMEND_KINDS:
         base["kind"] = kind
     base["place"] = _clean_text(raw.get("place"))
+    level = _clean_text(raw.get("catalog_place_level"))
+    if base["place"] and level in {"master", "area"}:
+        base["catalog_place_level"] = level
     base["beds"] = _clean_int(raw.get("beds"))
     base["budget_aed"] = _clean_int(raw.get("budget_aed"))
     base["month"] = _clean_int(raw.get("month"))
@@ -117,6 +127,14 @@ def normalize_dialogue_state(raw: dict[str, Any] | None) -> dict[str, Any]:
         base["limit"] = max(1, min(limit, 15))
     last = raw.get("last_result")
     base["last_result"] = dict(last) if isinstance(last, dict) else None
+    scope = raw.get("sales_scope")
+    window = raw.get("sales_window")
+    if isinstance(window, dict):
+        base["sales_window"] = {key: _clean_int(window[key]) for key in ("months", "year", "month") if window.get(key) is not None}
+    if isinstance(scope, dict):
+        base["sales_scope"] = {key: scope[key] for key in (
+            "date_from", "date_to", "apartments", "status", "metric",
+        ) if key in scope}
     base["source_question"] = _clean_text(raw.get("source_question"))
     focus = raw.get("focus")
     if isinstance(focus, dict):
@@ -145,12 +163,14 @@ def patch_dialogue_state(
     state = normalize_dialogue_state(current)
     if not isinstance(updates, dict):
         return state
+    if updates.get("place") is not None and _clean_text(updates["place"]) != state["place"]:
+        state["catalog_place_level"] = None
     for key, value in updates.items():
         if key not in state:
             continue
         if value is None and key not in {
             "ready_only", "prefer_cheaper", "exclude_names", "offset", "limit",
-            "last_result", "focus",
+            "last_result", "focus", "sales_scope", "sales_window",
         }:
             # Explicit clear only when caller passes empty string for text slots.
             continue
@@ -182,6 +202,9 @@ def patch_dialogue_state(
         if key == "last_result":
             state["last_result"] = dict(value) if isinstance(value, dict) else None
             continue
+        if key in {"sales_scope", "sales_window"}:
+            state[key] = dict(value) if isinstance(value, dict) else None
+            continue
         if key in {"ready_only", "prefer_cheaper"}:
             state[key] = bool(value)
             continue
@@ -195,9 +218,9 @@ def patch_dialogue_state(
         if key in {"beds", "budget_aed", "month", "year"}:
             state[key] = _clean_int(value)
             continue
-        if key == "action":
+        if key in {"action", "pending_action"}:
             text = _clean_text(value)
-            state["action"] = text if text in ACTIONS else state["action"]
+            state[key] = text if text in ACTIONS else state[key]
             continue
         if key == "goal":
             text = _clean_text(value)
@@ -207,7 +230,7 @@ def patch_dialogue_state(
             text = _clean_text(value)
             state["kind"] = text if text in RECOMMEND_KINDS else state["kind"]
             continue
-        if key in {"place", "source_question"}:
+        if key in {"place", "catalog_place_level", "source_question"}:
             state[key] = _clean_text(value)
     return normalize_dialogue_state(state)
 

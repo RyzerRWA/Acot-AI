@@ -1,9 +1,9 @@
 import asyncio
 
-from app.llm.client import AICreditsClient
+from app.llm.client import OpenAIClient
 
 
-llm = AICreditsClient()
+llm = OpenAIClient()
 
 
 response = asyncio.run(llm.generate(

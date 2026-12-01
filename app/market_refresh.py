@@ -1,6 +1,6 @@
 """
 Keep the Dubai market data current: pull new and revised sales, rents and projects from Prop-AI, then rebuild the
-figures built from them (project prices, transaction-only projects, community stats).
+figures built from them and fill missing embeddings for vector search.
 
 It runs by itself every MARKET_REFRESH_EVERY_HOURS (default 48) and on demand from the admin panel. One run at a time:
 a database lock stops a second one, even from another copy of the service. Each run may spend at most
@@ -36,6 +36,11 @@ LOCK_KEY = 7_201_126
 STALE_RUN = timedelta(hours=6)  # a "running" row older than this is a run that died with its process
 
 _thread: threading.Thread | None = None
+# ponytail: per-process cache of the row counts shown in the admin refresh box (full-table counts took seconds).
+# Cleared when a run in this process finishes; another instance's run shows up within DATA_TTL.
+DATA_TTL = 600
+_data_cache: tuple[float, dict] | None = None
+_table_ready = False
 _guard = threading.Lock()
 
 CREATE = """create table if not exists public.propai_refresh_runs (
@@ -57,9 +62,34 @@ def _count(job: str) -> int:
     return fetch(f"select count(*)::int as n from {TABLE[job]}{where}")[0]["n"]
 
 
+def _backfill_embeddings() -> int:
+    from scripts.embed_propai_tables import TABLES, embed_table
+
+    return sum(embed_table(table, None) for table in TABLES)
+
+
 def _ensure_table():
+    global _table_ready
+    if _table_ready:
+        return
     with _get_pool().connection() as c:
         c.execute(CREATE)
+    _table_ready = True
+
+
+def _data() -> dict:
+    """Latest dates and row counts, reused for DATA_TTL seconds."""
+    global _data_cache
+    if _data_cache and time.monotonic() - _data_cache[0] < DATA_TTL:
+        return _data_cache[1]
+    data = fetch(
+        "select (select max(instance_date) from propai_sales where instance_date <= current_date)::text as latest_sale, "
+        "(select max(contract_start_date) from propai_rents where contract_start_date <= current_date)::text as latest_rent, "
+        "(select count(*) from propai_sales)::int as sales, (select count(*) from propai_rents)::int as rents, "
+        "(select count(*) from propai_projects)::int as projects, "
+        "(select requests_used from propai_sync_state where job = '_budget') as requests_used")[0]
+    _data_cache = (time.monotonic(), data)
+    return data
 
 
 def _run(trigger: str, run_id: int, lock: psycopg.Connection):
@@ -86,6 +116,12 @@ def _run(trigger: str, run_id: int, lock: psycopg.Connection):
         for view in VIEWS:  # the figures people see are built from the rows just loaded
             with _get_pool().connection() as c:
                 c.execute(f"refresh materialized view public.{view}")
+        try:
+            log.info("market refresh saved %s new embeddings", _backfill_embeddings())
+        except Exception:  # synced market data is usable; retry missing vectors during the next refresh
+            log.exception("market refresh embedding backfill failed")
+            status = "partial"
+            error = "Market data refreshed, but some embeddings could not be generated."
     except Exception as exc:  # noqa: BLE001 - recorded and shown in the admin, never silent
         log.exception("market refresh failed")
         status, error = "failed", str(exc)[:300]
@@ -95,6 +131,8 @@ def _run(trigger: str, run_id: int, lock: psycopg.Connection):
                 c.execute("update public.propai_refresh_runs set finished_at = now(), status = %s, requests = %s, added = %s, error = %s where id = %s",
                           (status, spent, json.dumps(added), error, run_id))
         finally:
+            global _data_cache
+            _data_cache = None  # new rows: recount on the next status check
             lock.close()  # releases the database lock
     log.info("market refresh %s (%s): %s requests, added %s", status, trigger, spent, added)
 
@@ -136,12 +174,7 @@ def status() -> dict:
     runs = fetch("select id, trigger, status, started_at, finished_at, requests, added, error from public.propai_refresh_runs order by id desc limit 5")
     running = bool(_thread and _thread.is_alive()) or any(
         r["status"] == "running" and datetime.fromisoformat(r["started_at"]) > datetime.now(timezone.utc) - STALE_RUN for r in runs)
-    data = fetch(
-        "select (select max(instance_date) from propai_sales where instance_date <= current_date)::text as latest_sale, "
-        "(select max(contract_start_date) from propai_rents where contract_start_date <= current_date)::text as latest_rent, "
-        "(select count(*) from propai_sales)::int as sales, (select count(*) from propai_rents)::int as rents, "
-        "(select count(*) from propai_projects)::int as projects, "
-        "(select requests_used from propai_sync_state where job = '_budget') as requests_used")[0]
+    data = _data()
     last = _last_done()
     return {
         "running": running, "runs": runs, "data": data,
