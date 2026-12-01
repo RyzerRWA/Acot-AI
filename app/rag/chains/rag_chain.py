@@ -1,4 +1,4 @@
-﻿from app.llm.client import LLMClient
+﻿from app.llm.client import OpenAIClient
 
 
 class HybridRAGChain:
@@ -10,7 +10,7 @@ class HybridRAGChain:
     """
 
     def __init__(self):
-        self.llm = LLMClient()
+        self.llm = OpenAIClient()
 
     async def generate_answer(
         self,
@@ -117,8 +117,11 @@ DATA LIMITATIONS:
 FINAL ASSESSMENT:
 """
 
+        from app.answers.public_language import PUBLIC_ANSWER_STYLE
+
         prompt = f"""
 {system_instruction}
+{PUBLIC_ANSWER_STYLE}
 
 QUESTION TYPE (helper signal, not a source of facts):
 {question_type}

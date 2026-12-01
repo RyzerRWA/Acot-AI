@@ -1,22 +1,17 @@
 import json
-import os
 import re
 from functools import lru_cache
 
 from openai import OpenAI
 
-from app.core.config import AICREDITS_API_KEY, AICREDITS_BASE_URL, chat_model, llm_chat_extras
+from app.core.config import OPENAI_API_KEY, OPENAI_BASE_URL, chat_model, llm_chat_extras
 
 
-from app.core.config import OPENAI_API_KEY as API_KEY, OPENAI_BASE_URL as BASE_URL, OPENAI_MODEL
-
-MODEL = os.getenv("SUMMARY_MODEL") or OPENAI_MODEL
-
-if not API_KEY:
-    raise RuntimeError("OPENAI_API_KEY is not configured.")
-
-# Fail inside the backend's 60s wait, so the caller gets a clear answer rather than a dropped request.
-client = OpenAI(api_key=API_KEY, base_url=BASE_URL, timeout=45, max_retries=1)
+@lru_cache(maxsize=1)
+def _client() -> OpenAI:
+    if not OPENAI_API_KEY:
+        raise RuntimeError("OPENAI_API_KEY is required to generate an account summary.")
+    return OpenAI(api_key=OPENAI_API_KEY, base_url=OPENAI_BASE_URL, timeout=45, max_retries=1)
 
 
 SCORE_LIMITS = {
@@ -105,7 +100,7 @@ ACCOUNT INTELLIGENCE:
     if content:
         return content.strip()
 
-    raise RuntimeError("GLM returned no final content.")
+    raise RuntimeError("OpenAI returned no account summary.")
 
 
 def generate_account_profile(intelligence: dict) -> dict:
@@ -166,7 +161,7 @@ ACCOUNT INTELLIGENCE:
     content = _complete(prompt)
 
     if not content:
-        raise RuntimeError("GLM returned no final content.")
+        raise RuntimeError("OpenAI returned no account summary.")
 
     return _parse_profile(content, intelligence)
 
@@ -176,16 +171,12 @@ ACCOUNT INTELLIGENCE:
 # ============================================================
 
 def _complete(prompt: str) -> str | None:
-    client, model, dedicated = _summary_backend()
-    options = (
-        {"max_tokens": 1200, "reasoning_effort": "low"}
-        if dedicated
-        else {"max_completion_tokens": 1200, **llm_chat_extras(model)}
-    )
-    response = client.chat.completions.create(
+    model = chat_model()
+    response = _client().chat.completions.create(
         model=model,
         messages=[{"role": "user", "content": prompt}],
-        **options,
+        max_completion_tokens=1200,
+        **llm_chat_extras(model),
     )
 
     content = response.choices[0].message.content

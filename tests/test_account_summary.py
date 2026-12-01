@@ -1,11 +1,16 @@
+from unittest.mock import Mock
+
+from app.intelligence import account_summary_llm
 from app.intelligence.account_summary_llm import (
     _compact_intelligence,
     _parse_profile,
 )
+from app.llm import client as chat_client
 
 
 intelligence = {
     "user_id": "21005862-7337-4deb-b7e7-1ad3f7b0d11b",
+    "subscription_plan": "enterprise",
     "statistics": {
         "total_user_questions": 153,
         "meaningful_questions": 118,
@@ -110,6 +115,32 @@ assert "statistics" not in payload
 assert "question_count" not in payload
 assert '"topic": "location"' in payload
 assert "show me project in jumeirah village circle" in payload
+
+
+def test_account_profile_uses_the_chat_openai_settings(monkeypatch):
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-6-luna")
+    for module in (chat_client, account_summary_llm):
+        monkeypatch.setattr(module, "OPENAI_API_KEY", "test-key")
+        monkeypatch.setattr(module, "OPENAI_BASE_URL", "https://api.openai.com/v1")
+
+    chat_factory = Mock()
+    summary_factory = Mock()
+    response = summary_factory.return_value.chat.completions.create.return_value
+    response.choices = [Mock(message=Mock(content='{"summary":"Looking in JVC","acot_score":4}'))]
+    monkeypatch.setattr(chat_client, "AsyncOpenAI", chat_factory)
+    monkeypatch.setattr(account_summary_llm, "OpenAI", summary_factory)
+
+    account_summary_llm._client.cache_clear()
+    try:
+        chat = chat_client.OpenAIClient()
+        profile = account_summary_llm.generate_account_profile(intelligence)
+        request = summary_factory.return_value.chat.completions.create.call_args.kwargs
+        assert request["model"] == chat.model == "gpt-6-luna"
+        for setting in ("api_key", "base_url"):
+            assert summary_factory.call_args.kwargs[setting] == chat_factory.call_args.kwargs[setting]
+        assert profile["acot_score"] == 4.0
+    finally:
+        account_summary_llm._client.cache_clear()
 
 
 if __name__ == "__main__":

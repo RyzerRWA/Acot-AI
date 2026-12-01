@@ -8,7 +8,6 @@ never disagree. Any failure returns None and the caller answers from the databas
 from __future__ import annotations
 
 import json
-import os
 import re
 import time
 from pathlib import Path
@@ -16,7 +15,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from openai import OpenAI
 
-from app.core.config import OPENAI_API_KEY, OPENAI_BASE_URL, OPENAI_MODEL
+from app.core.config import OPENAI_API_KEY, OPENAI_BASE_URL, chat_model
 
 _CACHE_FILE = Path(__file__).resolve().parents[2] / "data" / "web_profile_cache.json"
 _TTL_SECONDS = 7 * 86400
@@ -91,7 +90,7 @@ _ANSWER_PROMPT = (
 
 def _search(key: str, prompt: str, ttl: float) -> dict | None:
     """One cached web-search answer; the last good one is reused if the search fails."""
-    if not OPENAI_API_KEY or "openai.com" not in str(OPENAI_BASE_URL):
+    if not OPENAI_API_KEY or urlsplit(OPENAI_BASE_URL).hostname != "api.openai.com":
         return None  # web search is an OpenAI Responses tool; other gateways do not offer it
     hit = _CACHE.get(key)
     if hit and time.time() - hit[0] < ttl:
@@ -99,7 +98,7 @@ def _search(key: str, prompt: str, ttl: float) -> dict | None:
     try:
         client = OpenAI(base_url=OPENAI_BASE_URL, api_key=OPENAI_API_KEY, timeout=45, max_retries=1)
         response = client.responses.create(
-            model=OPENAI_MODEL,
+            model=chat_model(),
             tools=[{"type": "web_search"}],
             reasoning={"effort": "low"},
             max_output_tokens=900,

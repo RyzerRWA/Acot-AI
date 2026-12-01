@@ -32,6 +32,8 @@ from app.answers.intent_route import (
 from app.listings.agent import EARLIER_NAME, ListingAgent, ListingsUnavailable, _ID_TAG as _AGENT_TAG
 from app.llm.client import LLMQueueTimeoutError
 from app.answers.spoken import MAX_FACT_CHARS, start_spoken_reply
+from app.answers.public_language import PublicAnswerStream, public_answer_text, public_summary_text
+from app.answers.chat_language import HINDI_CLARIFY, english_search_question, hindi_answer, reply_language
 from app.subscription.token_usage import add_tokens
 from app.listings import session_store
 from app.retrieval.hybrid.listing_turns import should_use_structured_listing_comparison
@@ -827,7 +829,7 @@ def _transaction_place(question):
 
 
 _TX_DEIXIS = re.compile(
-    r"\b(?:these|those|them|this list|the projects|the ones|on screen)\b",
+    r"\b(?:these|those|them|this\s+(?:list|properties|projects)|the projects|the ones|on screen)\b",
     re.I,
 )
 # Soft follow-ups that keep project cards "live" for a later sales ask.
@@ -1255,6 +1257,10 @@ def _remember_sale_query(conversation_memory, query: dict | None, *, replace: bo
             updates["limit"] = parsed_limit
     if query.get("count") is not None:
         updates["last_result"] = {"count": query.get("count")}
+    if "sales_scope" in query:
+        updates["sales_scope"] = query["sales_scope"]
+    if "sales_window" in query:
+        updates["sales_window"] = query["sales_window"]
     # Follow-up list after a count: keep prior last_result count when replace=False.
     _set_dialogue_state(conversation_memory, updates, replace=replace)
 
@@ -1404,8 +1410,18 @@ def _execute_sales_from_state(question, conversation_memory, *, more: bool = Fal
         bed = prior.get("bedrooms")
     year = state.get("year") if state.get("year") is not None else prior.get("year")
     month = state.get("month") if state.get("month") is not None else prior.get("month")
+    from app.answers.sales_window import sales_window, window_note
+
+    window = state.get("sales_window")
+    if window is None:
+        window = sales_window(state.get("source_question") or question)
+    window = dict(window)
+    if year is not None or state.get("sales_scope"):
+        window = {}
+    window_args = {"months": window["months"]} if window.get("months") else {}
+    scope_args = {"sales_scope": state["sales_scope"]} if state.get("sales_scope") else {}
     if action == "sales_count" and not more:
-        stats = count_sales(place=place, bedrooms=bed, year=year, month=month)
+        stats = count_sales(place=place, bedrooms=bed, year=year, month=month, **scope_args, **window_args)
         n = int(stats.get("count") or 0)
         where = place or "Dubai"
         bed_bit = f"{_bed_label(bed)} " if bed is not None else ""
@@ -1431,6 +1447,8 @@ def _execute_sales_from_state(question, conversation_memory, *, more: bool = Fal
                 "count": n,
                 "source_question": state.get("source_question") or question,
                 "offset": 0,
+                **scope_args,
+                "sales_window": window,
             },
         )
         if conversation_memory is not None:
@@ -1445,6 +1463,7 @@ def _execute_sales_from_state(question, conversation_memory, *, more: bool = Fal
     prev_offset = int(getattr(conversation_memory, "transaction_offset", 0) or 0)
     offset = prev_offset if more and prev_fp == fingerprint else 0
     limit = _sale_list_limit(question, state)
+    level = state.get("catalog_place_level")
     payload = latest_sales(
         place=place,
         limit=limit,
@@ -1452,6 +1471,9 @@ def _execute_sales_from_state(question, conversation_memory, *, more: bool = Fal
         bedrooms=bed,
         year=year,
         month=month,
+        **({"catalog_place_level": level} if level else {}),
+        **scope_args,
+        **window_args,
     )
     names = list(dict.fromkeys(
         str(sale.get("project") or "").strip()
@@ -1489,6 +1511,7 @@ def _execute_sales_from_state(question, conversation_memory, *, more: bool = Fal
                 "source_question": state.get("source_question") or question,
                 "offset": next_offset,
                 "count": count,
+                "sales_window": window,
             },
             replace=False,
         )
@@ -1501,7 +1524,7 @@ def _execute_sales_from_state(question, conversation_memory, *, more: bool = Fal
         )
     return _transaction_reply(
         question,
-        _format_transactions(names, payload, label=intro, more=more and offset > 0),
+        _format_transactions(names, payload, label=intro, more=more and offset > 0) + window_note(window),
         payload.get("sales") or [],
         conversation_memory=conversation_memory,
     )
@@ -1550,6 +1573,8 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
     payload: dict = {}
     if place and str(place).strip().lower() != "dubai":
         payload["communities"] = [place]
+        if state.get("catalog_place_level"):
+            payload["catalog_place_level"] = state["catalog_place_level"]
     if beds is not None:
         payload["bedrooms"] = beds
     from app.retrieval.propai_catalog import developers_in_question
@@ -1893,6 +1918,47 @@ Facts (JSON):
 Question: {question}"""
 
 
+def _verified_project_reply(question, answer, project):
+    from app.retrieval.propai_catalog import _agent_id
+
+    card = {
+        "name": project["name"],
+        "community": project.get("master_project") or project.get("area"),
+        "developer_name": project.get("developer"),
+        "entity_type": "project",
+    }
+    if project.get("catalog_key"):
+        card["id"] = _agent_id(project["catalog_key"])
+    return _fast_answer(question, answer, projects=[card], question_type="search")
+
+
+def _verified_project_sales(question, project, conversation_memory):
+    from app.answers.sales_window import sales_window, window_note
+    from app.answers.turn_resolve import _parse_month_year
+    from app.retrieval.propai_catalog import latest_sales
+
+    name = project["name"]
+    window = sales_window(question)
+    month, year = _parse_month_year(question)
+    if year is not None and month is not None:
+        window = {"year": year, "month": month}
+    elif month is not None and year is None:
+        return _fast_answer(question, f"Which year’s sales for **{name}** would you like?")
+    beds = parse_bedrooms(question)
+    if len(beds) > 1:
+        return _fast_answer(question, f"Which bedroom count should I show sales for in **{name}**?")
+    try:
+        payload = latest_sales(project_key=project["key"], bedrooms=beds[0] if beds else None,
+                               limit=_parse_sale_limit(question) or _TRANSACTION_PAGE_SIZE, **window)
+    except Exception as exc:
+        print(f"verified project sales unavailable: {exc}")
+        return _fast_answer(question, f"I couldn’t check sales for **{name}** right now. Please try again.")
+    community = project.get("master_project") or project.get("area")
+    label = name + (f" in {community}" if community else "") + (f" ({_bed_label(beds[0])})" if beds else "")
+    return _transaction_reply(question, _format_transactions([name], payload, label=label) + window_note(window),
+                              payload.get("sales") or [], conversation_memory=conversation_memory)
+
+
 async def _named_project_turn(question, conversation_memory, components=None):
     """A question that names one project, or asks amenities of the projects on screen.
 
@@ -1901,17 +1967,45 @@ async def _named_project_turn(question, conversation_memory, components=None):
     payment plan) plus that project's own sales and rents.
     """
     from app.retrieval.hybrid.question_text import comparison_pair
-    from app.retrieval.propai_catalog import _id_index, project_fact_sheet, project_in_question
+    from app.answers.project_facts import (
+        asks_for_project_sales, explicit_fact_subject, has_unverified_numbers, project_choice, verified_fact_answer,
+    )
+    from app.retrieval.propai_catalog import (
+        _id_index, exact_catalog_area, is_outside_dubai, place_named, project_fact_sheet, project_mention_candidates,
+    )
 
     text = question or ""
     if _PROJECT_TURN_SKIP.search(text) or comparison_pair(text):
         return None
     llm_generate = _llm_generate_from(conversation_memory, components)
-    if llm_generate is None:
+    asked_name = explicit_fact_subject(text)
+    if llm_generate is None and not asked_name and not _DEFINITIONAL_ASK.match(text):
         return None
-    project = await asyncio.to_thread(project_in_question, text)
-    if project:
+    try:
+        candidates = await asyncio.to_thread(project_mention_candidates, text)
+    except Exception:
+        if asked_name:
+            return _fast_answer(text, "I couldn’t verify that project right now. Please try again.")
+        return None
+    project = None
+    if candidates:
+        project, clarify, communities = await asyncio.to_thread(project_choice, text, candidates)
+        if clarify:
+            if communities and conversation_memory is not None:
+                conversation_memory.pending_project_choice = {"question": text, "communities": communities}
+            return _fast_answer(text, clarify)
+        if asks_for_project_sales(text):
+            return await asyncio.to_thread(_verified_project_sales, text, project, conversation_memory)
         targets = [(project["name"], project["key"])]
+    elif asked_name:
+        if asked_name.casefold() == "dubai" or await asyncio.to_thread(exact_catalog_area, asked_name):
+            return None
+        if asks_for_project_sales(text) and (is_outside_dubai(asked_name) or (
+            re.search(r"\b(?:sales|transactions)(?:\s+details)?\s+in\b", text, re.I)
+            and await asyncio.to_thread(place_named, asked_name)
+        )):
+            return None  # The area sales handler owns requests for a wider place.
+        return _fast_answer(text, f'I couldn’t verify a project called **{asked_name}**. Can you confirm its full name and community?')
     elif _AMENITY_ASK.search(text) and _ON_SCREEN_WORDS.search(text):
         ids = await asyncio.to_thread(_id_index)
         targets = [
@@ -1924,26 +2018,45 @@ async def _named_project_turn(question, conversation_memory, components=None):
     else:
         return None
 
+    if project and asked_name and not re.search(r"\b(?:starting price|amenit(?:y|ies)|have|offer)\b", text, re.I):
+        answer = verified_fact_answer(text, project, {})
+        if answer:
+            return _verified_project_reply(text, answer, project)
+
+    if llm_generate is None and not (project and asked_name):
+        if project:
+            return await asyncio.to_thread(_project_detail_turn, text, conversation_memory, project["name"], project.get("catalog_key"))
+        return None
+
     facts = {}
     for name, key in targets:
         sheet = await asyncio.to_thread(project_fact_sheet, key)
         if len(targets) > 1:
             sheet = {k: sheet[k] for k in ("executive_summary", "amenities", "highlights", "project_details") if k in sheet}
         facts[name] = sheet or {"note": "nothing on record"}
+    if project and asked_name:
+        answer = verified_fact_answer(text, project, facts[project["name"]])
+        if answer:
+            return _verified_project_reply(text, answer, project)
     subject = targets[0][0] if len(targets) == 1 else "the projects on screen"
+    if llm_generate is None:
+        return _fast_answer(text, f"I don’t have confirmed details to answer that about **{subject}**.")
+    facts_text = json.dumps(facts, default=str, ensure_ascii=False)[:24000]
     prompt = _PROJECT_FACTS_PROMPT.format(
         subject=subject, question=text.strip(),
-        facts=json.dumps(facts, default=str, ensure_ascii=False)[:24000],
+        facts=facts_text,
     )
     try:
         answer = (await llm_generate(prompt) or "").strip()
     except Exception as exc:
         print(f"named project answer failed: {exc}")
-        return None
-    if not answer:
-        return None
+        answer = ""
+    if not answer or has_unverified_numbers(answer, facts_text + "\n" + subject):
+        missing = f"I couldn’t verify enough details to answer that about **{subject}**."
+        return _verified_project_reply(text, missing, project) if project else _fast_answer(text, missing)
     if len(targets) == 1:
-        turn = await asyncio.to_thread(_project_detail_turn, text, conversation_memory, targets[0][0])
+        turn = await asyncio.to_thread(_project_detail_turn, text, conversation_memory, targets[0][0],
+                                       project.get("catalog_key") if project else None)
         if turn is None:
             turn = _fast_answer(text, answer, question_type="search")
         turn["fast_answer"] = answer
@@ -1995,9 +2108,8 @@ async def _dialogue_followup_turn(question, conversation_memory, components=None
         return None
 
     resolve_started = time.perf_counter()
-    llm_generate = _llm_generate_from(conversation_memory, components)
     resolution = await resolve_followup(
-        question, state, llm_generate=llm_generate
+        question, state, llm_generate=None
     )
     resolve_ms = _elapsed_ms(resolve_started)
     if not resolution or resolution.get("kind") != "continue":
@@ -2133,6 +2245,10 @@ async def _understood_turn(question, conversation_memory, components=None):
     if components is not None:
         # Later fallbacks read this: a guidance/general question must reach the agent, not a project list.
         components["_resolved_action"] = resolution.get("action")
+    if resolution.get("action") == "sales_list" and resolution.get("project_refs"):
+        return _stamp_resolve(await asyncio.to_thread(
+            _transaction_turn, question, conversation_memory, projects=resolution["project_refs"]
+        ))
     if resolution.get("action") == "handovers":
         return _stamp_resolve(
             await asyncio.to_thread(_handover_turn, question, resolution, conversation_memory)
@@ -2196,7 +2312,7 @@ async def _understood_turn(question, conversation_memory, components=None):
     # On-screen project cards beat a place-less sales clarify ("transaction details").
     # The LLM may label a bare "transaction details" as clarify/general; the
     # on-screen project still answers it.
-    if resolution.get("action") in {"sales_list", "clarify", "general", "search", None} and (
+    if resolution.get("subject") != "area" and resolution.get("action") in {"sales_list", "clarify", "general", "search", None} and (
         _TRANSACTION.search(question or "")
     ):
         on_screen = _transaction_subject(question, conversation_memory)
@@ -2218,6 +2334,16 @@ async def _understood_turn(question, conversation_memory, components=None):
 
     # Attribute chips about on-screen projects beat a wrong clarify/search.
     # ("Who is the developer of each of these projects?")
+    if resolution.get("action") == "attribute" and resolution.get("subject") == "shown_projects":
+        attribute = resolution.get("attribute")
+        if attribute in {"developer", "price", "handover", "bedrooms", "amenities", "status", "size"}:
+            # Use the validated field to execute an attribute request without reclassifying its wording.
+            shown = _shown_attribute_response(
+                f"What are their {attribute}?", conversation_memory, {}, time.perf_counter(), None
+            )
+            if shown is not None:
+                shown["question"] = question
+                return _stamp_resolve(shown)
     if resolution.get("action") in {"attribute", "clarify", "search", "general"}:
         shown_early = _shown_attribute_response(
             question, conversation_memory, {}, time.perf_counter(), None
@@ -2228,7 +2354,7 @@ async def _understood_turn(question, conversation_memory, components=None):
     # Phase 7: ask before guessing when slots/confidence are weak.
     if should_clarify(resolution, question):
         updates = state_updates_from_resolution(
-            {**resolution, "action": "clarify"}
+            {**resolution, "pending_action": resolution.get("action"), "action": "clarify"}
         )
         _set_dialogue_state(conversation_memory, updates, replace=True)
         return _stamp_resolve(clarify_turn_payload(question, resolution))
@@ -2304,7 +2430,7 @@ async def _understood_turn(question, conversation_memory, components=None):
     if action in {"search", "project_count", "sales_list", "sales_count"}:
         # After a project shortlist, "recent transaction details" must use the
         # on-screen cards — not area-wide sales from an inherited place.
-        if action == "sales_list":
+        if action == "sales_list" and resolution.get("subject") != "area":
             on_screen = _transaction_subject(question, conversation_memory)
             if on_screen:
                 return _stamp_resolve(
@@ -2317,6 +2443,8 @@ async def _understood_turn(question, conversation_memory, components=None):
         if sale_limit is not None:
             updates = {**updates, "limit": sale_limit}
         _set_dialogue_state(conversation_memory, updates, replace=True)
+        if conversation_memory is not None:
+            conversation_memory.pending_place_choice = None
         if action == "sales_count":
             # Keep listed=False semantics via action sales_count on state.
             _set_dialogue_state(
@@ -2613,7 +2741,7 @@ def _cheapest_sale_turn(question, slots=None, conversation_memory=None):
     return _transaction_reply(question, answer, sales=[sale], followup=False)
 
 
-def _transaction_turn(question, conversation_memory):
+def _transaction_turn(question, conversation_memory, *, projects=None):
     question = repair_typed_question(question)
     # Aggregates (cheapest / highest / average sale) never become a sales list.
     if _sale_stat_kind(question) is not None:
@@ -2622,7 +2750,7 @@ def _transaction_turn(question, conversation_memory):
         )
         if stat_turn is not None:
             return stat_turn
-    if not _TRANSACTION.search(question or ""):
+    if projects is None and not _TRANSACTION.search(question or ""):
         # Short "ok show me" after a count/sales answer — reuse stored filters.
         show_prior = _show_prior_sales_turn(question, conversation_memory)
         if show_prior is not None:
@@ -2662,12 +2790,20 @@ def _transaction_turn(question, conversation_memory):
         resolve_dubai_place,
     )
     # On-screen project cards beat a stale "show prior sales" continue.
-    projects = _transaction_subject(question, conversation_memory)
+    if projects is None:
+        projects = _transaction_subject(question, conversation_memory)
     if not projects:
         show_prior = _show_prior_sales_turn(question, conversation_memory)
         if show_prior is not None:
             return show_prior
     more = bool(_MORE_TRANSACTIONS.search(question or ""))
+    from app.answers.sales_window import sales_window, window_note
+
+    window = sales_window(question)
+    if more and conversation_memory is not None and hasattr(conversation_memory, "get_dialogue_state"):
+        window = conversation_memory.get_dialogue_state().get("sales_window") or window
+    if conversation_memory is not None:
+        _set_dialogue_state(conversation_memory, {"sales_window": window}, replace=False)
     prev_fp = getattr(conversation_memory, "transaction_names", None)
     prev_offset = int(getattr(conversation_memory, "transaction_offset", 0) or 0)
     names = []
@@ -2696,7 +2832,7 @@ def _transaction_turn(question, conversation_memory):
             intro = "these projects"
         fingerprint = "|".join(str(name or "").strip().upper() for name in names if name)
         offset = prev_offset if more and prev_fp == fingerprint else 0
-        payload = recent_sales(names, per_project=_TRANSACTION_PAGE_SIZE, offset=offset)
+        payload = recent_sales(names, per_project=_TRANSACTION_PAGE_SIZE, offset=offset, **window)
     else:
         if not _TRANSACTION_BROWSE.search(question or ""):
             return None
@@ -2727,7 +2863,7 @@ def _transaction_turn(question, conversation_memory):
         resolved = resolve_dubai_place(asked) if asked else None
         place = resolved
         if asked and not resolved:
-            named = recent_sales(asked, per_project=_TRANSACTION_PAGE_SIZE, offset=0)
+            named = recent_sales(asked, per_project=_TRANSACTION_PAGE_SIZE, offset=0, **window)
             if named.get("sales"):
                 payload = named
                 names = [asked]
@@ -2754,7 +2890,7 @@ def _transaction_turn(question, conversation_memory):
             )
             limit = _sale_list_limit(question, prior_state if isinstance(prior_state, dict) else prior)
             payload = latest_sales(
-                place=place, limit=limit, offset=offset, bedrooms=bed
+                place=place, limit=limit, offset=offset, bedrooms=bed, **window
             )
             names = list(dict.fromkeys(
                 str(sale.get("project") or "").strip()
@@ -2782,6 +2918,7 @@ def _transaction_turn(question, conversation_memory):
                     "limit": limit,
                     "source_question": question,
                     "offset": offset,
+                    "sales_window": window,
                 },
             )
     if conversation_memory is not None:
@@ -2794,7 +2931,7 @@ def _transaction_turn(question, conversation_memory):
     # Project names are still remembered on memory for "developer of these" follow-ups.
     return _transaction_reply(
         question,
-        _format_transactions(names, payload, label=intro, more=more and offset > 0),
+        _format_transactions(names, payload, label=intro, more=more and offset > 0) + window_note(window),
         payload.get("sales") or [],
         conversation_memory=conversation_memory,
     )
@@ -2978,9 +3115,36 @@ _DEFINITIONAL_FIELD = re.compile(
 )
 _CHOICE_AGENTS = re.compile(r"^\s*(?:show\s+me\s+)?(?:the\s+)?(?:agents?|brokers?)\s*[.!]?\s*$", re.I)
 _CHOICE_PROPERTIES = re.compile(
-    r"^\s*(?:show\s+me\s+)?(?:the\s+)?(?:propert(?:y|ies)|projects?|listings?)\s*[.!]?\s*$",
+    r"^\s*(?:(?:show\s+me|browse|browsing)\s+)?(?:the\s+)?"
+    r"(?:propert(?:y|ies)|projects?|listings?)\s*[.!]?\s*$",
     re.I,
 )
+_CHOICE_RECENT_SALES = re.compile(r"(?:show me\s+)?(?:the\s+)?(?:latest|recent)\s+sales[.!?]?", re.I)
+_AREA_PROJECT_REQUEST = re.compile(
+    r"(?:(?:now|please)[, ]+)?(?:(?:show(?: me)?|list|browse|find(?: me)?)\s+)?"
+    r"(?:the\s+)?(?:projects?|properties)\s+(?:in|at)\s+(?P<place>.+?)(?:\s+(?:instead|please))?",
+    re.I,
+)
+_AREA_PROJECTS_NAMED_FIRST = re.compile(
+    r"(?:(?:now|please)[, ]+)?(?:show(?: me)?|list|browse|find(?: me)?)\s+"
+    r"(?:the\s+)?(?P<place>.+?)\s+(?:projects|properties)(?:\s+(?:instead|please))?",
+    re.I,
+)
+_AREA_OVERVIEW_REQUEST = re.compile(
+    r"(?:tell me about|what can you tell me about|show me about|give me an overview of)\s+(?P<place>.+?)"
+    r"(?:\s+(?:instead|please))?",
+    re.I,
+)
+_AREA_SWITCH_REQUEST = re.compile(
+    r"(?:(?:now|actually|please)[, ]+)?(?:what about|how about|switch to|change to|try|same in|same for)\s+"
+    r"(?P<place>.+?)(?:\s+(?:instead|please))?",
+    re.I,
+)
+_AREA_RECENT_SALES_REQUEST = re.compile(
+    r"(?:(?:show me|what about)\s+)?(?:the\s+)?(?:recent|latest)\s+sales\s+(?:in\s+)?(?P<place>.+)",
+    re.I,
+)
+_BARE_AREA_NAME = re.compile(r"[a-z][a-z0-9 '\u2019&(),.-]{1,64}", re.I)
 
 
 def _is_definitional_question(question: str) -> bool:
@@ -3092,6 +3256,18 @@ def _apply_pending_place_choice(question, conversation_memory):
     pending = getattr(conversation_memory, "pending_place_choice", None) if conversation_memory else None
     if not pending:
         return question
+    if match := _AREA_PROJECTS_NAMED_FIRST.fullmatch((question or "").strip(" .?!")):
+        from app.retrieval.propai_catalog import exact_catalog_area
+
+        if exact_catalog_area(match["place"]):
+            return question
+    if _CHOICE_RECENT_SALES.fullmatch((question or "").strip()):
+        conversation_memory.pending_place_choice = None
+        return f"Show me recent sales in {pending}"
+    if re.search(r"\b(?:sales?|sold|transactions?|deals?)\b", question or "", re.I):
+        # Sales phrasing must reach the central resolver intact. The broad
+        # listings detector also matches sale requests and used to turn them into projects.
+        return question
     choice = _place_choice_reply(question)
     named = bool(re.search(r"\b(?:in|at|for)\b", question or "", re.I) and _bare_place(question))
     if choice == "agents":
@@ -3105,6 +3281,22 @@ def _apply_pending_place_choice(question, conversation_memory):
             return question
         kind = "listings" if asks_for_listings(question or "") else "projects"
         return f"Show me {kind} in {pending}"
+    return question
+
+
+def _apply_pending_project_choice(question, conversation_memory):
+    pending = getattr(conversation_memory, "pending_project_choice", None)
+    if not pending:
+        return question
+    conversation_memory.pending_project_choice = None
+    text = question.strip(" .?!")
+    if not _BARE_AREA_NAME.fullmatch(text):
+        return question
+    from app.retrieval.propai_catalog import exact_catalog_area
+
+    area = exact_catalog_area(text)
+    if area and area[0].casefold() in {name.casefold() for name in pending["communities"]}:
+        return f"{pending['question'].rstrip(' .?!')} in {area[0]}"
     return question
 
 
@@ -3131,6 +3323,102 @@ def _place_choice_turn(question, place, conversation_memory):
         "context": None,
         "small_talk": None,
     }
+
+
+def _pending_sale_project_turn(name, state, conversation_memory):
+    from app.answers.project_facts import project_choice
+    from app.retrieval.propai_catalog import exact_catalog_area, project_mention_candidates
+
+    try:
+        matches = project_mention_candidates(name)
+        target = name
+        candidates = [row for row in matches if row["name"].casefold() == name.casefold()]
+        if not candidates and (subject := re.fullmatch(r"(.+)\s+in\s+(.+)", name, re.I)):
+            area = exact_catalog_area(subject[2])
+            if area:
+                target = f"{subject[1]} in {area[0]}"
+                candidates = [row for row in matches if row["name"].casefold() == subject[1].casefold()]
+        if not candidates:
+            return None
+        project, clarify, _ = project_choice(target, candidates)
+    except Exception:
+        return _fast_answer(name, "I couldn’t verify that project right now. Please try again.")
+    if clarify:
+        return _fast_answer(name, clarify + " Reply with the project name and community.")
+    source = state.get("source_question") or "Show me recent transactions"
+    result = _verified_project_sales(source, project, conversation_memory)
+    result["question"] = name
+    _set_dialogue_state(conversation_memory, {"source_question": source}, replace=True)
+    conversation_memory.pending_place_choice = None
+    return result
+
+
+def _catalog_area_turn(question, conversation_memory):
+    """Keep simple area requests and short follow-ups scoped to a verified PropAI place."""
+    if conversation_memory is None:
+        return None
+    from app.retrieval.propai_catalog import exact_catalog_area
+
+    text = question.strip(" .?!")
+    state = conversation_memory.get_dialogue_state() if hasattr(
+        conversation_memory, "get_dialogue_state"
+    ) else getattr(conversation_memory, "dialogue_state", None) or {}
+    pending_sales = state.get("action") == "clarify" and state.get("pending_action") == "sales_list"
+    saved = state.get("place"), state.get("catalog_place_level")
+    resume_browse = False
+    match = (_AREA_PROJECT_REQUEST.fullmatch(text) or _AREA_PROJECTS_NAMED_FIRST.fullmatch(text)
+             or _AREA_OVERVIEW_REQUEST.fullmatch(text))
+    if match:
+        area = exact_catalog_area(match["place"])
+        action = "search"
+    elif match := _AREA_RECENT_SALES_REQUEST.fullmatch(text):
+        area = saved if match["place"].lower() == "there" else exact_catalog_area(match["place"])
+        action = "sales_list"
+    elif saved[1] and _CHOICE_PROPERTIES.fullmatch(text) and not asks_for_listings(text):
+        area = saved
+        action = "search"
+        resume_browse = state.get("action") == "search"
+    elif (switch := _AREA_SWITCH_REQUEST.fullmatch(text)) or (
+        _BARE_AREA_NAME.fullmatch(text) and (pending_sales or not _AMBIGUOUS_BLOCK.search(text))
+    ):
+        area = exact_catalog_area(switch["place"] if switch else text)
+        if not area and pending_sales and not switch:
+            return _pending_sale_project_turn(text, state, conversation_memory)
+        previous = state.get("pending_action") if state.get("action") == "clarify" else state.get("action")
+        if switch and previous in {"recommend", "agents"}:
+            return None  # The existing handler keeps the active recommendation or agent task.
+        action = previous if previous in {"sales_list", "sales_count", "search"} else "clarify"
+        resume_browse = action != "clarify"
+    else:
+        return None
+    if not area or not all(area):
+        return None
+    place, level = area
+    if state.get("place") and state["place"].casefold() != place.casefold():
+        # Keep previous turns for conversation history, but stop treating another
+        # area's cards as the active subject if the new area has no results.
+        conversation_memory.active_candidates = []
+        conversation_memory.last_sale_projects = []
+        conversation_memory.transaction_names = None
+        conversation_memory.transaction_offset = 0
+        entities = getattr(conversation_memory, "active_entities", None)
+        if isinstance(entities, dict):
+            entities.update(community=place, sub_community=None, project=None, developer=None)
+    conversation_memory.pending_place_choice = None
+    _set_dialogue_state(conversation_memory, {
+        **(state if resume_browse else {}),
+        "place": place, "catalog_place_level": level, "action": action,
+        "source_question": state.get("source_question") if resume_browse else question,
+        "exclude_names": [], "offset": 0,
+    }, replace=True)
+    if action == "clarify":
+        prepared = _place_choice_turn(question, place, conversation_memory)
+        prepared["fast_answer"] = f"Would you like to browse projects, see recent sales, or find agents in {place}?"
+        return prepared
+    if action in {"sales_list", "sales_count"}:
+        return _execute_sales_from_state(question, conversation_memory)
+    prepared = _execute_search_from_state(question, conversation_memory)
+    return prepared or _fast_answer(question, f"I couldn't load projects for {place} right now. Please try again.")
 
 
 def _inherit_place_for_home_browse(question, conversation_memory, prior=None):
@@ -3445,7 +3733,7 @@ _COMMUNITY_NARROWED = re.compile(
 )
 
 
-def _project_detail_turn(question, conversation_memory=None, name=None):
+def _project_detail_turn(question, conversation_memory=None, name=None, catalog_key=None):
     """Full detail for a named / on-screen project from Prop-AI. No model call.
 
     `name`: the project the turn resolver understood; otherwise it is read from the question.
@@ -3460,13 +3748,13 @@ def _project_detail_turn(question, conversation_memory=None, name=None):
     needle = name.strip().lower()
     for item in _active_projects(conversation_memory):
         label = str(item.get("name") or "").strip()
-        if label.lower() == needle or needle in label.lower():
+        if not catalog_key and label.lower() == needle:
             shown = item
             if label.lower() == needle:
                 break
     rows = []
     try:
-        rows, _ = agent_projects({"name": shown.get("name") if shown else name}, limit=6)
+        rows, _ = agent_projects({"key": catalog_key} if catalog_key else {"name": name}, limit=6)
     except Exception:
         rows = []
     wanted = str((shown or {}).get("name") or name).strip().lower()
@@ -3474,10 +3762,10 @@ def _project_detail_turn(question, conversation_memory=None, name=None):
         row for row in rows
         if str(row.get("name") or "").strip().lower() == wanted
     ]
-    picked = exact[0] if exact else (rows[0] if len(rows) == 1 else None)
+    picked = exact[0] if len(exact) == 1 else None
     if shown:
         merged = dict(shown)
-        if picked:
+        if picked and shown.get("id") and shown.get("id") == picked.get("id"):
             for key, value in picked.items():
                 if value in (None, "", [], {}):
                     continue
@@ -5892,7 +6180,7 @@ def _periods(text):
     return out
 
 
-def _cohort_turn(question):
+def _cohort_turn(question, conversation_memory=None):
     """Dated cohorts from DLD records: the exact month / quarter / year, bedrooms, ready or off-plan, and the measure
     asked for (sale price, AED per sq ft, new vs renewal rents, matched gross yield). ACOT QA R05 / AI-016–AI-022
     got a trailing 12-month sale median whatever was asked."""
@@ -5985,6 +6273,17 @@ def _cohort_turn(question):
              + (". Gross yield = median rent ÷ median sale price for the same area, bedrooms and period (not the same units)." if wants_yield else "."),
              ]
     lines += [f"- {n}" for n in dict.fromkeys(notes)]
+    if len(periods) == 1 and not wants_rent and not wants_yield and conversation_memory is not None:
+        label, start, end = periods[0]
+        calendar_month = start.day == 1 and end.day == 1 and (end.year * 12 + end.month) - (start.year * 12 + start.month) == 1
+        _remember_sale_query(conversation_memory, {
+            "action": "sales_count", "place": place.title(), "bedrooms": bed,
+            "month": start.month if calendar_month else None,
+            "year": start.year if calendar_month else None,
+            "count": r["n"], "source_question": question,
+            "sales_scope": {"date_from": start.isoformat(), "date_to": end.isoformat(),
+                            "apartments": apartments, "status": status, "metric": "psf" if wants_psf else "price"},
+        })
     return _fast_answer(question, "\n".join(lines))
 
 
@@ -6082,6 +6381,7 @@ async def _prepare_acot_turn(question, components):
     components.pop("_carry_companion", None)
     components.pop("_resolved_action", None)  # set per turn by the understanding step
     prepared = await _prepare_acot_turn_inner(question, components)
+    prepared["question"] = question
     carry = components.pop("_carry_companion", None)
     if carry and not prepared.get("broker_companion"):
         prepared["broker_companion"] = carry
@@ -6113,6 +6413,191 @@ async def _prepare_acot_turn(question, components):
     return _ensure_prepared_turn(prepared)
 
 
+async def _route_market_turn(question, components, timing_ms, ask_started):
+    """Choose and execute one market action before any legacy query rewriting."""
+    conversation_memory = components["conversation_memory"]
+    rag_chain = components["rag_chain"]
+
+    from app.answers.developer_inventory import answer_developer_inventory
+
+    inventory_answer = await asyncio.to_thread(answer_developer_inventory, question)
+    if inventory_answer is not None:
+        timing_ms["rewrite"] = 0
+        turn = _fast_answer(question, inventory_answer)
+        turn.update(timing_ms=timing_ms, ask_started=ask_started, rag_chain=rag_chain,
+                    conversation_memory=conversation_memory)
+        return turn
+
+    from app.answers.net_income_comparison import answer_net_income_comparison
+
+    income_answer = await asyncio.to_thread(answer_net_income_comparison, question)
+    if income_answer is not None:
+        turn = _fast_answer(question, income_answer)
+        turn.update(timing_ms=timing_ms, ask_started=ask_started, rag_chain=rag_chain,
+                    conversation_memory=conversation_memory, advice_kind="net_income_comparison")
+        return turn
+
+    area_turn = await asyncio.to_thread(_catalog_area_turn, question, conversation_memory)
+    if area_turn is not None:
+        timing_ms["rewrite"] = 0
+        area_turn.update(timing_ms=timing_ms, ask_started=ask_started, rag_chain=rag_chain,
+                         conversation_memory=conversation_memory)
+        return area_turn
+
+    from app.answers.project_facts import explicit_fact_subject
+
+    named_checked = explicit_fact_subject(question) is not None
+    if named_checked:
+        named = await _named_project_turn(question, conversation_memory, components)
+        if named is not None:
+            named.update(timing_ms=timing_ms, ask_started=ask_started, rag_chain=rag_chain,
+                         conversation_memory=conversation_memory)
+            return named
+
+    # Explicit references to displayed properties retain their transaction action.
+    if (_TRANSACTION.search(question) and _TX_DEIXIS.search(question)
+            and await asyncio.to_thread(_transaction_subject, question, conversation_memory)):
+        transaction = await asyncio.to_thread(_transaction_turn, question, conversation_memory)
+        if transaction is not None:
+            transaction.update(timing_ms=timing_ms, ask_started=ask_started, rag_chain=rag_chain,
+                               conversation_memory=conversation_memory)
+            return transaction
+
+    # Two named areas plus an analytical ask ("Rank Arjan and JVC for net income… which costs could reverse it?"):
+    # the area table from the database, then a short answer to the actual question over those figures (ACOT QA
+    # AI-004, AI-005, AI-010 got a citywide ranking or only one of the two areas).
+    from app.answers.advice_turn import advice_kind as _ak
+
+    cohort = None if _ak(question) == "calc" else await asyncio.to_thread(_cohort_turn, question, conversation_memory)
+    if cohort is not None:
+        cohort.update({"timing_ms": timing_ms, "ask_started": ask_started, "rag_chain": rag_chain,
+                       "conversation_memory": conversation_memory})
+        return cohort
+    pulse = await asyncio.to_thread(_market_pulse_turn, question)
+    if pulse is not None:
+        pulse.update({"timing_ms": timing_ms, "ask_started": ask_started, "rag_chain": rag_chain,
+                      "conversation_memory": conversation_memory})
+        return pulse
+    for record_turn in (_latest_sale_turn, _supply_turn):
+        record = await asyncio.to_thread(record_turn, question)
+        if record is not None:
+            record.update({"timing_ms": timing_ms, "ask_started": ask_started, "rag_chain": rag_chain,
+                           "conversation_memory": conversation_memory})
+            return record
+    two_areas = await _two_area_analysis_turn(question, conversation_memory, components)
+    if two_areas is not None:
+        two_areas.update({"timing_ms": timing_ms, "ask_started": ask_started, "rag_chain": rag_chain,
+                          "conversation_memory": conversation_memory})
+        return two_areas
+
+    # A named project ("starting price of Serenz by Danube", "What is Sartoria") or amenities of the
+    # cards on screen: answer that project from its own facts, never re-list the last browse. Before the
+    # place-inheritance rewrite below, which turns "recent sale of Gallery Villas" into a Sports City browse.
+    named_project = None if named_checked else await _named_project_turn(question, conversation_memory, components)
+    if named_project is not None:
+        named_project["timing_ms"] = timing_ms
+        named_project["ask_started"] = ask_started
+        named_project["rag_chain"] = rag_chain
+        named_project["conversation_memory"] = conversation_memory
+        return named_project
+
+    # Today / latest sale date: calendar + Prop-AI max(instance_date), no LLM.
+    freshness = await asyncio.to_thread(_data_freshness_turn, question)
+    if freshness is not None:
+        freshness["timing_ms"] = timing_ms
+        freshness["ask_started"] = ask_started
+        freshness["rag_chain"] = rag_chain
+        freshness["conversation_memory"] = conversation_memory
+        return freshness
+
+    # "Top 5 developers by sales value": a ranking, answered from the sales table. Before the interpreter step, which
+    # read it as "the highest single sale". Only citywide; a named community goes the normal way.
+    if _DEVELOPER_VALUE_RANK.search(question or ""):
+        _place = extract_place(question)
+        if not _place or str(_place).strip().lower() == "dubai":
+            developer_early = await asyncio.to_thread(_developer_rank_turn, question)
+            if developer_early is not None:
+                developer_early["timing_ms"] = timing_ms
+                developer_early["ask_started"] = ask_started
+                developer_early["rag_chain"] = rag_chain
+                developer_early["conversation_memory"] = conversation_memory
+                return developer_early
+
+    # "Show me that in a bar chart": draw what is on screen, before the interpreter step repeats the old answer.
+    if _CHART_ASK.search(question or ""):
+        chart_early = await asyncio.to_thread(_chart_turn, question, conversation_memory)
+        if chart_early is not None:
+            chart_early["timing_ms"] = timing_ms
+            chart_early["ask_started"] = ask_started
+            chart_early["rag_chain"] = rag_chain
+            chart_early["conversation_memory"] = conversation_memory
+            return chart_early
+
+    # Projects ranked by rental yield: before the interpreter step, which sent it to "ACOT does not have rental yield".
+    if _YIELD_RANK_ASK.search(question or ""):
+        yield_early = await asyncio.to_thread(_yield_projects_turn, question, conversation_memory)
+        if yield_early is not None:
+            yield_early["timing_ms"] = timing_ms
+            yield_early["ask_started"] = ask_started
+            yield_early["rag_chain"] = rag_chain
+            yield_early["conversation_memory"] = conversation_memory
+            return yield_early
+
+    # On-screen compare / best-of-shown before sticky followup/understood —
+    # otherwise LLM resolve re-runs the prior afford with Business Bay + budget.
+    compare_shown_early = await asyncio.to_thread(
+        _compare_shown_turn, question, conversation_memory
+    )
+    if compare_shown_early is not None:
+        compare_shown_early["timing_ms"] = timing_ms
+        compare_shown_early["ask_started"] = ask_started
+        compare_shown_early["rag_chain"] = rag_chain
+        compare_shown_early["conversation_memory"] = conversation_memory
+        return compare_shown_early
+    shortlist_early = await asyncio.to_thread(
+        _shortlist_recommend_turn, question, conversation_memory
+    )
+    if shortlist_early is not None:
+        shortlist_early["timing_ms"] = timing_ms
+        shortlist_early["ask_started"] = ask_started
+        shortlist_early["rag_chain"] = rag_chain
+        shortlist_early["conversation_memory"] = conversation_memory
+        return shortlist_early
+
+    # Deterministic state patches handle paging and explicit filter edits.
+    # The shared resolver interprets remaining messages once, using the original question.
+    followup_turn = await _dialogue_followup_turn(
+        question, conversation_memory, components
+    )
+    if followup_turn is not None:
+        merged = dict(timing_ms)
+        merged.update(followup_turn.get("timing_ms") or {})
+        followup_turn["timing_ms"] = merged
+        followup_turn["ask_started"] = ask_started
+        followup_turn["rag_chain"] = rag_chain
+        followup_turn["conversation_memory"] = conversation_memory
+        return followup_turn
+
+    understood = await _understood_turn(
+        question, conversation_memory, components
+    )
+    if understood is not None:
+        merged = dict(timing_ms)
+        merged.update(understood.get("timing_ms") or {})
+        understood["timing_ms"] = merged
+        understood["ask_started"] = ask_started
+        understood["rag_chain"] = rag_chain
+        understood["conversation_memory"] = conversation_memory
+        return understood
+
+    if components.get("_resolved_action") in {"search", "sales_list", "sales_count", "sales_stat", "project_count"}:
+        unavailable = _fast_answer(question, "I couldn't retrieve the requested records right now. Please try again.")
+        unavailable.update(timing_ms=timing_ms, ask_started=ask_started, rag_chain=rag_chain,
+                           conversation_memory=conversation_memory)
+        return unavailable
+    return None
+
+
 async def _prepare_acot_turn_inner(
     question,
     components
@@ -6128,7 +6613,8 @@ async def _prepare_acot_turn_inner(
     investment_analyzer = components["investment_analyzer"]
     rag_chain = components["rag_chain"]
     conversation_memory = components["conversation_memory"]
-    question = repair_typed_question(question)
+    if getattr(conversation_memory, "pending_project_choice", None):
+        question = await asyncio.to_thread(_apply_pending_project_choice, question, conversation_memory)
     question = _apply_pending_place_choice(question, conversation_memory)
 
     timing_ms = {}
@@ -6246,44 +6732,12 @@ async def _prepare_acot_turn_inner(
             })
             return advice
 
-    # Two named areas plus an analytical ask ("Rank Arjan and JVC for net income… which costs could reverse it?"):
-    # the area table from the database, then a short answer to the actual question over those figures (ACOT QA
-    # AI-004, AI-005, AI-010 got a citywide ranking or only one of the two areas).
-    from app.answers.advice_turn import advice_kind as _ak
+    routed = await _route_market_turn(question, components, timing_ms, ask_started)
+    if routed is not None:
+        return routed
 
-    cohort = None if _ak(question) == "calc" else await asyncio.to_thread(_cohort_turn, question)
-    if cohort is not None:
-        cohort.update({"timing_ms": timing_ms, "ask_started": ask_started, "rag_chain": rag_chain,
-                       "conversation_memory": conversation_memory})
-        return cohort
-    pulse = await asyncio.to_thread(_market_pulse_turn, question)
-    if pulse is not None:
-        pulse.update({"timing_ms": timing_ms, "ask_started": ask_started, "rag_chain": rag_chain,
-                      "conversation_memory": conversation_memory})
-        return pulse
-    for record_turn in (_latest_sale_turn, _supply_turn):
-        record = await asyncio.to_thread(record_turn, question)
-        if record is not None:
-            record.update({"timing_ms": timing_ms, "ask_started": ask_started, "rag_chain": rag_chain,
-                           "conversation_memory": conversation_memory})
-            return record
-    two_areas = await _two_area_analysis_turn(question, conversation_memory, components)
-    if two_areas is not None:
-        two_areas.update({"timing_ms": timing_ms, "ask_started": ask_started, "rag_chain": rag_chain,
-                          "conversation_memory": conversation_memory})
-        return two_areas
-
-    # A named project ("starting price of Serenz by Danube", "What is Sartoria") or amenities of the
-    # cards on screen: answer that project from its own facts, never re-list the last browse. Before the
-    # place-inheritance rewrite below, which turns "recent sale of Gallery Villas" into a Sports City browse.
-    named_project = await _named_project_turn(question, conversation_memory, components)
-    if named_project is not None:
-        named_project["timing_ms"] = timing_ms
-        named_project["ask_started"] = ask_started
-        named_project["rag_chain"] = rag_chain
-        named_project["conversation_memory"] = conversation_memory
-        return named_project
-
+    # Legacy retrieval still uses typo normalization; the central router sees the original words.
+    question = repair_typed_question(question)
     # After clarify: rewrite to a clean browse so SQL can answer (low tokens).
     prior = prior_anchor_question(conversation_memory, question)
     if not prior:
@@ -6309,96 +6763,6 @@ async def _prepare_acot_turn_inner(
 
     # "show me two-bedroom apartments" after a JVC browse → keep that place on SQL.
     question = _inherit_place_for_home_browse(question, conversation_memory, prior)
-
-    # Today / latest sale date: calendar + Prop-AI max(instance_date), no LLM.
-    freshness = await asyncio.to_thread(_data_freshness_turn, question)
-    if freshness is not None:
-        freshness["timing_ms"] = timing_ms
-        freshness["ask_started"] = ask_started
-        freshness["rag_chain"] = rag_chain
-        freshness["conversation_memory"] = conversation_memory
-        return freshness
-
-    # "Top 5 developers by sales value": a ranking, answered from the sales table. Before the interpreter step, which
-    # read it as "the highest single sale". Only citywide; a named community goes the normal way.
-    if _DEVELOPER_VALUE_RANK.search(question or ""):
-        _place = extract_place(question)
-        if not _place or str(_place).strip().lower() == "dubai":
-            developer_early = await asyncio.to_thread(_developer_rank_turn, question)
-            if developer_early is not None:
-                developer_early["timing_ms"] = timing_ms
-                developer_early["ask_started"] = ask_started
-                developer_early["rag_chain"] = rag_chain
-                developer_early["conversation_memory"] = conversation_memory
-                return developer_early
-
-    # "Show me that in a bar chart": draw what is on screen, before the interpreter step repeats the old answer.
-    if _CHART_ASK.search(question or ""):
-        chart_early = await asyncio.to_thread(_chart_turn, question, conversation_memory)
-        if chart_early is not None:
-            chart_early["timing_ms"] = timing_ms
-            chart_early["ask_started"] = ask_started
-            chart_early["rag_chain"] = rag_chain
-            chart_early["conversation_memory"] = conversation_memory
-            return chart_early
-
-    # Projects ranked by rental yield: before the interpreter step, which sent it to "ACOT does not have rental yield".
-    if _YIELD_RANK_ASK.search(question or ""):
-        yield_early = await asyncio.to_thread(_yield_projects_turn, question, conversation_memory)
-        if yield_early is not None:
-            yield_early["timing_ms"] = timing_ms
-            yield_early["ask_started"] = ask_started
-            yield_early["rag_chain"] = rag_chain
-            yield_early["conversation_memory"] = conversation_memory
-            return yield_early
-
-    # On-screen compare / best-of-shown before sticky followup/understood —
-    # otherwise LLM resolve re-runs the prior afford with Business Bay + budget.
-    compare_shown_early = await asyncio.to_thread(
-        _compare_shown_turn, question, conversation_memory
-    )
-    if compare_shown_early is not None:
-        compare_shown_early["timing_ms"] = timing_ms
-        compare_shown_early["ask_started"] = ask_started
-        compare_shown_early["rag_chain"] = rag_chain
-        compare_shown_early["conversation_memory"] = conversation_memory
-        return compare_shown_early
-    shortlist_early = await asyncio.to_thread(
-        _shortlist_recommend_turn, question, conversation_memory
-    )
-    if shortlist_early is not None:
-        shortlist_early["timing_ms"] = timing_ms
-        shortlist_early["ask_started"] = ask_started
-        shortlist_early["rag_chain"] = rag_chain
-        shortlist_early["conversation_memory"] = conversation_memory
-        return shortlist_early
-
-    # Production RAG pattern (NVIDIA AI-Q / OpenAI tool routing / Microsoft agent
-    # routers): LLM understands the turn FIRST. Phrase regexes are only a cold
-    # fallback when the LLM is unavailable or returns nothing usable.
-    followup_turn = await _dialogue_followup_turn(
-        question, conversation_memory, components
-    )
-    if followup_turn is not None:
-        merged = dict(timing_ms)
-        merged.update(followup_turn.get("timing_ms") or {})
-        followup_turn["timing_ms"] = merged
-        followup_turn["ask_started"] = ask_started
-        followup_turn["rag_chain"] = rag_chain
-        followup_turn["conversation_memory"] = conversation_memory
-        return followup_turn
-
-    understood = await _understood_turn(
-        question, conversation_memory, components
-    )
-    if understood is not None:
-        merged = dict(timing_ms)
-        merged.update(understood.get("timing_ms") or {})
-        understood["timing_ms"] = merged
-        understood["ask_started"] = ask_started
-        understood["rag_chain"] = rag_chain
-        understood["conversation_memory"] = conversation_memory
-        return understood
 
     # --- Offline / regex safety net only (LLM did not handle this turn) ---
     project_count = await asyncio.to_thread(
@@ -6976,6 +7340,7 @@ _NO_ANSWER = ("I couldn't complete that answer right now because the AI service 
 
 def _finalize_acot_turn(prepared, answer, answer_started):
     prepared = _ensure_prepared_turn(prepared)
+    answer = public_answer_text(answer)
     timing_ms = dict(prepared.get("timing_ms") or {})
     timing_ms["answer"] = _elapsed_ms(answer_started)
     if prepared.get("ask_started") is not None:
@@ -7010,29 +7375,43 @@ def _finalize_acot_turn(prepared, answer, answer_started):
     # Suggested next questions — same chips stream clients get via `followups`.
     followups = _followup_questions(prepared)
     if followups:
-        response["followups"] = followups
+        response["followups"] = [public_answer_text(text) for text in followups]
     companion = prepared.get("broker_companion")
     if isinstance(companion, dict):
         response["companion"] = {
             "source": companion.get("source"),
             "leads": companion.get("leads") or [],
-            "draft": companion.get("draft"),
-            "suggestions": companion.get("suggestions") or followups or [],
+            "draft": public_summary_text(companion.get("draft")),
+            "suggestions": [public_answer_text(text) for text in (companion.get("suggestions") or followups or [])],
             "claimCandidates": companion.get("claimCandidates") or [],
         }
     return response
 
 
-async def ask_acot(
-    question,
-    components
-):
-    prepared = await _prepare_acot_turn(
-        question,
-        components
-    )
+async def _prepare_chat_turn(question, components, language):
+    memory = components.get("conversation_memory")
+    canonical = await english_search_question(question, _llm_generate_from(memory, components))
+    if canonical is None:
+        prepared = _fast_answer(question, HINDI_CLARIFY if language == "hi" else
+                                "Which area or project would you like to know about, and what should I check?")
+        prepared["conversation_memory"] = memory
+    else:
+        prepared = await _prepare_acot_turn(canonical, components)
+    prepared["question"] = question
+    if language == "hi":
+        answer = await _render_chat_answer(prepared)
+        companion_suffix = prepared.pop("companion_suffix", None)
+        if companion_suffix:
+            answer += f"\n\n{companion_suffix}"
+        prepared["fast_answer"] = await hindi_answer(
+            public_answer_text(answer), prepared, _llm_generate_from(memory, components)
+        )
+        prepared["use_fast"] = True
+        prepared["reply_language"] = "hi"
+    return prepared
 
-    answer_started = time.perf_counter()
+
+async def _render_chat_answer(prepared):
     if prepared["use_fast"]:
         answer = prepared["fast_answer"]
     else:
@@ -7041,7 +7420,13 @@ async def ask_acot(
             context=prepared["context"],
             question_type=prepared["question_type"]
         )
-    answer = answer if (answer or "").strip() else _NO_ANSWER
+    return answer if (answer or "").strip() else _NO_ANSWER
+
+
+async def ask_acot(question, components, language=None):
+    prepared = await _prepare_chat_turn(question, components, reply_language(question, language))
+    answer_started = time.perf_counter()
+    answer = await _render_chat_answer(prepared)
     if prepared.get("companion_suffix"):
         answer = f"{answer}\n\n{prepared['companion_suffix']}"
 
@@ -7240,6 +7625,13 @@ def _listing_followup_chips(place, listings):
 
 
 def _followup_questions(prepared):
+    if prepared.get("reply_language") == "hi":
+        summary = prepared.get("structured_summary") or {}
+        if summary.get("projects"):
+            return ["हाल की बिक्री दिखाओ"]
+        if summary.get("transactions"):
+            return ["और बिक्री दिखाओ"]
+        return []
     question = prepared.get("question") or ""
 
     companion = prepared.get("broker_companion") or {}
@@ -7463,8 +7855,9 @@ async def stream_acot(
     # per request (which interleaved output across concurrent requests).
     early = {}
     hook_token = None
+    language = reply_language(question, language)
     # Document and investment requests wait for the full result: brochures and market signals are added after the agent.
-    if mode == "voice" and not _DOC_ASK.search(question or "") and not _INVEST_ASK.search(question or ""):
+    if mode == "voice" and language != "hi" and not _DOC_ASK.search(question or "") and not _INVEST_ASK.search(question or ""):
         loop = asyncio.get_running_loop()
 
         def start_early(tool_outputs):
@@ -7475,7 +7868,7 @@ async def stream_acot(
                 components["rag_chain"].llm, question, seed, components.get("user_name"), language)))
 
         hook_token = _agent_results_hook.set(start_early)
-    preparing = asyncio.create_task(_prepare_acot_turn(question, components))
+    preparing = asyncio.create_task(_prepare_chat_turn(question, components, language))
     try:
         # Send the early spoken reply while the written answer is still being made.
         while not preparing.done():
@@ -7509,7 +7902,7 @@ async def stream_acot(
             components.get("user_name"),
             language,
         )
-        if mode == "voice"
+        if mode == "voice" and language != "hi"
         else None
     )
 
@@ -7525,7 +7918,9 @@ async def stream_acot(
             for event in spoken_so_far():
                 yield event
         if prepared["use_fast"]:
-            answer = prepared["fast_answer"] or _NO_ANSWER
+            answer = public_answer_text(prepared["fast_answer"] or _NO_ANSWER)
+            if mode == "voice" and language == "hi":
+                yield ("speech", {"type": "speech", "text": answer})
             for piece in _iter_typewriter_pieces(answer):
                 yield (
                     "delta",
@@ -7536,6 +7931,7 @@ async def stream_acot(
                 await asyncio.sleep(0.001)
         else:
             parts = []
+            reply_stream = PublicAnswerStream()
 
             async for delta in prepared["rag_chain"].stream_answer(
                 question=prepared["standalone_question"],
@@ -7545,14 +7941,17 @@ async def stream_acot(
                 if not delta:
                     continue
 
-                parts.append(delta)
-                yield (
-                    "delta",
-                    {"type": "delta", "text": delta}
-                )
+                text = reply_stream.push(delta)
+                if text:
+                    parts.append(text)
+                    yield ("delta", {"type": "delta", "text": text})
                 for event in spoken_so_far():
                     yield event
 
+            text = reply_stream.finish()
+            if text:
+                parts.append(text)
+                yield ("delta", {"type": "delta", "text": text})
             answer = "".join(parts).strip()
 
             if not answer:
@@ -7561,7 +7960,7 @@ async def stream_acot(
                 yield ("delta", {"type": "delta", "text": answer})
 
         if prepared.get("companion_suffix"):
-            tail = f"\n\n{prepared['companion_suffix']}"
+            tail = public_answer_text(f"\n\n{prepared['companion_suffix']}")
             for piece in _iter_typewriter_pieces(tail):
                 yield ("delta", {"type": "delta", "text": piece})
                 await asyncio.sleep(0.001)
@@ -7571,7 +7970,7 @@ async def stream_acot(
         if followups:
             yield (
                 "followups",
-                {"type": "followups", "questions": followups}
+                {"type": "followups", "questions": [public_answer_text(text) for text in followups]}
             )
 
         if speech:
@@ -7581,6 +7980,8 @@ async def stream_acot(
             async for text in speech.rest():
                 yield ("speech", {"type": "speech", "text": text})
             yield ("speech_done", {"type": "speech_done", "ok": speech.ok})
+        elif mode == "voice" and language == "hi":
+            yield ("speech_done", {"type": "speech_done", "ok": True})
 
         yield (
             "done",

@@ -33,8 +33,7 @@ _REF_HINT = re.compile(
 # Deixis / meta-ask about the current result set (state-gated, not sentence routes).
 _EXPLAIN_HINT = re.compile(
     r"\b(?:why|explain|reason|because|good(?:\s+for)?|fit|suit|makes?\s+sense|"
-    r"strong(?:est)?|recommend(?:ation)?)\b|"
-    r"\b(?:these|those|them|they|this|that)\b",
+    r"strong(?:est)?|recommend(?:ation)?)\b",
     re.I,
 )
 _NEW_TASK = re.compile(
@@ -462,6 +461,10 @@ def _offline_resolve(question: str, state: dict[str, Any]) -> dict[str, Any]:
             or sales_slot_tweak
             or token_count <= 5
             or bool(_REF_HINT.search(text))
+            or bool(re.search(
+                r"\b(?:raise|increase|lower|reduce|change|update|set|adjust)\b.*"
+                r"\b(?:budget|bedrooms?|beds?)\b", text, re.I
+            ))
         )
     )
     if patch and not slot_tweak_only:
@@ -634,6 +637,18 @@ def apply_followup(
     if not resolution or resolution.get("kind") != "continue":
         return None
     updates = dict(resolution.get("patch") or {})
+    if updates and not resolution.get("more"):
+        # A changed filter starts a new result set; old page exclusions must not hide matches.
+        updates["exclude_names"] = []
+        updates["offset"] = 0
+        scope = dict((state or {}).get("sales_scope") or {})
+        if scope:
+            if "month" in updates or "year" in updates:
+                scope.pop("date_from", None)
+                scope.pop("date_to", None)
+            if "ready_only" in updates:
+                scope["status"] = "Existing" if updates["ready_only"] else None
+            updates["sales_scope"] = scope
     if resolution.get("action"):
         updates["action"] = resolution["action"]
     if resolution.get("more"):

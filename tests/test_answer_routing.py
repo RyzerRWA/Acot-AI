@@ -2625,7 +2625,8 @@ def test_transaction_details_after_recommend_uses_on_screen_projects(monkeypatch
 
     calls = {"recent": [], "latest": []}
 
-    def fake_recent(names, per_project=5, offset=0):
+    def fake_recent(names, per_project=5, offset=0, *, months=None):
+        assert months == 12
         calls["recent"].append(list(names or []))
         return {
             "sales": [

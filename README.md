@@ -138,7 +138,7 @@ Create a root `.env` file with the required settings:
 
 ```dotenv
 DATABASE_URL=postgresql://USER:PASSWORD@HOST:5432/DATABASE
-AICREDITS_API_KEY=your_api_key
+OPENAI_API_KEY=your_api_key
 ```
 
 Do not commit `.env` or paste real credentials into source code, logs, or documentation.
@@ -148,12 +148,12 @@ Do not commit `.env` or paste real credentials into source code, logs, or docume
 | Variable | Required | Purpose |
 |---|---:|---|
 | `DATABASE_URL` | Yes | PostgreSQL connection string for project, vector, rental, and related data. |
-| `AICREDITS_API_KEY` | Yes for model-backed flows | API key for the OpenAI-compatible AICredits endpoint. |
-| `AICREDITS_BASE_URL` | No | AICredits API base URL; defaults to `https://api.aicredits.in/v1`. |
-| `AICREDITS_MODEL` | No | Primary model; defaults to `openai/gpt-4o-mini`. |
-| `AICREDITS_FALLBACK_MODELS` | No | Comma-separated fallback model names for the rental agent. |
-| `AICREDITS_MAX_CONCURRENCY` | No | Concurrent LLM-call limit. |
-| `AICREDITS_QUEUE_TIMEOUT_SECONDS` | No | Maximum wait for an available LLM-call slot. |
+| `OPENAI_API_KEY` | Yes for model-backed flows | OpenAI API key used for chat and account summaries. |
+| `OPENAI_BASE_URL` | No | OpenAI API base URL. Defaults to `https://api.openai.com/v1`. |
+| `OPENAI_MODEL` | No | Model used for chat and account summaries. Defaults to `gpt-6-luna`. |
+| `OPENAI_FALLBACK_MODELS` | No | Comma-separated fallback model names for the rental agent. |
+| `OPENAI_MAX_CONCURRENCY` | No | Concurrent LLM-call limit. |
+| `OPENAI_QUEUE_TIMEOUT_SECONDS` | No | Maximum wait for an available LLM-call slot. |
 | `ACOT_MAX_INFLIGHT_CHATS` | No | Maximum admitted chat requests; defaults to `40`. |
 | `ACOT_CHAT_ADMIT_TIMEOUT_SECONDS` | No | Time to wait for a chat slot before returning busy. |
 | `ACOT_SESSION_MAX` / `ACOT_SESSION_TTL` | No | Maximum cached API sessions and idle session lifetime. |
@@ -161,7 +161,6 @@ Do not commit `.env` or paste real credentials into source code, logs, or docume
 | `PHOTOS_BASE_URL` | No | Base URL used when constructing rental listing photo links. |
 | `ACOT_PERSIST_SESSIONS` | No | Enables persistent rental-agent session storage when set to a truthy value. |
 | `ACOT_USE_AGENT` | No | Enables the optional agent path when set to a truthy value. |
-| `SUMMARY_AICREDITS_API_KEY`, `SUMMARY_AICREDITS_BASE_URL`, `SUMMARY_AICREDITS_MODEL` | No | Account summaries use the chat provider and model by default. Set both summary credentials to use a dedicated provider, or set the summary model alone to choose a different model on the chat provider. |
 
 The code loads environment variables from `.env` where configured. Do not copy production credentials into local or example configuration files.
 

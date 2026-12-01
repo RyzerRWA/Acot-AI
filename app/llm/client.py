@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import os
 import time
 from collections import OrderedDict
@@ -7,15 +8,14 @@ from threading import Lock
 
 from openai import AsyncOpenAI
 
-from app.core.config import OPENAI_API_KEY, OPENAI_BASE_URL, OPENAI_MODEL, llm_chat_extras
+from app.core.config import OPENAI_API_KEY, OPENAI_BASE_URL, chat_model, llm_chat_extras
 from app.subscription.token_usage import (
     add_tokens,
     get_tokens,
 )
 
-# Limits concurrent in-flight LLM calls to OpenAI. The provider's
-# concurrency cap is ~5, so anything above that risks HTTP 429s.
-_LLM_CONCURRENCY = int(os.getenv("LLM_MAX_CONCURRENCY", "10"))
+# Limits concurrent in-flight model calls.
+_LLM_CONCURRENCY = int(os.getenv("OPENAI_MAX_CONCURRENCY", "10"))
 _llm_semaphore = asyncio.Semaphore(_LLM_CONCURRENCY)
 
 # How long a request may wait for a free LLM slot before we give
@@ -23,7 +23,7 @@ _llm_semaphore = asyncio.Semaphore(_LLM_CONCURRENCY)
 # as clients hanging until their own timeout (e.g. 120s).
 
 _LLM_QUEUE_TIMEOUT_SECONDS = float(
-    os.getenv("LLM_QUEUE_TIMEOUT_SECONDS", "15")
+    os.getenv("OPENAI_QUEUE_TIMEOUT_SECONDS", "15")
 )
 
 # Whether a cached LLM response counts against the caller's usage quota.
@@ -42,17 +42,13 @@ class LLMQueueTimeoutError(RuntimeError):
     """No LLM slot freed up within the queue budget."""
 
 
-class LLMClient:
-    """
-    ACOT LLM client: OpenAI (OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL).
-    """
+class OpenAIClient:
+    """ACOT chat client with bounded concurrency and response caching."""
 
     def __init__(self):
 
         if not OPENAI_API_KEY:
-            raise ValueError(
-                "OPENAI_API_KEY is not configured."
-            )
+            raise ValueError("OPENAI_API_KEY is not configured.")
 
         self.client = AsyncOpenAI(
             base_url=OPENAI_BASE_URL,
@@ -70,7 +66,7 @@ class LLMClient:
         # Output token limit.
         self.max_output_tokens = int(
             os.getenv(
-                "LLM_MAX_OUTPUT_TOKENS",
+                "OPENAI_MAX_OUTPUT_TOKENS",
                 "800",
             )
         )
@@ -244,6 +240,7 @@ class LLMClient:
         model: str,
         prompt: str,
         max_output_tokens=None,
+        response_format=None,
     ):
 
         response = await self.client.chat.completions.create(
@@ -261,6 +258,7 @@ class LLMClient:
                 else self.max_output_tokens
             ),
             temperature=0,  # same question, same answer
+            **({"response_format": response_format} if response_format else {}),
             **llm_chat_extras(model),
         )
 
@@ -285,19 +283,19 @@ class LLMClient:
 
         if not response:
             raise RuntimeError(
-                "LLM returned an empty response."
+                "OpenAI returned an empty response."
             )
 
         if not response.choices:
             raise RuntimeError(
-                "LLM returned no choices."
+                "OpenAI returned no choices."
             )
 
         message = response.choices[0].message
 
         if not message:
             raise RuntimeError(
-                "LLM returned an empty message."
+                "OpenAI returned an empty message."
             )
 
         content = self._message_text(
@@ -306,7 +304,7 @@ class LLMClient:
 
         if not content:
             raise RuntimeError(
-                "LLM returned no text content."
+                "OpenAI returned no text content."
             )
 
         return content.strip()
@@ -346,7 +344,7 @@ class LLMClient:
 
         if not stream:
             raise RuntimeError(
-                "LLM returned an empty response."
+                "OpenAI returned an empty response."
             )
 
         async for chunk in stream:
@@ -478,7 +476,7 @@ class LLMClient:
             or "rate limit" in lowered
         ):
             return (
-                f"LLM rate limit reached "
+                f"OpenAI rate limit reached "
                 f"for model '{model}': {message}"
             )
 
@@ -489,12 +487,12 @@ class LLMClient:
             or "unauthorized" in lowered
         ):
             return (
-                f"LLM authentication/access "
+                f"OpenAI authentication/access "
                 f"error for model '{model}': {message}"
             )
 
         return (
-            f"LLM generation failed on "
+            f"OpenAI generation failed on "
             f"model '{model}': {message}"
         )
 
@@ -506,6 +504,8 @@ class LLMClient:
         self,
         prompt: str,
         max_output_tokens=None,
+        *,
+        response_format=None,
     ):
 
         if not prompt:
@@ -516,7 +516,7 @@ class LLMClient:
         model = self.model
 
         cache_key = self._cache_key(
-            prompt,
+            prompt + (json.dumps(response_format, sort_keys=True) if response_format else ""),
             model,
         )
 
@@ -527,7 +527,7 @@ class LLMClient:
         if cached is not None:
 
             print(
-                f"LLM cache hit: {model}"
+                f"OpenAI cache hit: {model}"
             )
 
             cached_text, cached_tokens = cached
@@ -564,7 +564,7 @@ class LLMClient:
                     ]
 
                     print(
-                        f"LLM temporary "
+                        f"OpenAI temporary "
                         f"failure on {model}. "
                         f"Retrying in "
                         f"{delay:.1f}s "
@@ -584,6 +584,7 @@ class LLMClient:
                             max_output_tokens=(
                                 max_output_tokens
                             ),
+                            **({"response_format": response_format} if response_format else {}),
                         )
                     )
                 finally:
@@ -624,10 +625,16 @@ class LLMClient:
                 break
 
         raise RuntimeError(
-            "LLM generation failed on "
+            "OpenAI generation failed on "
             f"model '{model}'. "
             f"Last error: {last_error}"
         ) from last_error
+
+    async def generate_structured(self, prompt: str, schema: dict) -> str:
+        return await self.generate(prompt, max_output_tokens=1200, response_format={
+            "type": "json_schema",
+            "json_schema": {"name": "acot_route", "strict": True, "schema": schema},
+        })
 
     # =========================================================
     # STREAM
@@ -665,7 +672,7 @@ class LLMClient:
         if cached is not None:
 
             print(
-                f"LLM cache hit: {model}"
+                f"OpenAI cache hit: {model}"
             )
 
             cached_text, cached_tokens = cached
@@ -700,7 +707,7 @@ class LLMClient:
                     ]
 
                     print(
-                        f"LLM temporary "
+                        f"OpenAI temporary "
                         f"failure on {model}. "
                         f"Retrying in "
                         f"{delay:.1f}s "
@@ -740,7 +747,7 @@ class LLMClient:
                 if not response:
 
                     raise RuntimeError(
-                        "LLM returned no text content."
+                        "OpenAI returned no text content."
                     )
 
                 self._set_cached(
@@ -787,7 +794,7 @@ class LLMClient:
                 break
 
         raise RuntimeError(
-            "LLM generation failed on "
+            "OpenAI generation failed on "
             f"model '{model}'. "
             f"Last error: {last_error}"
         ) from last_error

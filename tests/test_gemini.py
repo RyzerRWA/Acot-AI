@@ -1,9 +1,9 @@
 import asyncio
 
-from app.llm.client import LLMClient
+from app.llm.client import OpenAIClient
 
 
-llm = LLMClient()
+llm = OpenAIClient()
 
 
 response = asyncio.run(llm.generate(
