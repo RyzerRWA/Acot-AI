@@ -97,6 +97,37 @@ async def capture(url: str, timeout_ms: int = 45_000) -> dict:
             except Exception:
                 pass
 
+            # Unit-type / bedroom / floor-plan tabs often hide the other options until clicked.
+            tab_texts: list[str] = []
+            try:
+                tabs = page.locator("button, [role='tab'], summary")
+                tab_count = min(await tabs.count(), 80)
+                clicked = 0
+                seen_labels: set[str] = set()
+                for idx in range(tab_count):
+                    if clicked >= 12:
+                        break
+                    el = tabs.nth(idx)
+                    try:
+                        if not await el.is_visible():
+                            continue
+                        label = re.sub(r"\s+", " ", (await el.inner_text() or "").strip())
+                        if not label or len(label) > 40 or label.lower() in seen_labels:
+                            continue
+                        if not re.search(r"^(?:studio|[1-6]\s*(?:\+\s*)?(?:bed|br|bhk|bedroom)s?|penthouse|townhouse|villa|floor\s*plan|unit\s*type)s?\b", label, re.I):
+                            continue
+                        seen_labels.add(label.lower())
+                        await el.click(timeout=1500)
+                        clicked += 1
+                        await page.wait_for_timeout(250)
+                        snap = await page.inner_text("body")
+                        if snap:
+                            tab_texts.append(f"[{label}]\n" + re.sub(r"\n\s*\n+", "\n", snap)[:4000])
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+
             embedded = await page.evaluate(
                 """() => {
                   const out = [...document.querySelectorAll('script[type*="json"], script#__NEXT_DATA__')].map(s => s.textContent || '');
@@ -179,12 +210,24 @@ async def capture(url: str, timeout_ms: int = 45_000) -> dict:
         if cleaned.startswith("https://") and not NOT_PHOTO.search(cleaned):
             seen.setdefault(cleaned, None)
 
+    body_text = re.sub(r"\n\s*\n+", "\n", text)
+    if tab_texts:
+        extra_lines: list[str] = []
+        seen_lines = set(body_text.splitlines())
+        for chunk in tab_texts:
+            for line in chunk.splitlines():
+                if line not in seen_lines:
+                    seen_lines.add(line)
+                    extra_lines.append(line)
+        if extra_lines:
+            body_text = body_text + "\n" + "\n".join(extra_lines)
+
     return {
         "url": url,
         "title": title[:300],
         "meta": meta,
         "data": data[:60_000],
-        "text": re.sub(r"\n\s*\n+", "\n", text)[:15_000],
+        "text": body_text[:20_000],
         "images": list(seen)[:150],
         "jsonResponses": len(network),
     }
