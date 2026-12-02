@@ -55,9 +55,7 @@ class OpenAIClient:
             api_key=OPENAI_API_KEY,
         )
 
-        self.model = (
-            OPENAI_MODEL
-        )
+        self.model = chat_model()
 
         # One retry of the same model.
         self.max_retries = 2

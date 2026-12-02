@@ -4,7 +4,7 @@ ACOT video generation service — separate from the chat API.
 Run (from Acot-AI- folder):
   uvicorn video_api:app --host 0.0.0.0 --port 8090
 
-Nest should call VIDEO_API_URL=http://127.0.0.1:8090
+Nest calls the deployed service via VIDEO_API_URL.
 Chat stays on :8080 (api:app). Do not mount this router into api.py.
 """
 
@@ -33,19 +33,16 @@ app = FastAPI(
     docs_url="/docs",
 )
 
-# Nest is the only caller in production; CORS is for local debugging only.
-_origins = [
-    o.strip()
-    for o in (os.getenv("VIDEO_CORS_ORIGINS") or "http://localhost:4000,http://127.0.0.1:4000").split(",")
-    if o.strip()
-]
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_origins or ["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Nest is the only caller (server-to-server); CORS only when VIDEO_CORS_ORIGINS is set.
+_origins = [o.strip() for o in os.getenv("VIDEO_CORS_ORIGINS", "").split(",") if o.strip()]
+if _origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
 app.include_router(video_router)
 
