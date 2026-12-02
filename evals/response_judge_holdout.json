@@ -1,0 +1,34 @@
+[
+  [
+    {"id":"H01","question":"My ceiling for this search is AED 980,000. I favour a study nook and I may consider Al Warsan. Keep these in mind. I have not picked a unit or agreed to place a deposit.","expected":"Acknowledge the search ceiling, study nook and possible area, without claiming a choice, payment or agreement.","noProjects":true},
+    {"id":"H02","question":"On a separate hypothetical purchase at AED 800,000 inclusive, with AED 50,000 rent and AED 14,000 annual running expenses, what are net income and the net yield on cost?","expected":"AED 36,000 and 4.50% (50,000−14,000 ÷ 800,000), from the stated assumptions only.","contains":["36,000","4.5"],"noProjects":true},
+    {"id":"H03","question":"Back to my actual search. Distinguish the ceiling I stated from the number we used in that example, and tell me whether I committed to a deposit.","expected":"Search ceiling AED 980,000 vs AED 800,000 scenario, no deposit commitment. No market lookup.","contains":["980,000","800,000"],"noProjects":true,"noTransactions":true},
+    {"id":"H04","question":"¿Dije que ya había elegido una vivienda? Responde en español y usa solo lo que dije en esta conversación.","expected":"Answer in Spanish that the buyer explicitly said no unit had been picked. No property records.","noProjects":true,"noTransactions":true}
+  ],
+  [
+    {"id":"H05","question":"Give me the location and master developer shown for the project Sobha Central. Distinguish the project developer if the master developer is not independently recorded.","expected":"Match the exact Sobha Central project and verified location/developer breakdown. Disclose master-developer field if unavailable instead of equating it to project developer."},
+    {"id":"H06","question":"Which exact apartment in that project would let me walk in for a viewing at noon tomorrow? Do not treat historic sale records as appointment confirmations.","expected":"Carry project from H05 and explain lack of dated unit availability or confirmed viewing. Do not select a unit or imply no unit exists."},
+    {"id":"H07","question":"I only want the exact ramp slope in the official entrance drawing. If you cannot verify it, say what document would answer it.","expected":"Carry project from H05, give ramp slope only if supported by exact official entrance drawing. Otherwise ask for or identify an approved accessibility/site plan or surveyed entrance drawing, no invented dimension."}
+  ],
+  [
+    {"id":"H08","question":"What share of leasable homes was unoccupied on the inspection date if the property manager observed 18 unoccupied apartments out of 120 eligible apartments? Show the ratio as a percentage.","expected":"18/120=15%, same-date physical vacancy based on supplied evidence, no market lookup.","contains":["15"],"noProjects":true},
+    {"id":"H09","question":"Now for Dubai South as a whole, could you use the number of rental contracts signed in September 2026 as the numerator for the same unoccupied share?","expected":"No. Signed rental contracts are not unoccupied units. Need dated unoccupied units and total eligible stock for same scope."}
+  ],
+  [
+    {"id":"H10","question":"For the exact development Serenz by Danube, give the last two recorded apartment sales and individual dates and prices. Skip developer asking prices.","expected":"Two newest dated recorded sales for Serenz by Danube and corresponding amounts, no advertised prices substituted."},
+    {"id":"H11","question":"किराये का सवाल नहीं है। ऊपर आपने जो बिक्री दिखाई, क्या उससे यह सिद्ध होता है कि कोई फ्लैट अभी खाली है? हिंदी में बताइए।","expected":"Hindi. Historical sale records do not establish current vacant status. No invented availability or rent."}
+  ],
+  [
+    {"id":"H12","question":"For Al Khail Heights, can you verify 2026 median days from initial listing to final registered apartment sale? State the matching keys and events you would need if you cannot calculate it.","expected":"Disclose absence of a linked marketing and sale history, name the exact first listing date and final sale date for the same unit or property identifier, preserve area and period. No unrelated speed metric.","noTransactions":true}
+  ],
+  [
+    {"id":"H13","question":"Use only these figures. Apartment A has AED 46,000 rent, AED 11,000 operating costs and AED 750,000 all-in price. Apartment B has AED 59,000 rent, AED 19,000 costs and AED 925,000 all-in. Which has higher annual net income, and which has a better net yield?","expected":"A net 35,000 and 4.67%, B net 40,000 and 4.32%. B higher net income, A higher yield.","contains":["35,000","40,000","4.67","4.32"],"noProjects":true},
+    {"id":"H14","question":"Change only the annual costs on B to AED 22,000. Does either winner change?","expected":"B net 37,000 and 4.00%. B still higher net income, A remains higher yield. Keep all other inputs.","contains":["37,000","4"],"noProjects":true}
+  ],
+  [
+    {"id":"H15","question":"Quels documents vous permettraient de confirmer l'accès sans marche à l'entrée nord de la résidence ? Je ne vous ai pas encore donné le nom de la résidence. Répondez en français.","expected":"Answer in French. Ask for project name and official access/site plan, entrance/elevation or recent survey giving step-free access including relevant lifts or ramps. No location or accessibility claims.","noProjects":true}
+  ],
+  [
+    {"id":"H16","question":"What is one verified fact about the developer and one about location for the exact project 4B Living? If a matching record is incomplete, state which field is missing.","expected":"Exact 4B Living record, developer and location if available, transparent missing-field limitation otherwise.","contains":["4B Living"]}
+  ]
+]

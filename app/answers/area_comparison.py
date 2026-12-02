@@ -1,10 +1,7 @@
 """
 "Compare Dubai Marina and Business Bay": a side-by-side table of two areas, built from the database.
 
-No language model is involved, so the answer costs no tokens. The numbers come from the same queries the
-agent's market_stats and area_stats tools run. The profile rows (community type, location, lifestyle) are
-general knowledge about well-known areas and are marked as such; an area without a profile simply gets no
-profile rows. The conclusion is written from the numbers and never claims a yield or a return.
+The comparison uses recorded market figures from the same queries as the agent's tools.
 """
 from __future__ import annotations
 
@@ -13,41 +10,6 @@ from difflib import get_close_matches
 
 from app.database.postgres import CLEAN_SALE, fetch
 from app.listings.tools import ALIASES, area_stats, market_stats
-
-# Short, safe descriptions of well-known areas. General knowledge, not ACOT data.
-PROFILES = {
-    "Dubai Marina": ("Waterfront residential towers", "Coastal, beside JBR and the Marina promenade",
-                     "Waterfront dining, beach and leisure", "Mostly residential apartments"),
-    "Business Bay": ("Urban mixed-use district", "Central Dubai, next to Downtown and the canal",
-                     "Business and city living", "Residential, office and hotel towers"),
-    "Downtown Dubai": ("Premium urban centre", "Central, around Burj Khalifa and Dubai Mall",
-                       "Landmark city living, shopping and dining", "Residential, hotels and retail"),
-    "Jumeirah Village Circle": ("Mid-market residential community", "Inland, central-west Dubai",
-                                "Quieter community living with parks", "Mostly apartments and townhouses"),
-    "Jumeirah Lake Towers": ("Towers around man-made lakes", "Next to Dubai Marina on Sheikh Zayed Road",
-                             "Lakeside cafes and easy metro access", "Residential and commercial towers"),
-    "Jumeirah Beach Residence": ("Beachfront residential", "On the beach, beside Dubai Marina",
-                                 "Beach, promenade and leisure", "Mostly residential apartments"),
-    "Palm Jumeirah": ("Luxury island community", "Man-made island off the coast",
-                      "Beach and resort-style living", "Villas, apartments and hotels"),
-    "Dubai Hills Estate": ("Master-planned family community", "Central-inland, off Al Khail Road",
-                           "Golf, parks and family living", "Villas, townhouses and apartments"),
-    "Dubai Creek Harbour": ("Waterfront master plan", "On the creek, near Ras Al Khor",
-                            "Waterfront living with city-skyline views", "Mostly apartments"),
-    "Dubai South": ("Master-planned area near the airport", "South-west Dubai, near Al Maktoum Airport",
-                    "Newer, quieter, growing community", "Apartments and townhouses"),
-    "Dubai Silicon Oasis": ("Technology and residential community", "Inland, east Dubai",
-                            "Practical, family-friendly living", "Mostly apartments"),
-    "Al Furjan": ("Residential community", "Inland, south-west Dubai",
-                  "Quiet family living", "Townhouses, villas and apartments"),
-    "Dubai Sports City": ("Sports-themed residential community", "Inland, near Motor City",
-                          "Sports facilities and a lower-density feel", "Mostly apartments"),
-    "Motor City": ("Residential community", "Inland, near the Autodrome",
-                   "Quiet community living", "Apartments and townhouses"),
-    "Arjan": ("Mid-market residential area", "Inland, central-west Dubai",
-              "Practical residential living", "Mostly apartments"),
-}
-_PROFILE_LOWER = {name.lower(): name for name in PROFILES}
 
 _COMPARE = (
     re.compile(r"^\s*(?:please\s+)?(?:can you\s+)?compar(?:e|ed|ing|ative|ison(?:\s+of)?)(?:\s+between)?\s+(.+?)\s+(?:and|with|to|vs\.?|versus|&)\s+(.+?)\s*[?.!]*$", re.I),
@@ -151,38 +113,71 @@ def official_area(name: str) -> str | None:
     return _official[name]
 
 
-_signals: dict[str, dict | None] = {}
-
-
 def market_signals(official: str) -> dict | None:
-    """Price trend, sales activity and a rough gross yield for one sales-data area, from the last 24 months."""
-    # shortcut: cached per process until restart; add an expiry if the AI runs for days.
-    if official not in _signals:
-        rows = fetch(
-            "with s as (select instance_date, price_per_sqft from public.propai_sales"
-            f" where upper(area_name_prop_ai) = upper(%s) and {CLEAN_SALE}"
-            " and instance_date between current_date - interval '24 months' and current_date),"
-            " cur as (select * from s where instance_date >= current_date - interval '12 months'),"
-            " prev as (select * from s where instance_date < current_date - interval '12 months')"
-            " select (select count(*)::int from cur) as sales, (select count(*)::int from prev) as prev_sales,"
-            " (select percentile_cont(0.5) within group (order by price_per_sqft)::float8 from cur where price_per_sqft > 0) as psf,"
-            " (select percentile_cont(0.5) within group (order by price_per_sqft)::float8 from prev where price_per_sqft > 0) as prev_psf,"
-            " (select median_price::float8 from public.propai_area_stats where upper(area) = upper(%s)) as median_price,"
-            " (select median_rent::float8 from public.propai_area_stats where upper(area) = upper(%s)) as median_rent",
-            (official, official, official),
+    """Compute area metrics from recorded sales and registered rents."""
+    rows = fetch(
+        f"""
+        with sales as (
+            select instance_date, sale_price, price_per_sqft, property_sub_type_en, development_status
+            from public.propai_sales
+            where upper(area_name_prop_ai) = upper(%s) and {CLEAN_SALE}
+              and instance_date >= current_date - interval '48 months'
+        ), recent as (
+            select * from sales where instance_date >= current_date - interval '12 months'
+        ), previous as (
+            select * from sales where instance_date >= current_date - interval '24 months'
+              and instance_date < current_date - interval '12 months'
+        ), growth_sample as (
+            select price_per_sqft, instance_date >= current_date - interval '12 months' as current_window
+            from sales
+            where property_sub_type_en = 'Flat' and price_per_sqft > 0
+              and (instance_date >= current_date - interval '12 months'
+                   or instance_date < current_date - interval '36 months')
         )
-        r = rows[0] if rows else {}
-        change = lambda now, before: round(100 * (now - before) / before, 1) if now and before else None
-        _signals[official] = {
-            "price_psf": round(r["psf"]) if r.get("psf") else None,
-            "price_psf_change_pct": change(r.get("psf"), r.get("prev_psf")),
-            "sales_12m": r.get("sales"),
-            "sales_change_pct": change(r.get("sales"), r.get("prev_sales")),
-            # Median yearly rent over median sale price: different homes on each side, so only a rough guide.
-            "gross_yield_pct": round(100 * r["median_rent"] / r["median_price"], 1)
-            if r.get("median_rent") and r.get("median_price") else None,
-        } if r.get("sales") else None
-    return _signals[official]
+        select
+            (select count(*)::int from recent) as sales,
+            (select count(*)::int from previous) as prev_sales,
+            (select percentile_cont(0.5) within group (order by price_per_sqft)::float8
+             from recent where price_per_sqft > 0) as psf,
+            (select percentile_cont(0.5) within group (order by price_per_sqft)::float8
+             from previous where price_per_sqft > 0) as prev_psf,
+            (select percentile_cont(0.5) within group (order by sale_price)::float8 from recent
+             where property_sub_type_en = 'Flat' and development_status = 'Existing'
+             having count(*) >= 30) as median_price,
+            (select percentile_cont(0.5) within group (order by annual_amount)::float8
+             from public.propai_rents
+             where upper(area_name_prop_ai) = upper(%s) and property_type = 'Apartment'
+               and deleted_at is null and coalesce(outlier_flag, '') <> 'True' and annual_amount > 0
+               and contract_start_date between current_date - interval '12 months' and current_date
+             having count(*) >= 30) as median_rent,
+            (select percentile_cont(0.5) within group (order by price_per_sqft)::float8
+             from growth_sample where current_window having count(*) >= 30) as current_flat_psf,
+            (select percentile_cont(0.5) within group (order by price_per_sqft)::float8
+             from growth_sample where not current_window having count(*) >= 30) as old_flat_psf,
+            extract(year from current_date)::int as current_year
+        """,
+        (official, official),
+    )
+    row = rows[0] if rows else {}
+    if not row.get("sales"):
+        return None
+
+    def change(now, before):
+        return round(100 * (now / before - 1), 1) if now and before else None
+
+    rent, price = row.get("median_rent"), row.get("median_price")
+    current, old = row.get("current_flat_psf"), row.get("old_flat_psf")
+    growth = round(100 * ((current / old) ** (1 / 3) - 1), 1) if current and old else None
+    year = row["current_year"]
+    return {
+        "price_psf": round(row["psf"]) if row.get("psf") else None,
+        "price_psf_change_pct": change(row.get("psf"), row.get("prev_psf")),
+        "sales_12m": row["sales"],
+        "sales_change_pct": change(row["sales"], row.get("prev_sales")),
+        "gross_yield_pct": round(100 * rent / price, 1) if rent and price else None,
+        "growth_3y_pct": growth,
+        "growth_years": (year - 3, year) if growth is not None else None,
+    }
 
 
 def parse_area_comparison(question: str) -> tuple[str, str] | None:
@@ -259,17 +254,14 @@ def _cells(f: dict) -> list[tuple[str, str]]:
         ("Starting prices", price),
         ("Bedrooms offered", _beds_text(f["beds"])),
         ("Handover", handover),
-        ("Rental listings", str(f["listings"])),
+        ("Registered rental contracts", str(f["listings"])),
         ("Yearly rent", rent),
         ("Rent per sqft / year", _aed(f["rent_psf"]) if f["rent_psf"] else "n/a"),
     ]
 
 
 def _conclusion(a: str, b: str, fa: dict, fb: dict) -> list[str]:
-    pa, pb = PROFILES.get(a), PROFILES.get(b)
     lines = []
-    if pa and pb:
-        lines.append(f"{a} is known for {pa[2].lower()}, while {b} is known for {pb[2].lower()}.")
     wins: dict[str, list[str]] = {a: [], b: []}
     if fa["projects"] != fb["projects"]:
         wins[a if fa["projects"] > fb["projects"] else b].append(
@@ -280,35 +272,26 @@ def _conclusion(a: str, b: str, fa: dict, fb: dict) -> list[str]:
     if fa["rent_median"] and fb["rent_median"] and fa["rent_median"] != fb["rent_median"]:
         wins[a if fa["rent_median"] < fb["rent_median"] else b].append("the lower typical rent")
     if fa["listings"] != fb["listings"]:
-        wins[a if fa["listings"] > fb["listings"] else b].append("more rental listings")
+        wins[a if fa["listings"] > fb["listings"] else b].append("more registered rental contracts")
     parts = [f"{name} has {' and '.join(items)}" for name, items in wins.items() if items]
     if parts:
-        lines.append("In our data, " + "; ".join(parts) + ".")
+        lines.append(". ".join(parts) + ".")
     thin = [n for n, f in ((a, fa), (b, fb)) if f["projects"] < 3 and f["listings"] < 5]
     if thin:
-        lines.append(f"Our data on {' and '.join(thin)} is thin, so read the numbers as a rough guide.")
+        lines.append(f"Few transactions are recorded in {' and '.join(thin)}.")
     lines.append("The better choice depends on your budget, whether you want to buy off-plan or rent, "
-                 "and your investment strategy. ACOT has no yield or price-growth data, so this is not a "
-                 "return forecast.")
+                 "and your investment strategy. These are historical market figures.")
     return lines
 
 
 def build_area_comparison(a: str, b: str) -> str:
     fa, fb = _facts(a), _facts(b)
     rows = list(zip(_cells(fa), _cells(fb)))
-    pa, pb = PROFILES.get(a), PROFILES.get(b)
 
     out = [f"{a} vs {b}", "", f"| Factor | {a} | {b} |", "| --- | --- | --- |"]
-    if pa and pb:
-        for index, label in enumerate(("Community type", "Location", "Lifestyle", "Property focus")):
-            out.append(f"| {label} | {pa[index]} | {pb[index]} |")
     for (label, left), (_, right) in rows:
         out.append(f"| {label} | {left} | {right} |")
     out.append("")
-    if pa and pb:
-        out.append("Community type, location, lifestyle and property focus are general guidance. "
-                   "Everything else comes from the ACOT data.")
-        out.append("")
     out.append("Summary:")
     out.extend(_conclusion(a, b, fa, fb))
     out.append("")

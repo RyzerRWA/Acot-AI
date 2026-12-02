@@ -1,5 +1,7 @@
 import asyncio
 
+import pytest
+
 import run
 from app.retrieval.propai_catalog import _numbered
 from app.retrieval import propai_catalog as catalog
@@ -108,5 +110,39 @@ def test_unverified_model_amount_is_rejected(monkeypatch):
     monkeypatch.setattr(catalog, "project_mention_candidates", lambda _: [SPRING[0]])
     monkeypatch.setattr(catalog, "place_named", lambda _: None)
     monkeypatch.setattr(catalog, "project_fact_sheet", lambda _: {"layouts": [{"starting_price_from": 850_000}]})
-    result = asyncio.run(run._named_project_turn("Tell me about Spring", ConversationMemory(Model()), {}))
+    result = asyncio.run(run._named_project_turn("What payment plans does Spring offer?", ConversationMemory(Model()), {}))
     assert "couldn’t verify" in result["fast_answer"] and "3,777,777" not in result["fast_answer"]
+
+
+@pytest.mark.parametrize("question", [
+    "Tell me about the project Spring",
+    "Tell me about this project Spring",
+    "Tell me about this project: Spring",
+    "Tell me about that building Spring",
+    "Tell me about Spring",
+])
+def test_exact_project_overview_uses_verified_facts_and_keeps_project_card(monkeypatch, question):
+    from app.memory.conversation_memory import ConversationMemory
+
+    class Model:
+        async def generate(self, _prompt):
+            raise AssertionError("The exact project overview should not call the model")
+
+    project = {**SPRING[0], "end_date": "2027-03-31", "status_group": "Under construction"}
+    monkeypatch.setattr(catalog, "project_mention_candidates", lambda _: [project])
+    monkeypatch.setattr(catalog, "place_named", lambda _: None)
+    monkeypatch.setattr(catalog, "project_fact_sheet", lambda _: {
+        "amenities": ["Pool", "Gym"],
+        "sales": {"median_12m": 850_000, "latest": "2026-11-30", "by_bedrooms_12m": [{"bedrooms": 2}]},
+    })
+    card = {"id": "spring-card", "name": "Spring", "community": "Dubai Silicon Oasis"}
+    monkeypatch.setattr(catalog, "agent_projects", lambda *_args, **_kwargs: ([card.copy()], 1))
+    memory = ConversationMemory(Model())
+    memory.active_candidates = [{"name": "Another Project", "entity_type": "project"}]
+    result = asyncio.run(run._named_project_turn(question, memory, {}))
+    answer = result["fast_answer"]
+    for value in ("Dubai Silicon Oasis", "DSO Developer", "2027-03-31", "2-bedroom units", "Pool, Gym",
+                  "Median recorded sale", "AED 850,000", "2026-11-30"):
+        assert value in answer
+    assert "starting price" not in answer
+    assert result["structured_summary"]["projects"][0]["id"] == "spring-card"

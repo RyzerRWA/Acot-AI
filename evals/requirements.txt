@@ -1,0 +1,4 @@
+deepeval==4.3.7
+langfuse==3.15.0
+arize-phoenix==22.1.0
+arize-phoenix-otel==0.17.3

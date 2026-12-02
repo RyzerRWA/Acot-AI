@@ -20,6 +20,9 @@ _HARD_CAP = re.compile(
     r"\s+(?:of\s+)?(?:aed\s*)?[\d,.]+",
     re.I,
 )
+_RUNNING_COSTS = re.compile(r"\b(?:running|operating|owner)\s+(?:costs?|charges?|expenses?)\b|\bservice charges?\b", re.I)
+_RENT = re.compile(r"\b(?:rents?|rental income)\b", re.I)
+_RANKING_CHANGE = re.compile(r"\b(?:overturn|reverse|change|flip)\b.{0,40}\b(?:ranking|lead|result)\b", re.I)
 
 
 def _evidence(area: str, beds: int, low: int, high: int) -> dict:
@@ -66,6 +69,22 @@ def _aed(amount: int) -> str:
     return f"AED {amount:,}"
 
 
+def _running_cost_conclusion(areas, evidence):
+    if any(row["rent"] is None for row in evidence):
+        return ("At least one area lacks matching rental evidence in this price band, so the records "
+                "cannot establish a rent lead or a break-even amount.")
+    difference = evidence[0]["rent"] - evidence[1]["rent"]
+    if not difference:
+        return ("The sample medians are equal. The unit with the lower combined vacancy loss and "
+                "owner costs would earn more net income.")
+    leader, other = areas if difference > 0 else areas[::-1]
+    return (
+        f"**{leader} leads the matched sample on gross rent by {_aed(abs(difference))} a year.** "
+        f"At full occupancy, {other} would earn more net income if {leader}’s annual owner costs exceeded "
+        f"{other}’s by more than {_aed(abs(difference))}. With different vacancy, use the gap in collected rent instead."
+    )
+
+
 def _comparison_answer(areas: tuple[str, str], beds: int, budget: int, low: int, high: int, evidence: list[dict]) -> str:
     unit = "studio" if beds == 0 else f"{beds}-bedroom apartment"
     lines = [
@@ -91,20 +110,7 @@ def _comparison_answer(areas: tuple[str, str], beds: int, budget: int, low: int,
             if row["latest_rent"]:
                 dates += f" and latest matched rental contract start on {row['latest_rent']}"
             lines.append(f"- **{area}** had its {dates}.")
-    if all(row["rent"] is not None for row in evidence):
-        difference = evidence[0]["rent"] - evidence[1]["rent"]
-        if difference:
-            leader, other = areas if difference > 0 else areas[::-1]
-            lines += [
-                "",
-                f"**{leader} leads the matched sample on gross rent by {_aed(abs(difference))} a year.** "
-                f"At full occupancy, {other} would earn more net income if {leader}’s annual owner costs exceeded "
-                f"{other}’s by more than {_aed(abs(difference))}. With different vacancy, use the gap in collected rent instead.",
-            ]
-        else:
-            lines += ["", "The sample medians are equal. The unit with the lower combined vacancy loss and owner costs would earn more net income."]
-    else:
-        lines += ["", "At least one area lacks matching rental evidence in this price band, so the records cannot establish a rent lead or a break-even amount."]
+    lines += ["", _running_cost_conclusion(areas, evidence)]
 
     thin = [area for area, row in zip(areas, evidence) if 0 < row["matched_projects"] < 3]
     if thin:
@@ -117,24 +123,36 @@ def _comparison_answer(areas: tuple[str, str], beds: int, budget: int, low: int,
     return "\n".join(lines)
 
 
-def answer_net_income_comparison(question: str) -> str | None:
+def answer_net_income_comparison(question: str, memory=None) -> str | None:
     """Handle comparisons with a declared budget and a single apartment size."""
-    if not _NET_INCOME.search(question):
+    scope = question
+    followup = bool(_RUNNING_COSTS.search(question) and _RANKING_CHANGE.search(question)
+                    and not parse_area_comparison(question))
+    if followup:
+        scope = getattr(memory, "last_user_question", None) or ""
+    if not (_NET_INCOME.search(scope) or (_RUNNING_COSTS.search(scope) and _RENT.search(scope))):
         return None
-    beds = parse_bedrooms(question)
-    budget = parse_budget_aed(question)
+    beds = parse_bedrooms(scope)
+    budget = parse_budget_aed(scope)
     if len(beds) != 1 or budget is None:
         return None
-    areas = parse_area_comparison(question)
+    areas = parse_area_comparison(scope)
     if areas is None:
         return None
     areas = tuple(area.title() if area.isupper() and len(area) > 4 else area for area in areas)
     # A target price uses comparable transactions around the target. Respect a hard cap.
     low = max(1, budget - 50_000)
-    high = budget if _HARD_CAP.search(question) else budget + 50_000
+    high = budget if _HARD_CAP.search(scope) else budget + 50_000
     try:
         evidence = [_evidence(area, beds[0], low, high) for area in areas]
     except Exception:
         _LOG.warning("Net income comparison data was unavailable", exc_info=True)
         return "I couldn’t load the matching sales and rent records for this comparison. Please try again."
+    if followup:
+        return (
+            f"For the {_aed(budget)} comparison between **{areas[0]}** and **{areas[1]}**, "
+            + _running_cost_conclusion(areas, evidence)
+            + "\n\nFor each building, verify the annual service charge on the unit’s chargeable area, "
+              "owner-paid cooling, management and maintenance. Subtract any vacancy loss from rent before comparing."
+        )
     return _comparison_answer(areas, beds[0], budget, low, high, evidence)

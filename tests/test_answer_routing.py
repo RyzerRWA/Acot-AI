@@ -246,7 +246,9 @@ def test_sql_browse_marina_budget_miss_and_jvc_hit():
     assert len(msum.get("projects") or []) >= 1
     assert "related options" in marina["fast_answer"].lower()
     assert "Try a higher budget" not in marina["fast_answer"]
-    assert "Pier 8" in marina["fast_answer"] or "741" in marina["fast_answer"]
+    cards = msum["projects"]
+    assert all(card.get("community") == "Dubai Marina" and card.get("price", 0) >= 700_000 for card in cards)
+    assert all(card["name"] in marina["fast_answer"] for card in cards)
 
     jvc = _sql_project_browse_turn(
         "Show only ready 1-bedroom apartments in JVC under AED 700,000",
@@ -1075,7 +1077,7 @@ def test_rental_browse_drops_duplicates_and_formats_size():
         "Show me 1 bedroom apartments for rent in Dubai Marina.",
         summary,
     )
-    assert "I found 69 rental listings in Dubai Marina." in answer
+    assert "I found 69 rental listings in Dubai Marina." in answer.replace("**", "")
     assert "Here are 2 of them" in answer
     assert "714.0" not in answer
     assert "714 sqft" in answer
@@ -1816,7 +1818,7 @@ def test_two_area_comparison_is_built_without_a_model(monkeypatch):
     assert "| Factor | Dubai Marina | Business Bay |" in answer
     assert "| Starting prices | from AED 21,132,340 | from AED 650,000 (median AED 2,828,000) |" in answer
     assert "Business Bay has more projects for sale (15 against 1)" in answer
-    assert "no yield" in answer
+    assert "%" not in answer  # The fixture has no matched price-and-rent cohort for yield.
     assert "Summary:" in answer
 
 

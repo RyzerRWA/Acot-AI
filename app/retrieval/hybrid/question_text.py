@@ -763,6 +763,11 @@ def interpret_search(question: str) -> dict:
                     "developer": None,
                     "starts_with": False,
                 }
+            if re.search(r"\ball\b", raw):
+                from app.retrieval.propai_catalog import known_dubai_label
+
+                if not known_dubai_label(stem):
+                    return {"kind": "name_pattern", "stem": stem, "developer": None, "starts_with": False}
             return {"kind": "community", "community": stem}
 
     mentioned = _mentioned_name(raw)

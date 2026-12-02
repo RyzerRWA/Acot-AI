@@ -102,6 +102,8 @@ class ConversationMemory:
         self.last_standalone_question: Optional[str] = None
         self.pending_place_choice: Optional[str] = None
         self.pending_project_choice: Optional[Dict[str, Any]] = None
+        self.buyer_brief: Optional[Dict[str, Any]] = None
+        self.finance_scenario: Optional[Dict[str, Any]] = None
 
         # Active task slots (place, beds, action…) — not sentence patterns.
         from app.memory.dialogue_state import empty_dialogue_state
@@ -1815,6 +1817,13 @@ Rules:
             ),
             "candidate_names": self._candidate_names(),
         }
+        if retrieval_result:
+            if information_source := retrieval_result.get("_information_source"):
+                turn["information_source"] = information_source
+            if buyer_statements := retrieval_result.get("_buyer_statements"):
+                turn["buyer_statements"] = buyer_statements
+            if intent_attempt := retrieval_result.get("_intent_attempt"):
+                turn["intent_attempt"] = intent_attempt
 
         self.turns.append(turn)
 
@@ -1851,6 +1860,8 @@ Rules:
         self.last_standalone_question = None
         self.pending_place_choice = None
         self.pending_project_choice = None
+        self.buyer_brief = None
+        self.finance_scenario = None
         from app.memory.dialogue_state import empty_dialogue_state
 
         self.dialogue_state = empty_dialogue_state()

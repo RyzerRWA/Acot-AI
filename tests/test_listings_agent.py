@@ -43,10 +43,27 @@ class MessyPlaceTests(unittest.TestCase):
 
     def test_reposted_adverts_show_once(self):
         from app.listings import tools
-        with patch.object(tools, "fetch", side_effect=[[], [{"total": 0}]]) as fetch, \
+        from app.retrieval import propai_catalog
+
+        units = [{"pai_contract_id": "registered-123", "unit_seq": n, "annual_amount": 65000} for n in (1, 2)]
+        calls = [{"n": len(units)}], units
+        with patch.object(propai_catalog, "fetch", side_effect=calls) as fetch, \
+                patch.object(propai_catalog, "_official_areas", return_value=[]), \
                 patch.object(tools, "_recorded_rents", return_value=None):
-            tools.search_listings({})
-        self.assertIn("distinct on (lower(btrim(title)), price_aed)", fetch.call_args_list[0].args[0])
+            result = tools.search_listings({"areas": ["Dubai Marina"], "max_annual_rent": 70000})
+        self.assertEqual((result.output["matching_listings"], result.output["showing"]), (2, 2))
+        for statement in fetch.call_args_list:
+            self.assertIn("distinct on (pai_contract_id, unit_seq)", statement.args[0])
+            self.assertIn("updated_at desc", statement.args[0])
+            self.assertIn("annual_amount <= %s", statement.args[0])
+            self.assertIn(70000, statement.args[1])
+
+    def test_unsupported_rental_filters_do_not_return_unfiltered_cards(self):
+        from app.listings import tools
+
+        result = tools.search_listings({"areas": ["Dubai Marina"], "furnishing": "furnished"})
+        self.assertEqual(result.cards, [])
+        self.assertEqual(result.output["unverified_filters"], ["furnishing"])
 
 
 class LinkTests(unittest.TestCase):

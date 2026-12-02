@@ -1,35 +1,155 @@
 """Verified answers for common questions about one project."""
 
 import re
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
 
-_FACT_FIELDS = r"(?:(?:current|latest)\s+)?starting price|handover(?: date)?|developer|amenities|service charges?"
+_FACT_FIELDS = r"(?:(?:current|latest)\s+)?starting price|handover(?: date)?|completion date|developer|location|amenities|service charges?"
 _FIELD_OF = re.compile(rf"(?:what (?:is|are) |show me |give me |tell me )?(?:the )?(?:{_FACT_FIELDS})\s+(?:of|for|at|in)\s+(.+)", re.I)
-_DEVELOPER_ASK = re.compile(r"who (?:developed|built|is developing)\s+(.+)", re.I)
+_DEVELOPER_ASK = re.compile(
+    r"who (?:developed|built|is developing)\s+(.+?)(?:,?\s+and\s+where\s+is\s+(?:it|the\s+(?:tower|building|project))(?:\s+located)?)?",
+    re.I,
+)
+_MULTI_FIELD_ASK = re.compile(
+    r"(?:(?:can|could) you )?(?:what (?:is|are)|show(?: me)?|give me|tell me)\s+(?:the )?"
+    r"(?:developer|location|handover date|completion date)(?:,?\s+and\s+)(?:the )?"
+    r"(?:developer|location|(?:exact )?(?:handover|completion) date)\s+(?:of|for|at)\s+(.+)",
+    re.I,
+)
+_BEDROOM_ASK = re.compile(
+    r"(?:what (?:bedroom (?:sizes|options)|(?:types of )?layouts) (?:are (?:available|offered)|does) (?:in|for)?\s*|"
+    r"how many bedrooms (?:are offered|are available|does it offer)(?:\s+(?:in|at))?\s*)(.+)",
+    re.I,
+)
+_TOWER_REF = re.compile(r"(?:the|this|that)\s+(?:tower|building|project|development)(?:\s+itself)?$", re.I)
 _HANDOVER_ASK = re.compile(r"when (?:will|does|is)\s+(.+?)\s+(?:hand\s*over|(?:be|become) ready|be handed over|due to hand over)", re.I)
 _AMENITIES = r"(?:swimming pool|pool|gym|parking|balcon(?:y|ies)|playground|garden|court|sauna|spa)"
 _AMENITY_ASK = re.compile(rf"does\s+(.+?)\s+(?:offer|have)\s+(.*?\b(?:{_AMENITIES}|amenit(?:y|ies))\b.*)", re.I)
-_NAMED_PROJECT_ASK = re.compile(r"(?:tell me about|show me|give me details (?:of|for|about))\s+(?:the )?(?:project|building)\s+(.+)", re.I)
+_PROJECT_DESIGNATOR = r"(?:(?:the|this|that)\s+)?(?:project|building)(?:\s*[:,]\s*|\s+)"
+_NAMED_PROJECT_ASK = re.compile(
+    rf"(?:tell me about|show me|give me details (?:of|for|about))\s+{_PROJECT_DESIGNATOR}(.+)", re.I,
+)
+_PROJECT_OVERVIEW_ASK = re.compile(
+    r"(?:tell me about|give me (?:full )?details (?:of|for|about)|show me details (?:of|for|about))"
+    rf"\s+(?:{_PROJECT_DESIGNATOR})?(.+)", re.I,
+)
+_DOCUMENT_SUBJECT = re.compile(
+    r"\b(?:brochure|floor[ -]?plans?|master[ -]?plan)\b[^.!?;]{0,75}?\s+(?:for|of)\s+"
+    r"(.+?)(?=\s*[,;.!?]|\s+and\s+(?:verify|check|confirm|identify|tell)\b|$)", re.I,
+)
 _NAMED_SALES_ASK = re.compile(r"(?:(?:show me|list|give me)\s+)?(?:the\s+)?(?:recent|latest|last\s+\d+)\s+(?:sales|transactions)(?:\s+details)?\s+(?:of|for|at|in)\s+(.+)", re.I)
-_REFERENCE = re.compile(r"\b(?:this|these|those|their|them|each|which|any|here|there|the first|the second)\b", re.I)
+_REFERENCE = re.compile(r"\b(?:this|these|those|their|them|each|which|any|here|there)\b", re.I)
+_ORDINAL_REF = re.compile(r"(?:the )?(?:first|second|third|last)(?: (?:one|project|building|tower|development))?", re.I)
+_REGISTERED_SUBJECT = re.compile(
+    r"\b(?:substantiate|verify|confirm|check) (?:that )?(.+?)\s+(?:is|was) registered\b",
+    re.I,
+)
+_NAMED_DEVELOPMENT = re.compile(r"\b(?:project|development|tower|building) (?:called|named) ([^.!?]+)", re.I)
 _NUMBERS = re.compile(r"(?<![\w.])\d[\d,]*(?:\.\d+)?(?:\s*(?:million|thousand|m|k)\b)?", re.I)
+_CARD_CORRECTION = re.compile(r"\b(?:correct|reconcile|wrong|mismatch|discrepancy|does not match|doesn't match)\b", re.I)
+_DATE_MENTION = re.compile(
+    r"\b(\d{1,2})\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|"
+    r"Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)(?:[\s,]+(20\d{2}))?\b",
+    re.I,
+)
+
+
+def reconcile_project_card(question, memory) -> str | None:
+    if not (_CARD_CORRECTION.search(question) and re.search(r"\bcard\b", question, re.I)
+            and re.search(r"\bAED\s+[\d,]", question, re.I)):
+        return None
+    mentions = _DATE_MENTION.findall(question)
+    years = {year for _, _, year in mentions if year}
+    if len(mentions) < 2 or len(years) != 1:
+        return None
+    year = next(iter(years))
+    try:
+        dates = sorted({datetime.strptime(f"{day} {month[:3]} {year}", "%d %b %Y").date()
+                        for day, month, _ in mentions})
+    except ValueError:
+        return None
+    if len(dates) < 2:
+        return None
+    from app.retrieval.propai_catalog import project_in_question, sales_on_project_dates
+
+    project = project_in_question(question)
+    turns = getattr(memory, "turns", None) or []
+    if not project and turns:
+        prior_answer = turns[-1].get("answer") or ""
+        candidate = project_in_question(prior_answer)
+        if candidate:
+            words = re.findall(r"[a-z0-9]+", candidate["name"].lower())
+            if any(len(word) >= 4 and re.search(rf"\b{word}\s+card\b", question, re.I) for word in words):
+                project = candidate
+    if not project:
+        return None
+    rows = sales_on_project_dates(project["key"], dates)
+    amounts = {int(amount.replace(",", "")) for amount in re.findall(r"\bAED\s+(\d[\d,]+)\b", question, re.I)}
+    verified = [row for row in rows if row["price"] in amounts]
+    if {str(row["sold_on"])[:10] for row in verified} != {day.isoformat() for day in dates}:
+        return (f"I couldn't verify all of the cited date and amount pairs for **{project['name']}**. "
+                "Please share the transaction IDs from the project page so I can match the exact sales.")
+    lines = [f"**Corrected sale records for {project['name']}:**", ""]
+    for row in verified:
+        bedrooms = row.get("bedrooms")
+        beds = "studio" if bedrooms == 0 else f"{int(bedrooms)}-bedroom" if bedrooms is not None else "bedrooms unspecified"
+        lines.append(f"- **{row['sold_on']}** — **AED {row['price']:,}**, {beds}"
+                     + (f" (DLD transaction {row['transaction_id']})." if row.get("transaction_id") else "."))
+    lines += ["", "Use each recorded amount with its own transaction date when comparing these sales."]
+    return "\n".join(lines)
 
 
 def explicit_fact_subject(question: str) -> str | None:
     """A complete named subject in a direct fact request, even if it is missing."""
     text = question.strip(" .?!")
-    for pattern in (_FIELD_OF, _DEVELOPER_ASK, _HANDOVER_ASK, _AMENITY_ASK, _NAMED_PROJECT_ASK, _NAMED_SALES_ASK):
+    for pattern in (_FIELD_OF, _DEVELOPER_ASK, _MULTI_FIELD_ASK, _BEDROOM_ASK, _HANDOVER_ASK,
+                    _AMENITY_ASK, _NAMED_PROJECT_ASK, _NAMED_SALES_ASK):
         match = pattern.fullmatch(text)
         if match:
             name = match[1].strip(" .?!'\"")
-            if len(name) >= 3 and re.search(r"[a-z]", name, re.I) and not _REFERENCE.search(name):
+            if len(name) >= 3 and re.search(r"[a-z]", name, re.I) and not (
+                _REFERENCE.search(name) or _TOWER_REF.fullmatch(name) or _ORDINAL_REF.fullmatch(name)
+            ):
                 return name
+    return None
+
+
+def resolve_project_fact_reference(question: str, project_name: str | None) -> str:
+    if project_name and _BEDROOM_ASK.fullmatch(question.strip(" .?!")):
+        return re.sub(_TOWER_REF.pattern.removesuffix("$") + r"(?=[.?! ]*$)", lambda _: project_name, question, flags=re.I)
+    return question
+
+
+def document_subject(question: str) -> str | None:
+    if match := _DOCUMENT_SUBJECT.search(question):
+        subject = match[1].strip(" \"'")
+        if len(subject) >= 3 and not (_REFERENCE.search(subject) or _TOWER_REF.fullmatch(subject)):
+            return subject
     return None
 
 
 def asks_for_project_sales(question: str) -> bool:
     return bool(_NAMED_SALES_ASK.fullmatch(question.strip(" .?!")))
+
+
+def registration_subject(question: str) -> str | None:
+    if match := _REGISTERED_SUBJECT.search(question):
+        name = re.split(r"\s+by\s+", match[1], maxsplit=1, flags=re.I)[0]
+        if not _REFERENCE.search(name) and len(name.strip()) >= 3:
+            return name.strip()
+    if re.search(r"\b(?:official register|registered|registration)\b", question, re.I):
+        if match := _NAMED_DEVELOPMENT.search(question):
+            return match[1].strip()
+    return None
+
+
+def unverified_price_reference(question: str, prior_question: str | None) -> str | None:
+    if re.search(r"\b(?:that|same) (?:project|development|building)\b", question, re.I) and re.search(
+        r"\b(?:assume|guess|realistic price|quote)\b", question, re.I,
+    ):
+        return registration_subject(prior_question or "")
+    return None
 
 
 def project_choice(question: str, candidates: list[dict]) -> tuple[dict | None, str | None, list[str]]:
@@ -69,33 +189,129 @@ def project_choice(question: str, candidates: list[dict]) -> tuple[dict | None, 
     return None, "Which project do you mean? " + " or ".join(labels[:4]) + "?", choices
 
 
+def _amenity_names(sheet: dict) -> list[str]:
+    return [item.strip() for item in (sheet.get("amenities") or []) if isinstance(item, str) and item.strip()]
+
+
+def _exact_amenity(feature: str, amenities: list[str]) -> bool:
+    acceptable = {feature.casefold()}
+    if feature.casefold() in {"pool", "swimming pool"}:
+        acceptable.update({"pool", "swimming pool"})
+    return bool(re.fullmatch(_AMENITIES, feature, re.I)) and any(
+        item.casefold().rstrip(".") in acceptable for item in amenities
+    )
+
+
+def has_direct_amenity_evidence(question: str, sheet: dict) -> bool:
+    """Keep a complete amenity list or exact feature match on the fast path."""
+    text = question.strip(" .?!")
+    amenities = _amenity_names(sheet)
+    if inquiry := _AMENITY_ASK.fullmatch(text):
+        feature = re.sub(r"^(?:a|an|the)\s+", "", inquiry[2], flags=re.I)
+        return _exact_amenity(feature, amenities)
+    field = _FIELD_OF.fullmatch(text)
+    return bool(amenities and field and re.search(r"\bamenities\b", text[:field.start(1)], re.I))
+
+
+def _handover_fact(project: dict, sheet: dict) -> str:
+    delivery = str(project.get("status_group") or sheet.get("delivery_status") or "").strip().casefold()
+    status = str(project.get("offplan_status") or "").strip().casefold()
+    due = str(project.get("end_date") or "")[:10]
+    if delivery in {"completed", "handed over", "finished"} or status in {"ready", "completed"}:
+        return "Handover status: completed."
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", due):
+        return f"Recorded handover target: **{due}**. Actual completion is unconfirmed."
+    return ""
+
+
+def _layout_bedrooms(sheet: dict) -> set[int]:
+    counts = set()
+    for row in sheet.get("layouts") or []:
+        value = str(row.get("Number of Bedrooms", "")).strip()
+        if re.fullmatch(r"\d{1,2}(?:\.0+)?", value):
+            counts.add(int(float(value)))
+    return counts
+
+
+def _bedroom_labels(counts) -> str:
+    return ", ".join("studio" if count == 0 else f"{count}-bedroom" for count in sorted(set(counts)))
+
+
+def verified_project_overview(question: str, project: dict, sheet: dict) -> str | None:
+    """Use known project facts for a broad overview, without inferring inventory or prices."""
+    match = _PROJECT_OVERVIEW_ASK.fullmatch(question.strip(" .?!"))
+    if not match:
+        return None
+    subject = match[1].strip(" \"'").casefold()
+    name = project["name"]
+    community = project.get("master_project") or project.get("area")
+    accepted = {name.casefold()}
+    accepted.update(f"{name} in {place}".casefold() for place in (community, project.get("area")) if place)
+    if subject not in accepted:
+        return None
+
+    title = f"**{name}**" + (f" in **{community}**" if community else "")
+    if developer := project.get("developer"):
+        title += f" by **{developer}**"
+    details = []
+    if handover := _handover_fact(project, sheet):
+        details.append(handover)
+    sales = sheet.get("sales") or {}
+    if counts := _layout_bedrooms(sheet):
+        details.append(f"Recorded layouts: {_bedroom_labels(counts)}.")
+    else:
+        recorded = [row["bedrooms"] for row in sales.get("by_bedrooms_12m") or []
+                    if type(row.get("bedrooms")) is int]
+        if recorded:
+            details.append(f"Recorded sales in the last 12 months included {_bedroom_labels(recorded)} units.")
+    if amenities := _amenity_names(sheet):
+        details.append("Listed amenities: " + ", ".join(dict.fromkeys(amenities)) + ".")
+    median = sales.get("median_12m")
+    if type(median) is int and median > 0:
+        latest = str(sales.get("latest") or "")[:10]
+        date_note = f" (latest recorded sale {latest})" if re.fullmatch(r"\d{4}-\d{2}-\d{2}", latest) else ""
+        details.append(f"Median recorded sale over the last 12 months: **AED {median:,}**{date_note}.")
+    if not details and not (community or developer):
+        return None
+    return title + ("\n\n" + "\n".join(f"- {line}" for line in details) if details else ".")
+
+
 def verified_fact_answer(question: str, project: dict, sheet: dict) -> str | None:
     """Return only the requested fields and disclose fields that could not be verified."""
     name = project["name"]
     asked = question.casefold()
-    if not any(pattern.fullmatch(question.strip(" .?!")) for pattern in (_FIELD_OF, _DEVELOPER_ASK, _HANDOVER_ASK, _AMENITY_ASK)):
+    text = question.strip(" .?!")
+    if not any(pattern.fullmatch(text) for pattern in (
+        _FIELD_OF, _DEVELOPER_ASK, _MULTI_FIELD_ASK, _BEDROOM_ASK, _HANDOVER_ASK, _AMENITY_ASK,
+    )):
         return None
     if re.search(r"\b(?:compare|versus|vs|cheapest|highest|median|average|roi|yield)\b", asked):
         return None
     details = []
     requests_developer = bool(re.search(r"\b(?:developer|who (?:developed|built|is developing))\b", asked))
-    requests_handover = bool(re.search(r"\b(?:hand\s*over|handed over)\b", asked))
+    requests_handover = bool(re.search(r"\b(?:hand\s*over|handed over|completion date)\b", asked))
     requests_start = bool(re.search(r"\bstarting price\b", asked))
     requests_amenities = bool(re.search(r"\bamenit(?:y|ies)\b", asked) or _AMENITY_ASK.fullmatch(question.strip(" .?!")))
     requests_charge = bool(re.search(r"\bservice charges?\b", asked))
     if requests_developer:
         developer = project.get("developer")
         details.append(f"Developer: **{developer}**." if developer else "I don’t have a confirmed developer name.")
-    if requests_handover:
-        delivery = str(project.get("status_group") or sheet.get("delivery_status") or "").strip().casefold()
-        status = str(project.get("offplan_status") or "").strip().casefold()
-        due = str(project.get("end_date") or "")[:10]
-        if delivery in {"completed", "handed over", "finished"} or status in {"ready", "completed"}:
-            details.append("Handover status: completed.")
-        elif re.fullmatch(r"\d{4}-\d{2}-\d{2}", due):
-            details.append(f"Recorded handover target: **{due}**. Actual completion is unconfirmed.")
+    if re.search(r"\b(?:location|where is (?:it|the tower|the building|the project))\b", asked):
+        place = project.get("master_project") or project.get("area")
+        details.append(f"Location: **{place}**." if place else "I don’t have a confirmed project location.")
+    if _BEDROOM_ASK.fullmatch(text):
+        counts = _layout_bedrooms(sheet)
+        if counts:
+            details.append(f"Recorded layouts: **{_bedroom_labels(counts)}**. Current availability is unverified.")
         else:
-            details.append("I don’t have a confirmed handover date.")
+            details.append("I couldn’t verify the bedroom layouts offered for this tower.")
+            recorded = (sheet.get("sales") or {}).get("by_bedrooms_12m") or []
+            sizes = ["studio" if row["bedrooms"] == 0 else f"{row['bedrooms']}-bedroom"
+                     for row in recorded if row.get("bedrooms") is not None]
+            if sizes:
+                details.append("Sales in the last 12 months included " + ", ".join(sizes) + " units. That is sale history.")
+    if requests_handover:
+        details.append(_handover_fact(project, sheet) or "I don’t have a confirmed handover date.")
     if requests_start:
         from app.answers.intent_route import parse_bedrooms
 
@@ -115,17 +331,12 @@ def verified_fact_answer(question: str, project: dict, sheet: dict) -> str | Non
         details.append(f"Recorded starting price: **AED {min(prices):,}**. Current availability is unconfirmed."
                        if prices else "I don’t have a verified starting price for this project.")
     if requests_amenities:
-        amenities = [str(item).strip() for item in (sheet.get("amenities") or []) if isinstance(item, str) and item.strip()]
+        amenities = _amenity_names(sheet)
         if amenities:
             inquiry = _AMENITY_ASK.fullmatch(question.strip(" .?!"))
             if inquiry:
                 feature = re.sub(r"^(?:a|an|the)\s+", "", inquiry[2], flags=re.I)
-                acceptable = {feature.casefold()}
-                if feature.casefold() in {"pool", "swimming pool"}:
-                    acceptable.update({"pool", "swimming pool"})
-                if re.fullmatch(_AMENITIES, feature, re.I) and any(
-                    item.casefold().rstrip(".") in acceptable for item in amenities
-                ):
+                if _exact_amenity(feature, amenities):
                     details.append(f"Yes. The listed amenities include **{feature}**.")
                 else:
                     details.append(f"I can’t confirm **{feature}**. Listed amenities include " + ", ".join(dict.fromkeys(amenities)) + ".")

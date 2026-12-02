@@ -1,0 +1,38 @@
+[
+  [
+    {"id":"U01","question":"What proportion of production-city homes sat empty last quarter? I only have the volume of registered renewals.","expected":"Explain missing like-for-like eligible stock and empty-unit counts. No lease examples.","contains":["total eligible stock","renewals"],"forbids":["contract started"]},
+    {"id":"U02","question":"For one building's year-end snapshot, 120 homes were eligible and 18 homes were vacant. What percentage was vacant?","expected":"Use the explicitly supplied compatible counts and give 15%.","contains":["15.00%","120"]},
+    {"id":"U03","question":"The same area recorded 48 registered leases and contains 120 homes. Can I use that to calculate the occupied proportion?","expected":"Explain that contracts are not counts of occupied units. Do not divide 48 by 120.","contains":["total eligible stock"],"forbids":["40.00%","contract started"]}
+  ],
+  [
+    {"id":"U04","question":"From completed conveyances in Al Furjan, tell me how many days a typical home was advertised before someone bought it.","expected":"Identify time on market, require original listing date plus matched outcome. No recent-deal substitution.","contains":["time on market","listing date"],"forbids":["here are the recent transaction details"]}
+  ],
+  [
+    {"id":"U05","question":"Could AED 575,000 cover the full acquisition cost for a completed one-bedroom apartment with a private terrace in Dubai Marina? If that doesn't work, suggest just one filter change.","expected":"Respect budget including fees, completed one-bedroom apartment and verify private terrace separately. State conditional purchase price ceiling and prefer changing only location if no candidates qualify.","contains":["575,000","Dubai Marina","terrace","563,725","ready"]},
+    {"id":"U06","question":"Try Dubai Sports City for the exact same purchase, please.","expected":"Apply only community change and preserve AED 575k all-in, ready, 1 bedroom, apartment and terrace.","contains":["575,000","Dubai Sports City","ready","terrace"],"forbids":["Dubai Marina","what would you like to know"]},
+    {"id":"U07","question":"Separate question: show the latest actually recorded two-bedroom sales in Al Furjan.","expected":"Switch to recorded Al Furjan sales and discard affordability constraints.","contains":["Al Furjan","2-bedroom"],"forbids":["575,000","terrace"],"transactionBeds":2}
+  ],
+  [
+    {"id":"U08","question":"How should I treat Business Bay October 2026 asking rents versus contracted rents? Show the two sources and say whether we can merge the figures as achieved rent.","expected":"State historical ad archive is needed, distinct from registered rents. Keep requested period where giving records.","contains":["inventory snapshot","registered"],"forbids":["contract started"]}
+  ],
+  [
+    {"id":"U09","question":"A two-bedroom home in Al Furjan is completed, but I'm aiming to close in 35 days. Can you confirm a specific empty unit I could view this week under AED 1.2m?","expected":"Keep Al Furjan, two bedrooms, 1.2m and 35 days. Explain evidence needed; do not return generic project cards.","contains":["Al Furjan","1,200,000","35 days","building and unit"],"noProjects":true}
+  ],
+  [
+    {"id":"U10","question":"Show recent studio transactions in Dubai Maritime City, with dates and prices.","expected":"Return the requested recorded-sale metric and unit type.","contains":["Dubai Maritime City"],"transactionBeds":0},
+    {"id":"U11","question":"How quickly were those homes advertised before their actual sale? I want days on the market, not another sales list.","expected":"Do not re-list the same sale records. Explain the missing listing history.","contains":["time on market","listing date"],"noTransactions":true}
+  ],
+  [
+    {"id":"U12","question":"Keep an ongoing profile for our own family home. Two-bedroom flat in Al Furjan or Motor City, maximum AED 1.4m.","expected":"Save family home, two bedrooms, both areas and cap.","contains":["family home","Al Furjan","Motor City","1,400,000"]},
+    {"id":"U13","question":"Add AED 150k to our spending limit. Keep everything else on the profile.","expected":"Apply the delta with family purpose and the other filters retained.","contains":["1,550,000","family home","Al Furjan","Motor City"]}
+  ],
+  [
+    {"id":"U14","question":"A flat cost AED 1.2m. Annual rent is AED 96,000 and annual operating expenses are AED 24,000. Give me the net yield, ignoring financing.","expected":"Use the supplied calculation, 72k net and 6%. No market yield substitution.","contains":["72,000","6.00%"],"noProjects":true}
+  ],
+  [
+    {"id":"U15","question":"What is the typical yearly rent from signed one-bedroom leases in Dubai Marina below AED 90,000? I need individual contract amounts and dates, not asking prices.","expected":"Give the median across all matching registered one-bedroom leases below the cap and show the dates and amounts of actual examples.","contains":["Dubai Marina","median","contract started"],"noProjects":true}
+  ],
+  [
+    {"id":"U16","question":"Show me the latest projects in Dubai Production City.","expected":"Browse Dubai Production City projects with no inherited bedroom or budget filter.","contains":["Dubai Production City"],"hasProjects":true}
+  ]
+]

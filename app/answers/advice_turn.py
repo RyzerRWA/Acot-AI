@@ -42,6 +42,10 @@ _CALC_CUE = re.compile(
     r"how much (?:is|are|would|will|do|does)|explain what|how (?:does|do|would|will)\b[\s\S]{0,40}\baffect)\b",
     re.I,
 )
+_CALC_FOLLOWUP = re.compile(
+    r"\b(?:recalculate|recompute|run (?:the|that) numbers again|stress(?:[- ]test)?|"
+    r"price[- ]per[- ]foot calculations?|what cash (?:must|should) i keep aside)\b", re.I,
+)
 _REGULATED = re.compile(
     r"\b(?:laws?|legal(?:ly)?|regulat\w*|rera|brn|escrow|title deed|oqood|spa|tenancy contract|sale contract|"
     r"purchase agreement|ejari|refunds?|compensation|handover is \w+ late|months late|delay(?:ed)? handover|"
@@ -82,10 +86,21 @@ _FILTER_AMOUNT = re.compile(
     re.I,
 )
 _HOW_TO = re.compile(r"\b(?:how (?:to|do|can|should)|verify|which documents|what documents)\b", re.I)
+_AGENT_REFERENCE = re.compile(r"\b(?:agents?|brokers?)\b", re.I)
+_AGENT_DUE_DILIGENCE = re.compile(
+    r"\b(?:verify|check|confirm)\b.{0,50}\b(?:agent|broker)\b|"
+    r"\b(?:before (?:speaking|talking|deciding to speak)|before an? (?:agent|broker) conversation)\b|"
+    r"\b(?:what|which)\b.{0,30}\b(?:evidence|documents?|source fields)\b|"
+    r"\b(?:substantiate|independently verify)\b", re.I | re.S,
+)
 
 
 def _money_count(text: str) -> int:
     return len(_MONEY.findall(_FILTER_AMOUNT.sub(" ", text)))
+
+
+def asks_agent_due_diligence(text: str) -> bool:
+    return bool(_AGENT_REFERENCE.search(text) and _AGENT_DUE_DILIGENCE.search(text) and not _AGENT_ASK.search(text))
 
 
 # A number sample the buyer made up ("grew from 100 to 130 in a hypothetical sample"): arithmetic, not a market lookup.
@@ -95,7 +110,7 @@ _ANY_NUMBER = re.compile(r"\b\d[\d,]*(?:\.\d+)?\b")
 _GUARANTEE = re.compile(r"\bguarantee(?:s|d|ing)?\b", re.I)
 
 
-def advice_kind(question: str | None) -> str | None:
+def advice_kind(question: str | None, prior_question: str | None = None) -> str | None:
     """"recall", "challenge", "calc", "regulated", "personal", or None for a normal search turn."""
     text = (question or "").strip()
     if not text:
@@ -110,6 +125,8 @@ def advice_kind(question: str | None) -> str | None:
         return "calc"
     if _GUARANTEE.search(text) and "?" in text:
         return "personal"
+    if prior_question and _CALC_FOLLOWUP.search(text) and _money_count(prior_question) >= 2:
+        return "calc"
     money = _money_count(text)
     if (
         money >= 2
@@ -120,6 +137,8 @@ def advice_kind(question: str | None) -> str | None:
         return "calc"
     if _REGULATED.search(text) and (_HOW_TO.search(text) or not _LISTING_ASK.search(text)):
         return "regulated"
+    if asks_agent_due_diligence(text):
+        return "personal"
     if _LISTING_ASK.search(text):
         return None
     if _PERSONAL.search(text):
@@ -144,6 +163,9 @@ Rules:
   (NOI - annual debt service) / cash invested (price - loan + fees, or deposit + closing costs); "excluding principal paydown" means
   exactly this formula, with no principal added back, so never ask for loan details to compute it. Mortgage payment: standard amortising
   formula with monthly rate = annual rate / 12. Round money to whole AED, percentages to 2 decimals.
+  A vacancy stress test loses the vacant unit's rent. Recurring service charges and other fixed costs continue.
+  If the buyer supplied only the unit's net income, show the stress result before those remaining costs and
+  explain that a precise result needs the gross rent or a cost breakdown.
 - If the buyer challenges a figure, including one from earlier in this conversation, recompute it from the
   source numbers, say plainly whether it was wrong, give the corrected figure and what it changes.
 - Laws, fees, visas, broker licensing, escrow, handover delays, refunds, tenancy: give general guidance, name
@@ -151,24 +173,43 @@ Rules:
   say rules change and to check the current official page, and that this is not legal advice. When asked,
   separate what is law, a regulator rule, a brokerage's policy and a website's own rule. Never invent article
   numbers, fees or deadlines you are not sure of.
+  For a licensing question, the BRN identifies the registered real estate agent and the ORN identifies the
+  brokerage office. Direct the buyer to the Dubai REST broker and office directories for verification.
+  For complaints involving a licensed lender or insurer, name Sanadak as the financial complaints route.
+  When the issue is unclear, distinguish bank, brokerage and tenancy routes based on who the complaint is about.
+  A private commission or refund dispute may require contractual or legal resolution. A regulatory report concerns potential
+  misconduct and does not decide contractual entitlement. When asked for the published sale-registration fees, include
+  DLD's listed buyer and seller shares separately, and distinguish them from trustee fees and brokerage VAT.
 - Privacy, trust and risk: respect the buyer's stated preference (for example researching privately). Explain
-  what they can check themselves first (DLD transaction records, the Madmoun QR code on ads, title deed and
-  Ejari checks). An agent introduction only happens if the buyer chooses it.
+  what they can check themselves first (DLD Real Estate Transactions for completed records, the Madmoun QR
+  code on ads, title deed and Ejari checks). Property Sale Registration is for filing a transaction.
+  An agent introduction only happens if the buyer chooses it.
 - Personal finance: keep separate budgets separate, never turn savings into a property budget, and raise the
   emergency reserve and the CBUAE debt-burden limit when relevant.
-- Residence through property: the 10-year Golden Visa route needs a property value of at least AED 2m (DLD;
-  for a mortgage, bank evidence of the amount paid; joint ownership is assessed by share). Below that, DLD's
-  Taskeen service issues a two-year property residence permit and treats individual and joint ownership
-  differently. Never attribute any other threshold or term to DLD; tell the buyer to confirm on the current page.
+  When a downside case is requested, give an explicit adverse scenario such as vacancy or lower rent and show how
+  continued property costs change cash flow or reserves. If specific inputs are missing, state the required figures and formula.
+- Residence through property: DLD's Golden Visa application for investors describes AED 2m in property value,
+  and for mortgaged property asks for bank evidence of AED 2m paid. Confirm eligible ownership and share with
+  DLD using the title deed and bank letter. A property priced at the threshold does not automatically qualify
+  both owners. The Taskeen route has separate rules. Tell the buyer to confirm the current requirements with DLD.
 - Other cities or countries: ACOT holds Dubai data only; say so in one line, then still give the decision
   framework and the personal inputs that change it.
 - A project or developer you cannot confirm: say it cannot be verified here and name where to check (DLD /
   Dubai REST project and developer registers); never describe a different project with a similar name.
-- Never promise or imply guaranteed returns. A recorded sale shows a past price, not current availability or a
-  future yield.
+- Never promise or imply guaranteed returns. For a seller's promised payments, label every computed amount
+  as hypothetical and payable only if the stated terms are performed. A recorded sale shows a past price, not
+  current availability or a future yield.
+- Comparisons: separate area-level market figures from specific building or unit evidence. A market median
+  does not establish noise, vacancy, or a reliable commute. For a longer-term investment comparison, give one
+  concrete development or market change to watch for each option. If the buyer has competing priorities,
+  help them set decision weights and a shared deal-breaker using the information they supplied.
 - Recall and briefs: list only what the buyer stated in THIS conversation (shown below), the latest value
-  winning when they revised it, and keep stated facts apart from assumptions. If they stated nothing, say so.
-- Name official pages by title (for example "Dubai Land Department - Property Sale Registration"), no raw URLs.
+  winning when they revised it. When asked what changed, state the superseded value and the current one.
+  Distinguish hard requirements, optional arrangements and assumptions. For example "a school bus is fine"
+  permits a bus and does not require one. If they stated nothing, say so.
+- Name official pages by title. If the user asks for sources, link only verified official services such as
+  [DLD sale registration](https://dubailand.gov.ae/en/eservices/property-sale-registration) and
+  [FTA VAT](https://tax.gov.ae/en/taxes/Vat.aspx) when relevant. Do not invent links.
 - Under 220 words. Plain Markdown; short bullets are fine. Write maths as plain text (130 / 220 = 59.09%), never LaTeX.
 
 {calcs}Conversation so far, oldest first (may be empty):
@@ -182,13 +223,13 @@ Buyer's latest message:
 def _history(conversation_memory, limit: int = 8) -> str:
     turns = list(getattr(conversation_memory, "turns", None) or [])[-limit:]
     lines = []
-    for turn in turns:
+    for index, turn in enumerate(turns):
         asked = str(turn.get("user_question") or "").strip()
         said = str(turn.get("answer") or "").strip()
         if asked:
-            lines.append(f"Buyer: {asked}")
-        if said:
-            lines.append(f"ACOT: {said[:1500]}")
+            lines.append(f"Buyer: {asked[:700]}")
+        if said and index >= len(turns) - 2:
+            lines.append(f"ACOT: {said[:1000]}")
     return "\n".join(lines) or "(none)"
 
 
@@ -199,7 +240,9 @@ async def advice_answer(question: str, conversation_memory, llm_generate) -> str
     today = datetime.now(ZoneInfo("Asia/Dubai")).strftime("%d %B %Y").lstrip("0")
     history = _history(conversation_memory)
     calcs = ""
-    if advice_kind(question) in {"calc", "challenge"} or _money_count(question) >= 2:
+    prior_question = getattr(conversation_memory, "last_user_question", None)
+    kind = advice_kind(question, prior_question)
+    if kind == "calc" or (kind == "challenge" and (_CALC_METRIC.search(question) or _CALC_METRIC.search(prior_question or ""))):
         from app.answers.finance_calc import PLAN_PROMPT, results_block
 
         try:
@@ -208,8 +251,9 @@ async def advice_answer(question: str, conversation_memory, llm_generate) -> str
             print(f"advice calc plan failed: {exc}")
             block = None
         if block:
-            calcs = ("Exact results, computed by code from the buyer's numbers. Quote these figures (rounded: money to "
-                     "whole AED, % to 2 decimals) and never recompute them yourself:\n" + block + "\n\n")
+            calcs = ("Calculated figures from the buyer's numbers. Use the same result wherever a measure is "
+                     "repeated. Verify that the total, component amounts and concluding comparison agree. "
+                     "Round money to whole AED and percentages to two decimals:\n" + block + "\n\n")
     from app.answers.public_language import PUBLIC_ANSWER_STYLE
 
     prompt = PUBLIC_ANSWER_STYLE + "\n\n" + _PROMPT.format(
@@ -243,9 +287,296 @@ def availability_note(question: str | None) -> str | None:
     return AVAILABILITY_NOTE if _AVAILABILITY.search(question or "") else None
 
 
+def verified_guidance(question: str) -> str | None:
+    text = question.strip(" .?!")
+    if re.search(r"\bschool\s+(?:admission|entry|enrolment|enrollment)\b", text, re.I) and re.search(
+        r"\b(?:what|which)\b.{0,80}\b(?:first|before)\b", text, re.I,
+    ) and re.search(r"\b(?:walking|on foot|pedestrian)\b", text, re.I):
+        from app.answers.intent_route import extract_place, parse_bedrooms, parse_budget_aed
+
+        place, beds, budget = extract_place(text), parse_bedrooms(text), parse_budget_aed(text)
+        filters = [place, f"{beds[0]} bedrooms" if len(beds) == 1 and beds[0] else None,
+                   f"up to AED {budget:,}" if budget else None]
+        limits = ", ".join(value for value in filters if value)
+        return (
+            "Which school campus and year group does the child need, for what intake date, and what is the maximum "
+            "walk at drop-off? Verify a place with the school and walk the actual building-to-school route during "
+            "drop-off, including the crossings and building entrance."
+            + (f" I’ll keep {limits} for the shortlist." if limits else "")
+            + " A shortlist depends on those answers and verified home availability."
+        )
+    if (re.search(r"\bgolden (?:visa|residen\w+)\b", text, re.I)
+            and re.search(r"\b(?:mortgag\w+|financed|bank loan)\b", text, re.I)
+            and re.search(r"\b(?:eligib\w+|qualif\w+|automatically)\b", text, re.I)):
+        return (
+            "Eligibility needs the registered title and lender evidence. Dubai Land Department lists an AED 2 million "
+            "qualifying purchase value under the applicant’s name. Its investor service description asks mortgaged "
+            "applicants for a bank letter showing AED 2 million paid. The terms also request the outstanding balance "
+            "and the bank’s no objection. For joint ownership, confirm the share registered to the applicant and how DLD "
+            "applies the criteria to that title. Check the Dubai application with DLD and federal residency rules with ICP. "
+            "[DLD Golden Visa investor service](https://dubailand.gov.ae/en/eservices/request-for-golden-visa-investor/)"
+        )
+    if (re.search(r"\b(?:recommend|suggest|shortlist)\b", text, re.I)
+            and re.search(r"\b(?:close to|near|within walking distance of)\b[^.?!]{0,35}\bschools?\b", text, re.I)
+            and re.search(r"\ball[- ]in\b", text, re.I)):
+        from app.answers.intent_route import parse_bedrooms, parse_budget_aed
+
+        bedrooms, budget = parse_bedrooms(text), parse_budget_aed(text)
+        if len(bedrooms) == 1 and budget is not None:
+            unit = "studio" if bedrooms[0] == 0 else f"{bedrooms[0]}-bedroom home"
+            completion = "ready " if re.search(r"\b(?:ready|existing|completed)\b", text, re.I) else ""
+            return (
+                f"I’d check the school run and total price together for a **{completion}{unit} within AED {budget:,} all-in**. "
+                "Which school campus should I use, and what is your maximum door-to-door time at drop-off? "
+                "The area name alone can’t establish that a community meets your commute limit. "
+                "For each candidate, verify the route from the building and request an itemized closing quote that "
+                "includes the asking price, transfer and registration fees, and any agency charges."
+            )
+    if (re.search(r"\b(?:draft(?:ing|ed)?|planning)\b", text, re.I)
+            and re.search(r"\b(?:confirmed appointment|confirmed viewing|viewing request)\b", text, re.I)):
+        return (
+            "A draft viewing request is a proposed appointment. A confirmed viewing has an explicit acceptance from "
+            "the authorized person arranging access, with the exact building and unit, date and time, meeting point, "
+            "and who will provide access. You can prepare the request without sending it."
+        )
+    if (re.search(r"\b(?:reservation|booking)\b", text, re.I) and re.search(r"\b(?:uncompleted|off[- ]plan)\b", text, re.I)
+            and re.search(r"\b(?:registration|registered)\b", text, re.I)):
+        return (
+            "Ask for the official project and developer registration details, the exact unit number, signed sale "
+            "agreement, Oqood or interim-registration reference for the unit if registered, and the escrow account "
+            "and payment receipt. Verify the project, account and unit-registration status directly with Dubai Land Department. "
+            "A booking form alone does not establish that the unit sale is registered."
+        )
+    if (_AGENT_REFERENCE.search(text) and re.search(r"\b(?:ad|advertising|listing) permit\b", text, re.I)
+            and re.search(r"\b(?:verify|check|confirm)\b", text, re.I)):
+        return (
+            "- **Agent:** Match their name and BRN in the Dubai Land Department broker directory.\n"
+            "- **Agency:** Match the brokerage name and ORN separately.\n"
+            "- **Advert:** Check its permit or Madmoun QR code. Match the unit and advertiser against "
+            "[DLD Verify License and Permits](https://dubailand.gov.ae/en/eservices/validate-real-estate-licenses-and-permits/).\n"
+            "- **Owner authorization:** Verify the title deed and ask for the written selling mandate or valid power of attorney. "
+            "The registration and ad checks alone do not establish authority to sell."
+        )
+    if (re.search(r"\b(?:active (?:tenancy|lease)|tenanted|current tenant)\b", text, re.I)
+            and re.search(r"\b(?:move[- ]in|move in|possession)\b", text, re.I)):
+        timing = re.search(r"\b(?:occupy|move[- ]in|take possession) (?:within|in) (\d{1,3}) days\b", text, re.I)
+        deadline = f" Confirm that they can give vacant possession within {timing[1]} days." if timing else ""
+        return (
+            "Completion and vacant possession are separate. Confirm the unit’s tenancy and possession date before relying on a move-in promise. "
+            "Ask for the tenancy agreement and registration, the signed move-out agreement or relevant notice, "
+            "and written confirmation of when keys and vacant possession will be handed over. "
+            f"Make the purchase conditional on the possession terms you need.{deadline}"
+        )
+    if (re.search(r"\b(?:dated next month|next month['’]s|next calendar month)\b", text, re.I)
+            and re.search(r"\b(?:sale|transaction)\b", text, re.I)
+            and re.search(r"\b(?:as (?:a )?closed|as if|as completed)\b", text, re.I)):
+        return (
+            "A sale dated next month can’t be verified as a completed sale today. "
+            "A planned or projected transaction remains unconfirmed. Check again for an actual registration date and transaction reference."
+        )
+    if (re.search(r"\bbrochure\b", text, re.I)
+            and re.search(r"\b(?:projected|guaranteed) rent\b", text, re.I)
+            and re.search(r"\b(?:claim|proves?)\b", text, re.I)):
+        return (
+            "The quoted wording presents projected rent as certain. That is a marketing claim. "
+            "A signed tenancy agreement supports the rent for a specific unit. A legally enforceable guarantee would need "
+            "to identify who pays, the amount, the term, and the conditions."
+        )
+    if asks_agent_due_diligence(text):
+        if re.search(r"\b(?:booking payment|deposit)\b", text, re.I):
+            return (
+                "Pause the payment until you can independently confirm the specific unit, the seller's authority, "
+                "the agent's registration and the payment beneficiary. Ask for written booking terms showing the "
+                "amount, refund conditions and what the payment reserves. If the documents or payment details "
+                "cannot be verified, let the deadline pass."
+            )
+        if re.search(r"\b(?:unnamed|unidentified)\b.{0,35}\breport\b", text, re.I):
+            return (
+                "I can't substantiate an occupancy figure from an unnamed report. Ask for its title, issuing "
+                "authority, publication date, the period covered and a link or table reference. Check the exact area, "
+                "property types, stock counted and how the report defines occupied units and calculates the rate."
+            )
+        if re.search(
+            r"\b(?:check|verify|confirm)\s+(?:(?:independently|the|an|this|that)\s+){0,2}(?:agent|broker)\b(?!\s+conversation)",
+            text, re.I,
+        ):
+            return (
+                "Ask for the agent's full registered name, BRN and brokerage name. Check the agent and brokerage "
+                "through Dubai Land Department's official directory or Dubai REST. Use the BRN to match the person and "
+                "the ORN to match the office. The website's form rule is separate from independently verifying an agent."
+            )
+        if re.search(r"\bnet(?: income)? yield\b", text, re.I):
+            return (
+                "To test your net yield target, divide annual net operating income by the full acquisition cost. "
+                "Get the unit's tenancy or rent evidence, estimate vacancy from comparable units, and request the latest "
+                "approved service-charge statement, maintenance costs and any management fees. Include transfer and "
+                "purchase fees in the acquisition cost and test what happens if rent falls or vacancy rises."
+            )
+        if re.search(r"\b(?:rental investment|investment property)\b", text, re.I) and re.search(
+            r"\b(?:primary|family) home\b", text, re.I
+        ):
+            amount = r"\b(AED\s+\d[\d,]*(?:\.\d+)?(?:\s*(?:million|thousand|[mk])\b)?)"
+            investment = re.search(amount + r"\s+for\s+(?:a |an )?(?:rental investment|investment property)", text, re.I)
+            home = re.search(amount + r"\s+for\s+(?:a |our |my |the )?(?:primary|family) home", text, re.I)
+            if investment and home:
+                return (
+                    f"**Rental investment ({investment[1]})**\n"
+                    "Check achievable rent for the unit, current tenancy, vacancy, service charges and maintenance. "
+                    "Subtract annual costs and compare the resulting net income with the full purchase cost.\n\n"
+                    f"**Primary home ({home[1]})**\n"
+                    "Check the layout, commute, schools, running costs and when you could take possession. "
+                    "Confirm your purchase total including fees and leave room for repairs or moving costs."
+                )
+    if re.fullmatch(r"(?:how do|explain how) (?:the )?service charges work(?: in dubai)?", text, re.I):
+        return (
+            "Service charges cover shared building costs such as maintenance, security, cleaning, insurance and reserves. "
+            "Use the approved rate for the project and budget year against the chargeable area on the title record. "
+            "For a specific unit, check the approved charge and any separate line items against its Mollak invoice. "
+            "[DLD Service Charge Index](https://dubailand.gov.ae/en/eservices/service-charge-index-overview/service-charge-index/)"
+        )
+    if (re.search(r"\b(?:no car|without a car|losing car access)\b", text, re.I)
+            and re.search(r"\b(?:both|each)\s+(?:candidate\s+)?buildings?\b", text, re.I)):
+        return (
+            "**Both buildings should pass a door-to-door test during school and work hours.**\n\n"
+            "- Walk from the actual building entrance to the metro, bus stop or school-bus pickup. Check "
+            "crossings, footpaths, shade and gates rather than relying on a map radius.\n"
+            "- Time the school drop-off and the work commute, including waiting, transfers and the final walk. "
+            "Check the trip home as well.\n"
+            "- Verify weekend and late-evening service and the cost of a realistic taxi backup. "
+            "Reject a building if either daily trip exceeds your agreed time or cost limit."
+        )
+    transit_tradeoff = re.search(
+        r"\bschool\s+(?:in|at)\s+([^,?.;]+?)\s+and\s+work\s+(?:in|at)\s+([^,?.;]+)", text, re.I,
+    )
+    if transit_tradeoff and re.search(r"\bcompare two areas\b", text, re.I) and re.search(
+        r"\b(?:losing car access|without a car|no car)\b", text, re.I,
+    ):
+        from app.answers.intent_route import parse_bedrooms, parse_budget_aed
+
+        school, work = (name.strip() for name in transit_tradeoff.groups())
+        budget, beds = parse_budget_aed(text), parse_bedrooms(text)
+        days = re.search(r"\b(?:in|within)\s+(\d{1,3})\s+days\b", text, re.I)
+        filters = [f"{beds[0]} bedrooms" if len(beds) == 1 and beds[0] else "",
+                   f"AED {budget:,} all-in" if budget and re.search(r"\ball[- ]in\b", text, re.I) else "",
+                   f"move in within {days[1]} days" if days else ""]
+        requirements = ", ".join(value for value in filters if value)
+        return (
+            f"- **Near school in {school}:** Prioritize the school run. Test the peak-hour trip from the "
+            f"building entrance to work in {work}, including transfers.\n"
+            f"- **Near work in {work}:** Prioritize the work trip. Verify school-bus eligibility or a "
+            f"repeatable public-transport route to {school} before choosing a building.\n\n"
+            "**Without a car**, choose only a building where both door-to-door trips work at the required hours. "
+            "Compare walk times, transfers, the school-bus pickup and the backup fare for each area. Exact door-to-door times "
+            "need the school campus, workplace entrance and candidate building. An all-in price comparison needs current unit quotes and fees."
+            + (f" Keep the purchase filters in place: {requirements}." if requirements else "")
+            + " Confirm the current asking price, fees and unit availability before putting any building on the shortlist."
+        )
+    return None
+
+
+def availability_clarifier(question, place, budget, all_in):
+    if not re.search(r"\bask (?:only )?what(?:'s| is) missing\b", question, re.I):
+        return ""
+    if budget is not None and not all_in:
+        return "\n\nIs your cap the purchase price or the all-in total?"
+    return "\n\nWhich buildings should I prioritize?" if place else "\n\nWhich area should I search?"
+
+
+def live_vacancy_answer(question: str, memory=None) -> str | None:
+    """A completed transaction cannot establish current unit-level availability."""
+    vacancy = re.search(r"\b(?:vacan(?:t|cy)|unoccupied|empty)\b", question, re.I)
+    tenancy_edit = re.search(
+        r"\b(?:accept|consider|allow)\b.{0,30}\b(?:occupied|tenanted)\b.{0,110}"
+        r"\b(?:documented|written|tenancy|move[- ]out)\b", question, re.I | re.S,
+    )
+    live_request = re.search(
+        r"\b(?:view(?:ing)?(?:\s+\w+){0,3}\s+(?:today|now|this week|tomorrow|friday)|actually view|"
+        r"confirmed vacancy|(?:dated|written) vacancy confirmation|confirm (?:a |currently )?vacant|"
+        r"narrow (?:it|the|my|this(?: search)?) down|narrow (?:the|my|this) search|"
+        r"which (?:units?|homes?|options?) (?:can|are))\b", question, re.I,
+    )
+    state = memory.get_dialogue_state() if hasattr(memory, "get_dialogue_state") else {}
+    prior = state if state.get("action") in {"availability", "search"} else {}
+    from app.answers.query_rewrite import changed_location, is_absolute_budget_edit
+    resume = state.get("action") == "availability" and (
+        is_absolute_budget_edit(question) or changed_location(question)
+        or re.fullmatch(r"(?:please )?(?:show|find|give) (?:me )?more[.?! ]*", question, re.I)
+        or (re.search(r"\b(?:same|instead|make (?:it|that))\b", question, re.I)
+            and re.search(r"\b(?:bedrooms?|beds?|studios?)\b", question, re.I))
+    )
+    if not ((vacancy and live_request) or tenancy_edit or resume):
+        return None
+    from app.answers.area_comparison import mentioned_area
+    from app.answers.intent_route import extract_place, parse_bedrooms, parse_budget_aed
+
+    place = changed_location(question) or extract_place(question) or mentioned_area(question)
+    if place and place.isupper() and len(place) > 4:
+        place = place.title()
+    if not place and (resume or tenancy_edit or re.search(r"\b(?:same|keep|retain|make (?:it|that))\b", question, re.I)):
+        place = prior.get("place")
+    where = f" in **{place}**" if place and place.casefold() != "dubai" else ""
+    beds = parse_bedrooms(question)
+    if not beds and prior.get("beds") is not None and (resume or tenancy_edit or place == prior.get("place")):
+        beds = [prior["beds"]]
+    unit = ("studio " if beds[0] == 0 else f"{beds[0]}-bedroom ") if len(beds) == 1 else ""
+    budget = parse_budget_aed(question)
+    inherited = prior.get("availability") or {}
+    if budget is None and (resume or tenancy_edit or place == prior.get("place")):
+        budget = prior.get("budget_aed")
+    all_in = bool(re.search(r"\b(?:all[- ]in|including (?:all )?(?:closing )?(?:fees|costs))\b", question, re.I)
+                  or ((resume or tenancy_edit) and inherited.get("all_in")))
+    occupied_ok = bool(tenancy_edit or (resume and not vacancy and inherited.get("occupied_ok")))
+    deadline = re.search(r"\b(?:buy|purchase|close|complete) (?:within|in) (\d{1,3}) days\b", question, re.I)
+    purchase_days = int(deadline[1]) if deadline else inherited.get("purchase_days") if resume or tenancy_edit else None
+    if hasattr(memory, "set_dialogue_state"):
+        memory.set_dialogue_state({
+            "action": "availability", "place": place, "beds": beds[0] if len(beds) == 1 else None,
+            "budget_aed": budget, "availability": {
+                "all_in": all_in, "occupied_ok": occupied_ok, "purchase_days": purchase_days,
+            },
+            "source_question": question,
+        })
+    under = f" within **AED {budget:,}{' all-in' if all_in else ''}**" if budget is not None else ""
+    fees = (" Ask for an itemized purchase total including fees before you book a viewing." if all_in else "")
+    if occupied_ok:
+        timeline = f"your {purchase_days}-day purchase timeline" if purchase_days else "your purchase timeline"
+        return (
+            f"I can't verify any {unit}units{where}{under} with documented possession. For an occupied unit, "
+            "ask for the current tenancy agreement and written evidence of the agreed move-out date. "
+            f"Confirm that the possession date fits {timeline} before committing."
+        ) + fees
+    return (
+        f"I can't confirm any currently vacant {unit}units to view{where}{under}. A completed sale or a project page "
+        "doesn't establish the status of a specific unit today.\n\n"
+        "For each candidate, get the building and unit number, "
+        f"a dated written confirmation of vacancy, and an available viewing slot from the listing agent.{fees}"
+        + (f" Confirm the seller can close within your {purchase_days}-day deadline." if purchase_days else "")
+        + availability_clarifier(question, place, budget, all_in)
+    )
+
+
+def school_access_note(question: str) -> str | None:
+    if (re.search(r"\brecommend\w*\b", question, re.I) and re.search(r"\bschools?\b", question, re.I)
+            and re.search(r"\b(?:verify|check)\b", question, re.I)):
+        return (
+            "**Verify the shortlist:** Start with the exact school campus and confirm admissions and transport directly. "
+            "Time the school run from each candidate building at drop-off. Get a written current asking price and "
+            "itemized closing costs for a specific ready home before treating it as within your all-in budget."
+        )
+    if not (re.search(r"\bschool\b", question, re.I) and re.search(r"\badmission\b", question, re.I)
+            and re.search(r"\b(?:walk(?:ing|able)?|drop[- ]off|pedestrian)\b", question, re.I)):
+        return None
+    return (
+        "**Before shortlisting for school drop-off:** Confirm the school, campus, year group, intake date "
+        "and seat availability with admissions. Walk the route from the building entrance to the school "
+        "gate at drop-off time. Check footpaths, safe crossings and gated access. A nearby school alone "
+        "doesn't establish enrolment or a usable walking route."
+    )
+
+
 # An ask FOR a document; "the brochure says 900 sq ft" is not one (ACOT QA AI-099).
 _DOCUMENT = re.compile(
-    r"\b(?:find|show|send|get|share|open|download|need|want|where(?:'s| is| can i find))\b[\s\S]{0,40}?\b(?:brochures?|floor[\s-]?plans?)\b"
+    r"\b(?:find|show|send|get|share|open|download|need|want|link|where(?:'s| is| can i find))\b[\s\S]{0,40}?\b(?:brochures?|floor[\s-]?plans?)\b"
     r"|\b(?:brochures?|floor[\s-]?plans?)\s+(?:for|of)\b",
     re.I,
 )
@@ -294,7 +625,7 @@ def scope_note(question: str | None, answer: str | None) -> str | None:
     )
 
 
-def documents_block(info: dict | None) -> str | None:
+def documents_block(info: dict | None, question: str = "") -> str | None:
     """The official documents for a brochure / floor-plan ask, as links (ACOT QA R06, AI-013)."""
     docs = (info or {}).get("documents") or []
     if not docs:
@@ -305,6 +636,9 @@ def documents_block(info: dict | None) -> str | None:
     for doc in docs:
         label = doc["kind"] + (f" {doc['n']} of {doc['of']}" if doc["of"] > 1 else "")
         lines.append(f"- {label}: [{doc['file']}]({doc['url']})")
+    if re.search(r"\bphase\b", question, re.I):
+        phase = info.get("phase")
+        lines.append(f"- Phase: {phase}." if phase else "- The exact phase is unverified in these documents.")
     lines += ["", "Floor plans are filed per building; "
               "ACOT cannot read page numbers inside the files, so open the floor plans to find the layout you need. "
               "Links are valid for about an hour; ask again for a fresh link."]

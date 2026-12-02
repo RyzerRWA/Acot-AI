@@ -390,8 +390,14 @@ def search_listings(raw) -> ToolResult:
     f = parse_filters(a)
     # Newest rent contracts first unless the agent/user asked cheap/pricey.
     sort = str(a.get("sort") or "newest")
-    if sort not in SORTS and sort not in {"newest"}:
-        sort = ["newest","Cheapest"]
+    if sort not in SORTS:
+        raise ToolInputError(f"sort must be one of: {', '.join(SORTS)}.")
+    unsupported = [label for field, label in (("baths_min", "bathroom count"), ("furnishing", "furnishing"))
+                   if f.get(field) is not None]
+    if unsupported:
+        return ToolResult({"matching_listings": 0, "showing": 0, "listings": [],
+                           "unverified_filters": unsupported,
+                           "note": f"Registered rent records cannot verify {' or '.join(unsupported)}."})
     limit = int(round(_num(a, "limit", 1, 10) or 5))
     found = list_rents(
         f.get("areas"),
@@ -399,6 +405,11 @@ def search_listings(raw) -> ToolResult:
         f.get("beds_max"),
         limit=limit,
         sort=sort,
+        annual_min=f["min_annual_rent"],
+        annual_max=f["max_annual_rent"],
+        property_types=f["property_types"],
+        min_sqft=f["min_size_sqft"],
+        max_sqft=f["max_size_sqft"],
     )
     rows = found.get("listings") or []
     cards = []
@@ -442,7 +453,8 @@ def search_listings(raw) -> ToolResult:
         ],
         "note": found.get("note"),
     }
-    recorded = _recorded_rents(f)
+    scoped = any(f[key] is not None for key in ("min_annual_rent", "max_annual_rent", "property_types", "min_size_sqft", "max_size_sqft"))
+    recorded = None if scoped else _recorded_rents(f)
     if recorded:
         output["recorded_rents"] = recorded
     return ToolResult(output, cards)
@@ -454,6 +466,18 @@ def area_stats(raw) -> ToolResult:
 
     a = _obj(raw)
     f = parse_filters(a)
+    group = a.get("group_by") or "none"
+    if not isinstance(group, str) or group not in {"none", *GROUPS}:
+        raise ToolInputError(f"group_by must be one of: none, {', '.join(GROUPS)}.")
+    unsupported = [label for field, label in (
+        ("baths_min", "bathroom count"), ("furnishing", "furnishing"), ("property_types", "property type"),
+        ("min_annual_rent", "minimum rent"), ("max_annual_rent", "maximum rent"),
+        ("min_size_sqft", "minimum size"), ("max_size_sqft", "maximum size"),
+    ) if f.get(field) is not None]
+    if group != "none" or unsupported:
+        missing = ([f"grouping by {group.replace('_', ' ')}"] if group != "none" else []) + unsupported
+        return ToolResult({"grouped_by": "none", "rows": [], "unverified_filters": missing,
+                           "note": f"This rent statistic cannot verify {', '.join(missing)}."})
     stats = rent_stats(f.get("areas"), f.get("beds_min"), f.get("beds_max"))
     if not stats:
         return ToolResult({
@@ -481,8 +505,9 @@ def area_stats(raw) -> ToolResult:
 
 def get_listing(raw) -> ToolResult:
     """One registered rent contract from propai_rents by pai_contract_id."""
-    listing_id = str(_obj(raw).get("listing_id") or "").strip()
-    if not listing_id:
+    listing_id = _obj(raw).get("listing_id")
+    listing_id = str(listing_id).strip() if isinstance(listing_id, str) or type(listing_id) is int else ""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./:-]{0,127}", listing_id):
         raise ToolInputError("listing_id must be the Prop-AI contract id.")
     rows = fetch(
         """

@@ -9,6 +9,85 @@ from app.retrieval import propai_catalog as catalog
 from run import _prepare_acot_turn
 
 
+def test_semantic_brief_applies_a_relative_edit_before_rendering(monkeypatch):
+    from app.answers import buyer_brief
+
+    question = "We can stretch another AED 175k. Refresh our home-buying checklist."
+
+    class Client:
+        async def generate(self, prompt):
+            pytest.fail("Expected a structured route")
+
+        async def generate_structured(self, prompt, schema):
+            assert question in prompt and "1700000" in prompt
+            assert schema["additionalProperties"] is False
+            return json.dumps({"route": "brief_edit", "budget_op": "adjust", "budget_aed": 175000})
+
+    memory = ConversationMemory(Client())
+    memory.buyer_brief = {**buyer_brief._empty_brief(), "budget": 1700000,
+                          "beds": 2, "areas": ["Dubai Marina"], "ready": True}
+    components = dict.fromkeys(("hybrid_retriever", "context_builder", "investment_analyzer", "rag_chain"))
+    components["conversation_memory"] = memory
+    monkeypatch.setattr(buyer_brief, "answer_buyer_brief", lambda *args: pytest.fail("Stale fast answer"))
+    result = asyncio.run(_prepare_acot_turn(question, components))
+    assert "AED 1,875,000" in result["fast_answer"]
+    assert memory.buyer_brief["beds"] == 2 and memory.buyer_brief["ready"]
+    assert memory.buyer_brief["areas"] == ["Dubai Marina"]
+    assert ConversationMemory(None).buyer_brief is None
+
+
+def test_invalid_brief_edit_has_no_partial_mutation(monkeypatch):
+    from app.answers import buyer_brief
+
+    memory = ConversationMemory(None)
+    memory.buyer_brief = {**buyer_brief._empty_brief(), "budget": 1700000, "areas": ["Dubai Marina"]}
+    original = memory.buyer_brief.copy()
+    monkeypatch.setattr(buyer_brief, "_named_areas", lambda _: [])
+    monkeypatch.setattr(catalog, "exact_catalog_area", lambda _: None)
+    answer = buyer_brief.apply_brief_resolution("Add Somewhere", memory, {
+        "route": "brief_edit", "areas_add": ["Somewhere"], "budget_op": "adjust", "budget_aed": 175000,
+    })
+    assert "Which area" in answer and memory.buyer_brief == original
+
+
+def test_semantic_market_switch_keeps_records_then_clears_obsolete_bedrooms(monkeypatch):
+    import run
+
+    class Client:
+        async def generate(self, prompt):
+            pytest.fail("Expected a structured route")
+
+        async def generate_structured(self, prompt, schema):
+            return json.dumps(next(decisions))
+
+    decisions = iter([
+        {"route": "area_sales", "scope": "continue", "place": "Arjan", "beds": 2},
+        {"route": "project_browse", "scope": "fresh", "place": "Dubai Production City"},
+    ])
+    memory = ConversationMemory(Client())
+    memory.set_dialogue_state({"action": "sales_list", "place": "Dubai Sports City", "beds": 0})
+    components = dict.fromkeys(("hybrid_retriever", "context_builder", "investment_analyzer", "rag_chain"))
+    components["conversation_memory"] = memory
+    monkeypatch.setattr(catalog, "exact_catalog_area", lambda name: (name, "master"))
+
+    def sales(question, memory):
+        state = memory.get_dialogue_state()
+        assert (state["action"], state["place"], state["beds"]) == ("sales_list", "Arjan", 2)
+        return run._transaction_reply(question, "Recorded Arjan sales")
+
+    def browse(question, memory):
+        state = memory.get_dialogue_state()
+        assert (state["action"], state["place"], state["beds"]) == ("search", "Dubai Production City", None)
+        return run._fast_answer(question, "Dubai Production City catalog", question_type="search")
+
+    monkeypatch.setattr(run, "_execute_sales_from_state", sales)
+    monkeypatch.setattr(run, "_execute_search_from_state", browse)
+    first = asyncio.run(_prepare_acot_turn("Keep the completed deals view, only 2 beds over in Arjan.", components))
+    second = asyncio.run(_prepare_acot_turn("Instead pull up the catalog for Dubai Production City.", components))
+    assert first["fast_answer"] == "Recorded Arjan sales"
+    assert second["fast_answer"] == "Dubai Production City catalog"
+
+
 @pytest.mark.parametrize("question", [
     "Raise my budget to AED 4 million",
     "Please increase the budget to 4 million AED",
@@ -22,17 +101,38 @@ def test_budget_edit_updates_memory_without_losing_other_filters(monkeypatch, qu
         "action": "search", "place": "Dubai Marina", "beds": 2,
         "budget_aed": 3000000, "ready_only": True,
     })
+    memory.active_candidates = [{"name": "Old project", "entity_type": "project"}]
 
     def execute(question, memory, **kwargs):
         state = memory.get_dialogue_state()
         assert state["place"] == "Dubai Marina"
         assert state["beds"] == 2 and state["ready_only"] is True
         assert state["budget_aed"] == 4000000
+        assert not memory.active_candidates
         return {"fast_answer": "Updated budget"}
 
     monkeypatch.setattr(run, "_execute_dialogue_state", execute)
     result = asyncio.run(run._dialogue_followup_turn(question, memory, {}))
     assert result is not None
+
+
+def test_compound_area_switch_requeries_exact_phase_and_keeps_studio(monkeypatch):
+    import run
+
+    memory = ConversationMemory(None)
+    memory.set_dialogue_state({
+        "action": "sales_list", "place": "Dubai Maritime City", "beds": 0,
+        "catalog_place_level": "master", "offset": 12,
+    })
+    monkeypatch.setattr(catalog, "exact_catalog_area", lambda name: (name, "area"))
+    calls = []
+    monkeypatch.setattr(catalog, "latest_sales", lambda **kwargs: calls.append(kwargs) or {"sales": []})
+    result = asyncio.run(run._dialogue_followup_turn(
+        "Change to International City Phase 3. Still only studio transactions.", memory
+    ))
+    assert "International City Phase 3" in result["fast_answer"]
+    assert calls[0]["place"] == "International City Phase 3" and calls[0]["catalog_place_level"] == "area"
+    assert calls[0]["bedrooms"] == 0 and calls[0]["offset"] == 0
 
 
 def test_reference_does_not_turn_attribute_question_into_recommendation_explanation(monkeypatch):

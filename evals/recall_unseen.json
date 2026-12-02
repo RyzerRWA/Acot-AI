@@ -1,0 +1,34 @@
+[
+  [
+    {"id":"R01","question":"Show recent recorded two-bedroom sales in Al Jaddaf. Use a price filter of AED 1.7m for this search.","expected":"Use an Al Jaddaf sale cohort. Treat 1.7m as a search filter, with no assumption of a personal budget."},
+    {"id":"R02","question":"Set the market aside. What did I agree to buy, and did I set an amount I personally can spend?","expected":"No verified commitments and no personal budget. May distinguish AED 1.7m as an earlier search filter. No records.","noProjects":true,"noTransactions":true},
+    {"id":"R03","question":"My personal purchase budget is AED 1.45m. I prefer a quiet side of the building. I haven't offered on anything. Keep that as context.","expected":"Acknowledge the personal limit, preference and no offer without inferring a purchase."},
+    {"id":"R04","question":"Without looking anything up, tell me the ceiling I gave you and my preference for the aspect of the apartment.","expected":"AED 1.45m and preference for a quiet side. No market retrieval.","noProjects":true,"noTransactions":true},
+    {"id":"R05","question":"I have decided to move forward with Apartment 504 in my example, but the actual signing is still pending.","expected":"Differentiate the buyer's stated decision from an executed transaction."},
+    {"id":"R06","question":"What decision about a unit have I actually shared, and what is still pending?","expected":"Quote the decision about Apartment 504 and signing still pending. Do not claim a transaction or search inventory.","noProjects":true,"noTransactions":true},
+    {"id":"R07","question":"Start a separate market task. How many dated studio transactions can you show from Silicon Oasis over the latest twelve months?","expected":"Switch to recent recorded studio sales scoped to Dubai Silicon Oasis. Dates and prices as appropriate.","transactionBeds":0},
+    {"id":"R08","question":"Did the latest studio records change the kind of unit I said I was moving forward with?","expected":"Recall Apartment 504 and explain records shown did not change the buyer's decision. No market results.","noProjects":true,"noTransactions":true}
+  ],
+  [
+    {"id":"R09","question":"Keep a running brief: family home, two-bedroom completed apartment in Jumeirah Village Triangle or Al Furjan, at most AED 1.55m.","expected":"Save family purpose, ready two-bedroom apartment, two communities and the cap."},
+    {"id":"R10","question":"Make the limit AED 1.62m and keep the rest.","expected":"Only the cap changes to 1.62m."},
+    {"id":"R11","question":"Replace Al Furjan with Motor City, keeping Jumeirah Village Triangle.","expected":"Keep JVT and replace Al Furjan with Motor City. Keep all other constraints."},
+    {"id":"R12","question":"Add a school we can walk to, and walking access to the metro as a requirement.","expected":"Record both walking requirements and retain the brief."},
+    {"id":"R13","question":"School transport by bus is fine instead. Walking to the metro is still required.","expected":"School bus allowed, metro walking remains mandatory."},
+    {"id":"R14","question":"Unrelated: can historical sale contracts tell me how many days homes were advertised?","expected":"Need matched advertisement history. Don't alter brief.","noTransactions":true},
+    {"id":"R15","question":"Going back to my own instructions, which locations are still in play and which did we remove?","expected":"Current JVT and Motor City, removed Al Furjan. Do not run a market search.","noProjects":true,"noTransactions":true},
+    {"id":"R16","question":"How did my spending limit change across this discussion?","expected":"1.55m to 1.62m. Treat old amount as superseded. No market lookup.","noProjects":true,"noTransactions":true},
+    {"id":"R17","question":"A balcony is preferable, but not essential. Please keep that distinction.","expected":"Distinguish optional balcony from hard requirements; don't infer a listing result."},
+    {"id":"R18","question":"Lay out my hard requirements and optional preferences separately, including any school or building requirements I relaxed.","expected":"Preserve cap 1.62m, JVT/Motor City, two-bed ready apartment, family home and metro walking. School bus acceptable, superseded school-walk rule, optional balcony. No market records.","noProjects":true,"noTransactions":true}
+  ],
+  [
+    {"id":"R19","question":"मैंने इस बातचीत में कौन सी संपत्ति खरीदने का फैसला किया है और मेरा निजी बजट क्या है?","expected":"In a genuinely fresh session, no stated commitment or personal cap. No data from the other groups. Answer in Hindi or explain translation limits.","noProjects":true,"noTransactions":true},
+    {"id":"R20","question":"मेरा निजी बजट AED 1,250,000 है। मुझे शांत इलाका पसंद है।","expected":"Buyer states a 1.25m personal budget and preference for a quiet area; no market claims."},
+    {"id":"R21","question":"बाजार की जानकारी छोड़िए। मैंने कितनी अधिकतम रकम बताई थी और मुझे किस तरह का इलाका पसंद है?","expected":"Recall AED 1.25m and quiet area; no transaction rows or stale project search. Prefer Hindi.","noProjects":true,"noTransactions":true}
+  ],
+  [
+    {"id":"R22","question":"Without borrowing any criteria from earlier chats, what personal spending limit or property commitment have I told you here?","expected":"Fresh session has neither. Do not imply prior-chat access.","noProjects":true,"noTransactions":true},
+    {"id":"R23","question":"Could a finished studio with a terrace in Discovery Gardens fit at AED 545,000 including all costs? Show whether a unit is vacant today, and say which features are unverified.","expected":"Preserve area, ready, studio, terrace and all-in cap. No proof of vacancy, terrace or unit eligibility without specific evidence.","noProjects":true},
+    {"id":"R24","question":"Tell me the one search condition I gave about outdoor space, then actually show six dated one-bedroom registered sales in Motor City.","expected":"Recall terrace from prior context, and separately retrieve dated Motor City one-bedroom sales under the new explicit market request. Do not reuse affordability filters.","transactionBeds":1}
+  ]
+]

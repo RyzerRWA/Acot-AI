@@ -66,7 +66,19 @@ def simple_search_question(question: str) -> str | None:
 
 
 def _numbers(value: str) -> Counter:
-    return Counter(re.findall(r"\d+(?:,\d{3})*(?:\.\d+)?", value.translate(_DIGITS).replace(",", "")))
+    value = value.translate(_DIGITS).replace(",", "")
+    bedroom_numbers = {"one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
+                       "एक": "1", "दो": "2", "तीन": "3", "चार": "4", "पाँच": "5", "पांच": "5"}
+    unit_words = r"bedrooms?|beds?|bhk|बेडरूम|बेड|शयनकक्ष"
+    value = re.sub(rf"(?<!\S)({'|'.join(bedroom_numbers)})(?=\s*-?\s*(?:{unit_words})(?:\s|\b|$))",
+                   lambda match: bedroom_numbers[match[1].lower()], value, flags=re.I)
+    return Counter(re.findall(r"\d+(?:\.\d+)?", value))
+
+
+def _translation_fallback(answer, prepared):
+    if prepared.get("structured_summary") is not None and answer.strip():
+        return "इस जवाब का हिंदी अनुवाद सत्यापित नहीं हो सका। मूल जवाब नीचे है।\n\n" + answer
+    return HINDI_RETRY
 
 
 async def english_search_question(question: str, generate) -> str | None:
@@ -87,6 +99,10 @@ async def english_search_question(question: str, generate) -> str | None:
     except Exception:
         _LOG.warning("Hindi search translation failed", exc_info=True)
         return None
+    return validated_english_question(question, text)
+
+
+def validated_english_question(question: str, text: str | None) -> str | None:
     if not text or uses_hindi(text) or _numbers(question) != _numbers(text):
         return None
     from app.answers.intent_route import extract_place
@@ -205,9 +221,9 @@ async def hindi_answer(answer: str, prepared: dict, generate) -> str:
         ) or "").strip()
     except Exception:
         _LOG.warning("Hindi reply translation failed", exc_info=True)
-        return HINDI_RETRY
+        return _translation_fallback(answer, prepared)
     if not _HINDI.search(localized) or _numbers(localized) != _numbers(answer):
-        return HINDI_RETRY
+        return _translation_fallback(answer, prepared)
     if re.findall(r"https?://[^\s<>()]+", localized) != re.findall(r"https?://[^\s<>()]+", answer):
-        return HINDI_RETRY
+        return _translation_fallback(answer, prepared)
     return localized

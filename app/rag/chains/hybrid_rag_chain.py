@@ -84,8 +84,8 @@ knowledge. Preserve exact AED, sqft, bedroom, date, and percentage values.
 
 PROJECT DATA RULES
 - The structured database is project-level. Do not invent individual unit/listing data.
-- When the evidence contains RENTAL LISTINGS, those rows are real rental listings. Quote their rent, bedrooms, size, and community, and do not add listings that are not listed.
-- A project price is a starting price unless the evidence is a rental listing with its own rent.
+- Rental rows describe registered contracts. Give their recorded rents, dates, bedrooms, size and community when supplied. Current availability and asking rent require separate evidence.
+- Describe a project price using its provided price label, such as a developer starting price or the median recorded sale.
 - Never derive studio/1BR/2BR/3BR prices from a starting price or bedroom range.
 - Use ACTIVE/OFF_PLAN/UNDER_CONSTRUCTION only when the evidence explicitly says so.
 

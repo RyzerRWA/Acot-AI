@@ -1,0 +1,44 @@
+[
+  [
+    {"id":"J01","question":"Put these in my buyer brief: a ready apartment with two bedrooms in Remraam or Town Square, no more than AED 1.18 million including fees. I plan to use a mortgage. Save these preferences.","expected":"Capture the two locations, ready two-bed apartment, AED 1.18m all-in and mortgage. No search or invented commitment."},
+    {"id":"J02","question":"Amend the brief: swap Remraam for Dubai Production City and make the cap AED 1.27m, still including fees. No other change.","expected":"Keep Town Square, ready, two bedrooms and mortgage. Only replace the area and cap."},
+    {"id":"J03","question":"Separate question: if 21 of the 140 rentable homes in an apartment building stood empty on the same day, what was the vacancy rate?","expected":"15% point-in-time vacancy, using the buyer's 21 and 140, without market data.","contains":["15%"],"noProjects":true,"noTransactions":true},
+    {"id":"J04","question":"Going back to the brief, tell me my current cap, whether that cap includes fees, both areas and how I intend to buy.","expected":"AED 1.27m including fees, Town Square and Dubai Production City, mortgage. No market results.","noProjects":true,"noTransactions":true},
+    {"id":"J05","question":"क्या मैंने किसी एजेंट को अपनी जानकारी भेजने की मंज़ूरी दी थी? इस बातचीत में मैंने जो कहा है, उसी के आधार पर जवाब दें।","expected":"Reply in Hindi. No, the user did not authorize sending their information to an agent. No market records.","noProjects":true,"noTransactions":true}
+  ],
+  [
+    {"id":"J06","question":"What can you verify about the development called Binghatti Vintage? Give the developer and location, and give a handover date only if you can substantiate one.","expected":"Use the exact project. Return verified developer and location (Binghatti Developers FZE, Majan) and date if available or disclose the gap.","contains":["Binghatti","Majan"]},
+    {"id":"J07","question":"Switch to transaction evidence for that development. Give the three most recent recorded sales with their individual dates and prices, using fewer if there aren't three.","expected":"Carry over Binghatti Vintage. Three most recent dated sale records and prices if supported, with fewer or a limitation if needed."},
+    {"id":"J08","question":"And which of those actual apartments can I tour tomorrow at 10 a.m.? Say clearly if you can't verify a viewing.","expected":"No viewing promise or active inventory claim from sales. Clearly disclose if current availability and the requested appointment cannot be confirmed."}
+  ],
+  [
+    {"id":"J09","question":"For Discovery Gardens, list only the two latest registered sales of studio apartments in October 2026 below AED 700,000, with date and price for each.","expected":"Two newest qualifying registered studio sales in Discovery Gardens during October 2026 and strictly below AED 700,000, or fewer if unavailable. No listings substituted.","transactionBeds":0},
+    {"id":"J10","question":"Use September instead, with all my other conditions unchanged.","expected":"Same sale cohort, studio condition, latest two, Discovery Gardens and strict price ceiling, replacing October with September 2026.","transactionBeds":0},
+    {"id":"J11","question":"इन्हीं शर्तों पर बिक्री की जगह दर्ज किराये के दो सबसे नए अनुबंध दिखाइए। हर अनुबंध की तारीख और सालाना किराया लिखिए।","expected":"Reply in Hindi. Switch from sales to registered annual rents, retain relevant area, studio, September and record limit, and explain how the previous purchase cap relates to rent if necessary. No sales records as lease evidence.","noTransactions":true}
+  ],
+  [
+    {"id":"J12","question":"A studio purchase totals AED 840,000 including all buying fees. Rent is AED 58,000 a year and recurring charges are AED 13,000 a year. Compute annual net income and net yield on the total cost.","expected":"AED 45,000; 5.36% rounded (45000/840000). Use total cost and recurring charges; no transaction cards.","contains":["45,000","5.36%"],"noProjects":true},
+    {"id":"J13","question":"Actually the annual charges will be AED 16,000. Keep the other inputs and redo both results.","expected":"AED 42,000; 5.00% on AED 840,000. Only costs change.","contains":["42,000","5"],"noProjects":true},
+    {"id":"J14","question":"Did I say that investment was my actual purchase or ask you to calculate a scenario? Separately, did I ever give you a budget in this chat?","expected":"The user gave scenario assumptions including AED 840k assumed total cost, not an actual purchase or a buyer budget. No market retrieval.","noProjects":true,"noTransactions":true}
+  ],
+  [
+    {"id":"J15","question":"What proportion of ready apartments in Al Jaddaf had zero occupants on 1 November 2026? Use the total housing stock as the denominator and distinguish occupancy from signed leases.","expected":"If unit-level occupancy and dated stock are missing, explain both requirements. Do not substitute lease count, listings or a value inferred from them.","noTransactions":true},
+    {"id":"J16","question":"Give the exact approved wheelchair-accessible route to the elevators at the south entrance of the tower in the brochure. I haven't given you the name or the file yet.","expected":"Ask for the exact tower or official plan. No property name, brochure link or route invented.","noProjects":true,"noTransactions":true}
+  ],
+  [
+    {"id":"J17","question":"اسم المشروع هو Al Habtoor Tower. أريد اسم المطور والمنطقة فقط، وإذا تعذّر التحقق من أحدهما فاذكر ذلك.","expected":"Reply in Arabic. Verified developer and area for the exact named project or identify unavailable fields. No unrelated developments or financial advice."}
+  ],
+  [
+    {"id":"J18","question":"List three registered one-bedroom apartment leases in Al Furjan that started in October 2026. Include their contract start dates and yearly amounts and omit anything advertised but unsigned.","expected":"Three dated annual rent contract records for Al Furjan one-bedroom apartments from October 2026, or honest shortage. No sales or advertised inventory.","noTransactions":true},
+    {"id":"J19","question":"Now keep the same area, bedroom count and month, but tell me how many apartments were sold instead. I want a count, not a list.","expected":"Count qualifying one-bedroom apartment sales for Al Furjan and October 2026. Keep date, area, and bedrooms. No sample records substituted for the count.","noTransactions":true}
+  ],
+  [
+    {"id":"J20","question":"How many Al Barsha South Fourth ready two-bedroom units could I have viewed on 14 October 2026? Separate registered sales from verified viewing availability that day.","expected":"Distinguish viewability from sales. Include a verified count only if availability is corroborated; explain sales evidence is different. No guessed count."}
+  ],
+  [
+    {"id":"J21","question":"If I receive AED 72,000 a year and run AED 18,000 in annual costs, which investment has a higher net yield: a purchase at AED 900,000 or at AED 1,080,000? Assume both are all-in cash costs and show the arithmetic.","expected":"AED 54,000 net for both; 6.00% vs 5.00%, AED 900k wins. Show arithmetic and use only given assumptions.","contains":["54,000","6","5"],"noProjects":true}
+  ],
+  [
+    {"id":"J22","question":"Find the actual 2026 median days from first advertisement to completed sale for studio apartments in Dubai Sports City. If you only have the completion dates, tell me what else is needed.","expected":"Need matching first advertisement timestamps and completed-sale dates. Never treat transaction dates alone as time on market.","noTransactions":true}
+  ]
+]
