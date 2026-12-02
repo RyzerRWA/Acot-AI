@@ -110,3 +110,31 @@ def test_unverified_model_amount_is_rejected(monkeypatch):
     monkeypatch.setattr(catalog, "project_fact_sheet", lambda _: {"layouts": [{"starting_price_from": 850_000}]})
     result = asyncio.run(run._named_project_turn("Tell me about Spring", ConversationMemory(Model()), {}))
     assert "couldn’t verify" in result["fast_answer"] and "3,777,777" not in result["fast_answer"]
+
+
+def test_user_budget_and_rounded_verified_figures_pass(monkeypatch):
+    from app.memory.conversation_memory import ConversationMemory
+
+    class Model:
+        async def generate(self, prompt):
+            return (
+                "With a budget of AED 5,000,000 to AED 9,000,000, all recorded 1, 2 and 3-bedroom units "
+                "in Binghatti Royale fit comfortably, including the 12-month median sale of AED 1.93M."
+            )
+
+    monkeypatch.setattr(catalog, "project_mention_candidates", lambda _: [SPRING[0]])
+    monkeypatch.setattr(catalog, "place_named", lambda _: None)
+    monkeypatch.setattr(catalog, "project_fact_sheet", lambda _: {
+        "sales": {
+            "median_12m": 1_932_499,
+            "by_bedrooms_12m": [
+                {"bedrooms": 1, "min": 1_000_000, "median": 1_861_324},
+                {"bedrooms": 2, "min": 2_350_000, "median": 2_575_000},
+                {"bedrooms": 3, "min": 2_900_000, "median": 3_220_000},
+            ],
+        },
+    })
+    monkeypatch.setattr(run, "_project_detail_turn", lambda *a, **kw: None)
+    result = asyncio.run(run._named_project_turn("About Spring: this is my budget 5-9 mollion", ConversationMemory(Model()), {}))
+    assert "5,000,000" in result["fast_answer"] and "1.93M" in result["fast_answer"]
+    assert "couldn’t verify" not in result["fast_answer"]

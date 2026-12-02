@@ -28,10 +28,12 @@ Reply with ONE JSON object and nothing else:
  "developerName": developer company or null (never the agency or agent),
  "community": area/community name like "Dubai Marina" or null,
  "latitude": number or null, "longitude": number or null,
- "unitTypes": [{{"type": one of "studio","1br","2br","3br","4br","5br","penthouse","townhouse","villa",
+ "unitTypes": [{{
+   "type": one of "studio","1br","2br","3br","4br","5br","penthouse","townhouse","villa",
    "sizeMinSqft": number or null, "sizeMaxSqft": number or null (convert sqm x 10.764),
    "priceFrom": AED sale price number or null (never rent), "unitsAvailable": number or null,
    "floorPlanUrl": one floor plan image URL from the list or null}}],
+   IMPORTANT for unitTypes: Include EVERY bedroom/unit option the project offers (for example, if the page mentions Studio, 1BR, 2BR, 3BR, and 4BR, or "1 to 4 bedroom apartments", output a separate entry for EACH type: 1br, 2br, 3br, 4br). Do not stop at a single or active tab.
  "amenities": up to 20 short names,
  "views": up to 10 short names like "Sea", "Park", "Burj Khalifa",
  "description": the property description as plain text, max 2000 chars, without phone numbers, emails or links,
@@ -44,8 +46,8 @@ def listing_extract(page: dict) -> dict | None:
         url=page.get("url", ""),
         title=page.get("title", ""),
         meta=json.dumps(page.get("meta", {}), ensure_ascii=False)[:3000],
-        data=page.get("data", "")[:40000],
-        text=page.get("text", "")[:12000],
+        data=page.get("data", "")[:45000],
+        text=page.get("text", "")[:18000],
         images=images or "(none)",
     )
     raw = _complete_any(prompt, max_tokens=4000)

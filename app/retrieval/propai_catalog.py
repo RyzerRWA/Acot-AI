@@ -2816,8 +2816,24 @@ def _numbered(payload: dict, prefix: str) -> list[str]:
 
 
 def project_fact_sheet(key: str) -> dict:
-    """Features, amenities, layouts, payment plans, sales and rents for one project key."""
+    """Features, amenities, layouts, payment plans, sales, building specs and rents for one project key."""
     d = project_details(key) or {}
+    proj = {}
+    try:
+        rows = fetch(
+            """
+            select name, area, master_project, developer, usage, status_group, development_status,
+                   offplan_status, offplan_completion_year, completion_date::text as completion_date,
+                   percent_completed::float8 as percent_completed, project_number, description
+            from propai_projects
+            where key = %s or location_key = %s
+            limit 1
+            """,
+            (key, key),
+        )
+        proj = rows[0] if rows else {}
+    except Exception as exc:
+        print(f"project base facts failed: {exc}")
     layouts = [
         {k: v for k, v in row.items() if v not in (None, "") and "http" not in str(v) and k != "floorplan_name"}
         for row in (d.get("layouts") or []) if isinstance(row, dict)
@@ -2828,6 +2844,16 @@ def project_fact_sheet(key: str) -> dict:
         if links:
             docs[k.removeprefix("docs_")] = len(links)
     facts = {
+        "name": proj.get("name"),
+        "area": proj.get("area"),
+        "master_project": proj.get("master_project"),
+        "developer": proj.get("developer"),
+        "usage": proj.get("usage"),
+        "status_group": proj.get("status_group"),
+        "development_status": proj.get("development_status"),
+        "percent_completed": proj.get("percent_completed"),
+        "completion_date": proj.get("completion_date"),
+        "building_description": proj.get("description"),
         "executive_summary": d.get("executive_summary"),
         "project_details": d.get("project_details"),
         "amenities": _numbered(d, "amenities") or list(d.get("web_amenities") or []),
@@ -2842,8 +2868,8 @@ def project_fact_sheet(key: str) -> dict:
         "service_charges_with_ac": d.get("service_charges_with_ac"),
         "developer_details": d.get("developer_details"),
         "delivery_status": d.get("delivery_status"),
-        "offplan_status": d.get("offplan_status"),
-        "offplan_completion": d.get("offplan_completion_year"),
+        "offplan_status": d.get("offplan_status") or proj.get("offplan_status"),
+        "offplan_completion": d.get("offplan_completion_year") or proj.get("offplan_completion_year"),
         "propai_estimated_completion": d.get("propai_estimated_completion"),
         "documents_on_file": docs,
     }
@@ -2857,6 +2883,8 @@ def project_fact_sheet(key: str) -> dict:
                    min(sale_price) filter (where instance_date >= now() - interval '12 months')::bigint as min_12m,
                    max(sale_price) filter (where instance_date >= now() - interval '12 months')::bigint as max_12m,
                    round(avg(price_per_sqft) filter (where instance_date >= now() - interval '12 months'))::int as avg_psf_12m,
+                   min(round(procedure_area_sqft)) filter (where procedure_area_sqft > 0)::int as min_sqft,
+                   max(round(procedure_area_sqft)) filter (where procedure_area_sqft > 0)::int as max_sqft,
                    max(instance_date) as latest
             from propai_sales
             where deleted_at is null and sale_price > 0 and location_key_project = %s and {CLEAN_SALE}
@@ -2867,10 +2895,30 @@ def project_fact_sheet(key: str) -> dict:
             f"""
             select bedrooms, count(*)::int as n,
                    percentile_cont(0.5) within group (order by sale_price)::bigint as median,
-                   min(sale_price)::bigint as min
+                   min(sale_price)::bigint as min,
+                   max(sale_price)::bigint as max,
+                   round(avg(price_per_sqft))::int as avg_psf,
+                   min(round(procedure_area_sqft)) filter (where procedure_area_sqft > 0)::int as min_sqft,
+                   max(round(procedure_area_sqft)) filter (where procedure_area_sqft > 0)::int as max_sqft,
+                   round(percentile_cont(0.5) within group (order by procedure_area_sqft))
+                       filter (where procedure_area_sqft > 0)::int as median_sqft
             from propai_sales
             where deleted_at is null and sale_price > 0 and location_key_project = %s and {CLEAN_SALE}
               and instance_date >= now() - interval '12 months'
+            group by bedrooms order by bedrooms nulls last
+            """,
+            (key,),
+        )
+        by_beds_all = fetch(
+            f"""
+            select bedrooms, count(*)::int as n,
+                   percentile_cont(0.5) within group (order by sale_price)::bigint as median,
+                   min(sale_price)::bigint as min,
+                   max(sale_price)::bigint as max,
+                   min(round(procedure_area_sqft)) filter (where procedure_area_sqft > 0)::int as min_sqft,
+                   max(round(procedure_area_sqft)) filter (where procedure_area_sqft > 0)::int as max_sqft
+            from propai_sales
+            where deleted_at is null and sale_price > 0 and location_key_project = %s and {CLEAN_SALE}
             group by bedrooms order by bedrooms nulls last
             """,
             (key,),
@@ -2887,7 +2935,7 @@ def project_fact_sheet(key: str) -> dict:
         )
     except Exception as exc:
         print(f"project sales facts failed: {exc}")
-        sales, by_beds, recent = {}, [], []
+        sales, by_beds, by_beds_all, recent = {}, [], [], []
     try:
         rents = fetch(
             """
@@ -2915,7 +2963,12 @@ def project_fact_sheet(key: str) -> dict:
     except Exception as exc:
         print(f"project rent facts failed: {exc}")
         rents, rent_beds = {}, []
-    facts["sales"] = {**(sales or {}), "by_bedrooms_12m": by_beds, "most_recent": recent}
+    facts["sales"] = {
+        **(sales or {}),
+        "by_bedrooms_12m": by_beds,
+        "by_bedrooms_all_time": by_beds_all,
+        "most_recent": recent,
+    }
     facts["rents"] = {**(rents or {}), "by_bedrooms_12m": rent_beds}
     return {k: v for k, v in facts.items() if v not in (None, "", [], {})}
 
