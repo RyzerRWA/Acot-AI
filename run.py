@@ -2056,12 +2056,13 @@ _PROJECT_FACTS_PROMPT = """You are ACOT, a Dubai property assistant. Answer the 
 using ONLY the facts below (Prop-AI project details from the developer, and Dubai Land Department sales and \
 rent registrations).
 - Answer exactly what was asked first, in one or two sentences, then a short bulleted list of the most relevant facts.
-- "Starting price" means the lowest layout starting_price_from (developer price). Also give the 12-month median \
-recorded sale when present, labelled as recorded sales.
-- Features or amenities: list the amenities and highlights as given; mention project_details points when useful.
+- Budget, bedroom or size-fit questions: compare the buyer's budget or requirement against `layouts`, `sales.by_bedrooms_12m`, `sales.by_bedrooms_all_time`, `sales.min_12m`–`sales.max_12m`, and `rents.by_bedrooms_12m`. Clearly explain which bedroom types and unit sizes (sq ft) fit their budget using exact recorded figures from the Facts (and note clearly if their budget covers all recorded unit sizes or sits above/below them).
+- "Starting price" means the lowest layout starting_price_from (developer price). Also give the 12-month median recorded sale when present, labelled as recorded sales.
+- Payment plans: list `payment_plans` if present; if absent for a Completed / Secondary Ready project, state that no developer payment plan is on record because the project is completed / secondary ready, and give the recorded price & rent summary instead.
+- Floors, building structure, features or amenities: check `building_description`, `floors`, `amenities`, `highlights`, and `project_details`.
 - Sales or rent questions: use the sales and rents sections (AED, dates as Month YYYY, newest first).
-- If what was asked is not in the facts, say it is not on record for this project. Never invent facts.
-- Markdown bullets, no headings, AED amounts with thousands separators, under 220 words.
+- If a specific requested field is not in the facts, say that detail is not on record while still sharing the relevant verified project facts you do have. Never invent figures.
+- Markdown bullets, no headings, AED amounts with thousands separators, under 240 words.
 
 Facts (JSON):
 {facts}
@@ -2245,8 +2246,13 @@ async def _named_project_turn(question, conversation_memory, components=None):
     except Exception as exc:
         print(f"named project answer failed: {exc}")
         answer = ""
-    if not answer or has_unverified_numbers(answer, facts_text + "\n" + subject):
+    if not answer or has_unverified_numbers(answer, facts_text + "\n" + subject, text):
         missing = f"I couldn’t verify enough details to answer that about **{subject}**."
+        if len(targets) == 1 and project:
+            turn = await asyncio.to_thread(_project_detail_turn, text, conversation_memory, targets[0][0], project.get("catalog_key"))
+            if turn is not None:
+                turn["fast_answer"] = missing
+                return turn
         return _verified_project_reply(text, missing, project) if project else _fast_answer(text, missing)
     if len(targets) == 1:
         turn = await asyncio.to_thread(_project_detail_turn, text, conversation_memory, targets[0][0],

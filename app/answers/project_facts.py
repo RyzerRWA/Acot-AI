@@ -353,16 +353,57 @@ def verified_fact_answer(question: str, project: dict, sheet: dict) -> str | Non
     return title + "\n\n" + "\n\n".join(details)
 
 
-def has_unverified_numbers(answer: str, facts: str) -> bool:
-    """Reject newly generated numbers in a named-project answer."""
-    def numbers(text):
+def has_unverified_numbers(answer: str, facts: str, question: str = "") -> bool:
+    """Reject newly invented numbers while permitting user-provided values and rounded renderings of verified figures."""
+    def numbers(text: str, allow_budget_scale: bool = False) -> set[Decimal]:
         text = re.sub(r"https?://[^\s<>()\"]+", "", text)
-        values = set()
+        has_budget_scale = allow_budget_scale and bool(
+            re.search(r"\b(?:budget|price|cost|spend|under|upto|up\s+to|aed|dirham|m[iou]ll?i?on|mil|mln|k|m)\b", text, re.I)
+        )
+        values: set[Decimal] = set()
         for match in _NUMBERS.finditer(text):
             number, _, unit = re.match(r"([\d,.]+)(\s*)(\w*)", match[0]).groups()
+            try:
+                raw_val = Decimal(number.replace(",", ""))
+            except InvalidOperation:
+                continue
             scale = {"million": 1_000_000, "m": 1_000_000, "thousand": 1_000, "k": 1_000}.get(unit.lower(), 1)
-            values.add(Decimal(number.replace(",", "")) * scale)
+            val = raw_val * scale
+            values.add(val)
+            # If user wrote e.g. "budget 5-9 mollion" (typo or shorthand), allow both 5 and 5,000,000 / 5,000.
+            if has_budget_scale and scale == 1 and 0 < raw_val <= 500:
+                values.add(raw_val * 1_000_000)
+                values.add(raw_val * 1_000)
         return values
 
-    prose = re.sub(r"(?m)^\s*\d+[.)]\s+", "", answer)
-    return bool(numbers(prose) - numbers(facts))
+    def is_verified(val: Decimal, end_pos: int, text: str, verified: set[Decimal], has_rents_and_sales: bool) -> bool:
+        if val in verified:
+            return True
+        if val > 100:
+            for ref in verified:
+                if ref > 100 and abs(val - ref) <= abs(ref) * Decimal("0.03"):
+                    return True
+        # Gross yield / percentage comparison directly following '%' when both rent and sale stats are in facts.
+        tail = text[end_pos:end_pos + 2].lstrip()
+        if tail.startswith("%") and has_rents_and_sales and Decimal(0) < val <= Decimal(25):
+            return True
+        return False
+
+    verified = numbers(facts) | numbers(question, allow_budget_scale=True)
+    if re.search(r"_12m\b|\blast_12m\b", facts):
+        verified.add(Decimal(12))
+    if re.search(r"_24m\b", facts):
+        verified.add(Decimal(24))
+    has_rents_and_sales = '"rents"' in facts and '"sales"' in facts
+    prose = re.sub(r"https?://[^\s<>()\"]+", "", re.sub(r"(?m)^\s*\d+[.)]\s+", "", answer))
+    for match in _NUMBERS.finditer(prose):
+        number, _, unit = re.match(r"([\d,.]+)(\s*)(\w*)", match[0]).groups()
+        try:
+            raw_val = Decimal(number.replace(",", ""))
+        except InvalidOperation:
+            continue
+        scale = {"million": 1_000_000, "m": 1_000_000, "thousand": 1_000, "k": 1_000}.get(unit.lower(), 1)
+        val = raw_val * scale
+        if not is_verified(val, match.end(), prose, verified, has_rents_and_sales):
+            return True
+    return False

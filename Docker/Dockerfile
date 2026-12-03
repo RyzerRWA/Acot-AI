@@ -28,6 +28,16 @@ RUN pip install --no-cache-dir --upgrade pip \
         cuda-toolkit cuda-bindings cuda-pathfinder triton \
         2>/dev/null || true \
     && python -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available())"
+# Headless browser for "Import from link" (reads a listing page and its network JSON).
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libatomic1 \
+    && python -m playwright install --with-deps --only-shell chromium \
+    && rm -rf /var/lib/apt/lists/*
+
+# Bake the embedding model into the image so cold starts don't hit HuggingFace.
+ENV HF_HOME=/app/.hf-cache
+RUN python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('all-MiniLM-L6-v2')"
+ENV HF_HUB_OFFLINE=1
 
 COPY . .
 
