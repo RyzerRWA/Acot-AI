@@ -1,0 +1,188 @@
+[
+  {
+    "id": "VP01",
+    "category": "search",
+    "question": "Show me 2 bedroom apartments in JVC under 1 million",
+    "language": "en",
+    "use_fast": true,
+    "answer": "Here are 2 projects in Jumeirah Village Circle with 2-bedroom apartments under AED 1,000,000:\n\n- **Binghatti Corner** — starting from AED 890,000\n- **Belgravia Heights** — starting from AED 950,000",
+    "projects": ["Binghatti Corner", "Belgravia Heights", "Dropped Project X"],
+    "extra_summary_price": 620000
+  },
+  {
+    "id": "VP02",
+    "category": "search",
+    "question": "Show me villas in Dubai Hills Estate",
+    "language": "en",
+    "use_fast": false,
+    "answer": "In Dubai Hills Estate there are 3 villa communities available: **Sidra**, **Maple**, and **Golf Place**, with prices starting from AED 4,200,000.",
+    "projects": ["Sidra", "Maple", "Golf Place", "Unmatched Tower"]
+  },
+  {
+    "id": "VP03",
+    "category": "search",
+    "question": "Studio apartments in Business Bay",
+    "language": "en",
+    "use_fast": true,
+    "answer": "Found 2 projects in Business Bay with studios: **Bayz 101** (from AED 1,150,000) and **Trillionaire Residences** (from AED 1,400,000).",
+    "projects": ["Bayz 101", "Trillionaire Residences"]
+  },
+  {
+    "id": "VP04",
+    "category": "search",
+    "question": "Off-plan projects in Downtown Dubai",
+    "language": "en",
+    "use_fast": false,
+    "answer": "Two active off-plan launches in Downtown Dubai are **The Residence Burj Khalifa** and **Baccarat Hotel & Residences**, starting around AED 3,800,000.",
+    "projects": ["The Residence Burj Khalifa", "Baccarat Hotel & Residences"]
+  },
+  {
+    "id": "VP05",
+    "category": "search",
+    "question": "What are typical 1-bedroom rents in Dubai Marina?",
+    "language": "en",
+    "use_fast": true,
+    "answer": "Recorded 1-bedroom annual rents in Dubai Marina centre around AED 95,000 across 18 recent contracts, including **Marina Gate** and **Princess Tower**.",
+    "projects": ["Marina Gate", "Princess Tower"]
+  },
+  {
+    "id": "VP06",
+    "category": "single_fact",
+    "question": "What is the starting price of Binghatti Corner?",
+    "language": "en",
+    "use_fast": true,
+    "answer": "**Binghatti Corner** starts from AED 890,000 for 1-bedroom units and AED 1,250,000 for 2-bedroom units.",
+    "projects": ["Binghatti Corner"]
+  },
+  {
+    "id": "VP07",
+    "category": "single_fact",
+    "question": "When is the handover date for Sobha One?",
+    "language": "en",
+    "use_fast": false,
+    "answer": "**Sobha One** has an expected handover in Q4 2026.",
+    "projects": ["Sobha One"]
+  },
+  {
+    "id": "VP08",
+    "category": "single_fact",
+    "question": "Who is the developer of Belgravia Heights?",
+    "language": "en",
+    "use_fast": true,
+    "answer": "**Belgravia Heights** is developed by Ellington Properties in Jumeirah Village Circle.",
+    "projects": ["Belgravia Heights"]
+  },
+  {
+    "id": "VP09",
+    "category": "single_fact",
+    "question": "What amenities does Azizi Ruby offer?",
+    "language": "en",
+    "use_fast": false,
+    "answer": "**Azizi Ruby** includes Private Parking, Shared Pool, Shared Gym, and 24-hour Security.",
+    "projects": ["Azizi Ruby"]
+  },
+  {
+    "id": "VP10",
+    "category": "single_fact",
+    "question": "What bedroom sizes are available in Serenz?",
+    "language": "en",
+    "use_fast": true,
+    "answer": "**Serenz** offers studios, 1-bedroom, and 2-bedroom apartments ranging from 420 to 1,350 sqft.",
+    "projects": ["Serenz"]
+  },
+  {
+    "id": "VP11",
+    "category": "comparison",
+    "question": "Compare Binghatti Corner and Belgravia Heights",
+    "language": "en",
+    "use_fast": false,
+    "answer": "**Binghatti Corner** starts at AED 890,000 with handover in Q2 2026, while **Belgravia Heights** starts at AED 950,000 and is already completed.",
+    "projects": ["Binghatti Corner", "Belgravia Heights"]
+  },
+  {
+    "id": "VP12",
+    "category": "comparison",
+    "question": "Compare rental yields in JVC vs Business Bay",
+    "language": "en",
+    "use_fast": false,
+    "answer": "Jumeirah Village Circle shows a gross rental yield around 7.1% compared with 6.2% in Business Bay, with lower entry prices in JVC.",
+    "projects": []
+  },
+  {
+    "id": "VP13",
+    "category": "comparison",
+    "question": "Compare Marina Gate and Princess Tower prices",
+    "language": "en",
+    "use_fast": true,
+    "answer": "**Marina Gate** trades around AED 2,400,000 on average, while **Princess Tower** trades around AED 1,850,000.",
+    "projects": ["Marina Gate", "Princess Tower"]
+  },
+  {
+    "id": "VP14",
+    "category": "followup",
+    "question": "What about the second one?",
+    "standalone_question": "Tell me about Belgravia Heights",
+    "language": "en",
+    "use_fast": false,
+    "answer": "**Belgravia Heights** by Ellington Properties in JVC starts from AED 950,000 with 1 and 2 bedroom layouts.",
+    "projects": ["Belgravia Heights", "Binghatti Corner"]
+  },
+  {
+    "id": "VP15",
+    "category": "followup",
+    "question": "What is its handover date?",
+    "standalone_question": "What is the handover date of Dawn by Binghatti?",
+    "language": "en",
+    "use_fast": true,
+    "answer": "**Dawn by Binghatti** is scheduled for handover in Q1 2026.",
+    "projects": ["Dawn by Binghatti"]
+  },
+  {
+    "id": "VP16",
+    "category": "followup",
+    "question": "Who built that project?",
+    "standalone_question": "Who is the developer of Bayz 101?",
+    "language": "en",
+    "use_fast": true,
+    "answer": "**Bayz 101** is developed by Danube Properties.",
+    "projects": ["Bayz 101"]
+  },
+  {
+    "id": "VP17",
+    "category": "followup",
+    "question": "Does it have 3 bedroom units?",
+    "standalone_question": "Does Sobha One have 3 bedroom units?",
+    "language": "en",
+    "use_fast": false,
+    "answer": "Yes, **Sobha One** includes 3-bedroom apartments starting around AED 3,100,000.",
+    "projects": ["Sobha One"]
+  },
+  {
+    "id": "VP18",
+    "category": "hindi",
+    "question": "जेवीसी में 2 बेडरूम अपार्टमेंट दिखाओ",
+    "language": "hi",
+    "use_fast": true,
+    "answer": "जेवीसी में 2 प्रोजेक्ट हैं: **Binghatti Corner** (AED 890,000 से) और **Belgravia Heights** (AED 950,000 से)।",
+    "projects": ["Binghatti Corner", "Belgravia Heights"]
+  },
+  {
+    "id": "VP19",
+    "category": "hindi",
+    "question": "Sobha One का हैंडओवर कब है?",
+    "language": "hi",
+    "use_fast": true,
+    "answer": "**Sobha One** का संभावित हैंडओवर Q4 2026 में है।",
+    "projects": ["Sobha One"]
+  },
+  {
+    "id": "VP20",
+    "category": "hindi",
+    "question": "दूसरे वाले की कीमत क्या है?",
+    "standalone_question": "What is the price of Belgravia Heights?",
+    "language": "hi",
+    "use_fast": true,
+    "answer": "**Belgravia Heights** की शुरुआती कीमत लगभग AED 950,000 है।",
+    "projects": ["Belgravia Heights", "Binghatti Corner"]
+  }
+]

@@ -1,6 +1,5 @@
 import asyncio
 from collections import Counter
-import contextvars
 import os
 import re
 import io
@@ -32,7 +31,7 @@ from app.answers.intent_route import (
 )
 from app.listings.agent import EARLIER_NAME, ListingAgent, ListingsUnavailable, _ID_TAG as _AGENT_TAG
 from app.llm.client import LLMQueueTimeoutError
-from app.answers.spoken import MAX_FACT_CHARS, start_spoken_reply
+from app.answers.spoken import start_spoken_reply
 from app.answers.public_language import PublicAnswerStream, public_answer_text, public_summary_text
 from app.answers.chat_language import HINDI_CLARIFY, english_search_question, hindi_answer, reply_language
 from app.subscription.token_usage import add_tokens
@@ -6180,7 +6179,7 @@ async def _try_agent_turn(question, components, timing_ms, ask_started):
     await llm._acquire_slot()
     try:
         result = await asyncio.to_thread(
-            agent.answer, question, list(history), None, profile, _agent_results_hook.get(),
+            agent.answer, question, list(history), None, profile, None,
             components.get("page"), components.get("audience"),
         )
     except LLMQueueTimeoutError:
@@ -8961,11 +8960,6 @@ def _slim_stream_response(response):
     return slim
 
 
-# Voice mode: set while a turn is being prepared, so the agent can start the spoken reply
-# from its search results instead of waiting for the whole written answer (saves 1-4s).
-_agent_results_hook = contextvars.ContextVar("agent_results_hook", default=None)
-
-
 async def stream_acot(
     question,
     components,
@@ -8974,8 +8968,8 @@ async def stream_acot(
 ):
     """Yield typed stream events: meta, delta, followups, then done.
 
-    mode="voice" also yields `speech` events (a short spoken reply written in
-    parallel with the chat answer) and one `speech_done` before `done`.
+    mode="voice" also yields `speech` events (a short spoken summary of the
+    final chat answer) and one `speech_done` before `done`.
 
     Database answers are split into small pieces so the client can show
     them like a typewriter. Model answers keep the provider's own tokens.
@@ -8983,9 +8977,10 @@ async def stream_acot(
     """
     from app.answers.response_validation import enabled
 
+    language = reply_language(question, language)
     if enabled():
         prepared, response = await _validated_chat_turn(
-            question, components, reply_language(question, language), streaming=True,
+            question, components, language, streaming=True,
         )
         answer = response["answer"]
         yield "meta", {"type": "meta", "sources": _stream_sources(prepared)}
@@ -8994,8 +8989,22 @@ async def stream_acot(
         if response.get("followups"):
             yield "followups", {"type": "followups", "questions": response["followups"]}
         if mode == "voice":
-            yield "speech", {"type": "speech", "text": answer}
-            yield "speech_done", {"type": "speech_done", "ok": True}
+            rag_chain = prepared.get("rag_chain") or components.get("rag_chain")
+            llm = getattr(rag_chain, "llm", None)
+            speech = start_spoken_reply(
+                llm,
+                question,
+                prepared,
+                components.get("user_name"),
+                language,
+                answer=answer,
+            )
+            try:
+                async for text in speech.rest():
+                    yield "speech", {"type": "speech", "text": text}
+                yield "speech_done", {"type": "speech_done", "ok": speech.ok}
+            finally:
+                speech.cancel()
         if prepared.get("advice_kind") not in {"recall", "validation_limitation", "calc"}:
             from app.listings.tools import latest_sale_date
 
@@ -9006,38 +9015,12 @@ async def stream_acot(
     # No stdout redirect: the API installs a logging-backed sys.stdout at
     # startup, so pipeline output is captured without mutating global state
     # per request (which interleaved output across concurrent requests).
-    early = {}
-    hook_token = None
-    language = reply_language(question, language)
-    # Document and investment requests wait for the full result: brochures and market signals are added after the agent.
-    if mode == "voice" and language != "hi" and not _DOC_ASK.search(question or "") and not _INVEST_ASK.search(question or ""):
-        loop = asyncio.get_running_loop()
-
-        def start_early(tool_outputs):
-            facts = "- Search results:\n" + "\n".join(tool_outputs)[:MAX_FACT_CHARS]
-            seed = {"context": facts, "conversation_memory": components.get("conversation_memory")}
-            # Runs in the agent's thread; the reply's task must start on the event loop.
-            loop.call_soon_threadsafe(lambda: early.setdefault("speech", start_spoken_reply(
-                components["rag_chain"].llm, question, seed, components.get("user_name"), language)))
-
-        hook_token = _agent_results_hook.set(start_early)
     preparing = asyncio.create_task(_prepare_chat_turn(question, components, language))
     try:
-        # Send the early spoken reply while the written answer is still being made.
-        while not preparing.done():
-            await asyncio.wait({preparing}, timeout=0.05)
-            for text in early["speech"].drain() if "speech" in early else ():
-                yield ("speech", {"type": "speech", "text": text})
-        prepared = preparing.result()
-    except BaseException:
-        if "speech" in early:
-            early["speech"].cancel()
-        raise
+        prepared = await preparing
     finally:
         if not preparing.done():
             preparing.cancel()
-        if hook_token is not None:
-            _agent_results_hook.reset(hook_token)
 
     yield (
         "meta",
@@ -9047,40 +9030,16 @@ async def stream_acot(
         }
     )
 
-    speech = early.get("speech") or (
-        start_spoken_reply(
-            prepared["rag_chain"].llm,
-            question,
-            prepared,
-            components.get("user_name"),
-            language,
-        )
-        if mode == "voice" and language != "hi"
-        else None
-    )
-
-    def spoken_so_far():
-        for text in speech.drain() if speech else ():
-            yield ("speech", {"type": "speech", "text": text})
-
+    speech = None
     try:
         answer_started = time.perf_counter()
-        # Voice UX stays on "Thinking…" until the first speech event. For fast
-        # answers the spoken line is templated — push it before typewriter text.
-        if speech and prepared.get("use_fast"):
-            for event in spoken_so_far():
-                yield event
         if prepared["use_fast"]:
             answer = public_answer_text(prepared["fast_answer"] or _NO_ANSWER)
-            if mode == "voice" and language == "hi":
-                yield ("speech", {"type": "speech", "text": answer})
             for piece in _iter_typewriter_pieces(answer):
                 yield (
                     "delta",
                     {"type": "delta", "text": piece}
                 )
-                for event in spoken_so_far():
-                    yield event
                 await asyncio.sleep(0.001)
         else:
             parts = []
@@ -9098,8 +9057,6 @@ async def stream_acot(
                 if text:
                     parts.append(text)
                     yield ("delta", {"type": "delta", "text": text})
-                for event in spoken_so_far():
-                    yield event
 
             text = reply_stream.finish()
             if text:
@@ -9124,6 +9081,18 @@ async def stream_acot(
             yield ("delta", {"type": "delta", "text": verified_answer[len(answer):]})
             answer = verified_answer
 
+        if mode == "voice":
+            rag_chain = prepared.get("rag_chain") or components.get("rag_chain")
+            llm = getattr(rag_chain, "llm", None)
+            speech = start_spoken_reply(
+                llm,
+                question,
+                prepared,
+                components.get("user_name"),
+                language,
+                answer=answer,
+            )
+
         followups = _followup_questions(prepared)
         if followups:
             yield (
@@ -9133,13 +9102,9 @@ async def stream_acot(
 
         if speech:
             # Finish the spoken reply before `done`, so its tokens are billed with this turn.
-            for event in spoken_so_far():
-                yield event
             async for text in speech.rest():
                 yield ("speech", {"type": "speech", "text": text})
             yield ("speech_done", {"type": "speech_done", "ok": speech.ok})
-        elif mode == "voice" and language == "hi":
-            yield ("speech_done", {"type": "speech_done", "ok": True})
 
         yield (
             "done",
