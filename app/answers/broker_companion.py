@@ -67,6 +67,7 @@ async def answer_companion(
     who = agent_name or companion.get("agent_name") or "there"
     day = today or companion.get("today") or "today"
     crm = companion.get("crm") or {}
+    my_projects = crm.get("myProjects") or companion.get("myProjects") or []
     claims = companion.get("claimProjects") or companion.get("projects") or []
     index = {
         str(row.get("leadId")): row
@@ -106,6 +107,7 @@ async def answer_companion(
         "- If they ask for the WORST / weakest / avoid claims, pick the LOWEST scores and say why they are weak — "
         "do not praise the top fits.\n"
         "- If they ask for the BEST claims, pick the HIGHEST scores.\n"
+        "- If they ask about their own added/created projects, drafts, review notes, or unit prices they entered, answer directly from MY PROJECTS.\n"
         "- If it is ONLY about the Dubai market (areas, prices, projects, rents) and not their CRM or claims, set market true.\n"
         "- If it needs BOTH market facts (a project's or area's prices, rents, sales, details, comparisons) AND their leads or claims, "
         "set also_market true: ACOT's market answer is shown first, so your answer must cover only the broker's side "
@@ -133,6 +135,7 @@ async def answer_companion(
         + (f"FOCUS PROJECT:\n{json.dumps(focus_project, default=str)}\n\n" if focus_project else "")
         + (f"FOCUS COMMUNITY:\n{json.dumps(focus_community, default=str)}\n\n" if focus_community else "")
         + f"CRM:\n{json.dumps(crm, default=str)}\n\n"
+        + (f"MY PROJECTS (projects this broker added, any status):\n{json.dumps(my_projects, default=str)}\n\n" if my_projects else "")
         + f"CLAIM PROJECTS (scored, usually best-first):\n{json.dumps(claims, default=str)}\n\n"
         + f"QUESTION: {question}"
     )
