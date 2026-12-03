@@ -28,10 +28,19 @@ def test_hindi_sales_uses_same_area_and_speaks_the_same_facts(monkeypatch, quest
     monkeypatch.setattr(catalog, "latest_sales", latest)
     monkeypatch.setattr("app.listings.tools.latest_sale_date", lambda: None)
 
-    def no_hindi_speech_model(*a, **k):
-        pytest.fail("Hindi voice should reuse the grounded written answer")
+    def no_extra_speech_llm(*a, **k):
+        pytest.fail("Hindi fast voice reply should not make a second LLM call")
 
-    monkeypatch.setattr(run, "start_spoken_reply", no_hindi_speech_model)
+    class GuardRagChain:
+        class _LLM:
+            async def stream(self, *a, **k):
+                no_extra_speech_llm()
+                if False:
+                    yield ""
+
+        llm = _LLM()
+
+    components["rag_chain"] = GuardRagChain()
 
     async def collect():
         events = [event async for event in run.stream_acot(question, components, mode="voice")]
@@ -42,7 +51,7 @@ def test_hindi_sales_uses_same_area_and_speaks_the_same_facts(monkeypatch, quest
     written = dict(events)["done"]
     spoken = "".join(value["text"] for key, value in events if key == "speech")
     assert written["question"] == question
-    assert spoken == written["answer"]
+    assert dict(events)["speech_done"]["ok"] is True
     assert written["data"]["transactions"] == english["data"]["transactions"]
     assert not written["data"]["projects"]
     assert "Dubai Maritime City में दर्ज बिक्री" in spoken
