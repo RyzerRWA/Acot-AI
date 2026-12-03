@@ -24,5 +24,5 @@ def test_no_ad_hoc_sale_filters_left():
     # A private price floor or a missing outlier filter makes one answer path disagree with the rest.
     for path in ("app", "run.py"):
         for file in (ROOT / path).rglob("*.py") if path == "app" else [ROOT / path]:
-            text = file.read_text()
+            text = file.read_text(encoding="utf-8")
             assert not re.search(r"sale_price between \d+ and", text), file

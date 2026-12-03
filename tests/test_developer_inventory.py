@@ -77,6 +77,21 @@ def test_ordinary_project_browse_keeps_its_existing_route():
     assert answer_developer_inventory("Show me Emaar-only 2-beds under 2m") is None
 
 
+def test_inventory_grouping_is_not_a_location(monkeypatch):
+    from app.retrieval.evidence_capture import capture_evidence
+
+    monkeypatch.setattr(catalog, "developers_in_question", lambda _: ["IMAN"])
+    monkeypatch.setattr(catalog, "developer_inventory_evidence", lambda *args, **kwargs: [])
+    with capture_evidence() as receipts:
+        answer = answer_developer_inventory(
+            "Only Iman one-bed homes below AED 1.8m. Put developer stock and resales in separate groups and date the evidence."
+        )
+    assert "Active resale inventory" in answer
+    assert receipts[-1]["data"]["place"] is None
+    assert receipts[-1]["data"]["active_listings_checked"] is False
+    assert receipts[-1]["data"]["developers"] == ["IMAN"]
+
+
 def test_inventory_budget_edit_preserves_evidence_and_filters_results(monkeypatch):
     memory = ConversationMemory(None)
     monkeypatch.setattr(catalog, "developers_in_question", lambda text: ["EMAAR"] if "emaar" in text.lower() else [])

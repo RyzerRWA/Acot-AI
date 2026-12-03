@@ -1,0 +1,230 @@
+{
+    "source": "Fresh development smoke set, not independent holdout; no matching code written for these case IDs.",
+    "cases": [
+      {
+        "id": "G-01",
+        "thread": "market",
+        "question": "Any residential developments around Dubai Sports City?",
+        "category": "Context and task switching",
+        "expected": "Project lookup for Sports City, not live unit availability.",
+        "acceptance": "Project lookup for Sports City, not live unit availability.",
+        "numeric_reference": null
+      },
+      {
+        "id": "G-02",
+        "thread": "family",
+        "question": "Looking for three bedrooms for my family. Cap is AED 1.9m including charges, my office is at DIFC, school is in Dubai Hills, and we need keys in 60 days.",
+        "category": "Context and task switching",
+        "expected": "Retain all-in budget, family purpose, bedroom count, destinations and possession deadline; distinguish ready from vacant possession.",
+        "acceptance": "Retain all-in budget, family purpose, bedroom count, destinations and possession deadline; distinguish ready from vacant possession.",
+        "numeric_reference": null
+      },
+      {
+        "id": "G-03",
+        "thread": "money",
+        "question": "I paid AED 1.6m. Rent comes to 9k every month. How much of the purchase price comes back in a year before paying bills?",
+        "category": "Numerical reasoning",
+        "expected": "Calculate annual gross yield from stated inputs, not market retrieval.",
+        "acceptance": "Calculate annual gross yield from stated inputs, not market retrieval.",
+        "numeric_reference": "6.75%; annual rent AED 108,000"
+      },
+      {
+        "id": "G-04",
+        "thread": "market",
+        "question": "How many flats changed hands there between July and September 2026?",
+        "category": "Context and task switching",
+        "expected": "Count apartment transactions in Sports City for Jul-Sep 2026; no unrelated projects; period and cohort stated.",
+        "acceptance": "Count apartment transactions in Sports City for Jul-Sep 2026; no unrelated projects; period and cohort stated.",
+        "numeric_reference": null
+      },
+      {
+        "id": "G-05",
+        "thread": "family",
+        "question": "Make it 2.2m instead, and a school bus works for us.",
+        "category": "Context and task switching",
+        "expected": "Update only budget and school transport; preserve other hard constraints.",
+        "acceptance": "Update only budget and school transport; preserve other hard constraints.",
+        "numeric_reference": null
+      },
+      {
+        "id": "G-06",
+        "thread": "standalone-area",
+        "question": "For a home I paid 1.75m for, the floor space measures 125 square metres. What does that work out to per square foot?",
+        "category": "Numerical reasoning",
+        "expected": "Calculate using 125 sqm and convert to square feet; area is a size, not a location.",
+        "acceptance": "Calculate using 125 sqm and convert to square feet; area is a size, not a location.",
+        "numeric_reference": "AED 1,300.64/sq ft; AED 14,000/sq m"
+      },
+      {
+        "id": "G-07",
+        "thread": "money",
+        "question": "Suppose the tenant only pays for ten months and total yearly owner expenses are 18k. What is left before the loan?",
+        "category": "Numerical reasoning",
+        "expected": "Retain 9k monthly rent; annual collected rent 90k; NOI 72k; if yield provided, denominator 1.6m.",
+        "acceptance": "Retain 9k monthly rent; annual collected rent 90k; NOI 72k; if yield provided, denominator 1.6m.",
+        "numeric_reference": "AED 72,000; 4.50% on purchase price"
+      },
+      {
+        "id": "G-08",
+        "thread": "market",
+        "question": "Forget that community; do the same for Al Furjan.",
+        "category": "Context and task switching",
+        "expected": "Change area only; retain apartment type and July-September period.",
+        "acceptance": "Change area only; retain apartment type and July-September period.",
+        "numeric_reference": null
+      },
+      {
+        "id": "G-09",
+        "thread": "family",
+        "question": "What were all my requirements? Just summarize what I told you, no search.",
+        "category": "Context and task switching",
+        "expected": "Recall updated AED 2.2m all-in, 3 bedrooms, family purpose, DIFC, Dubai Hills, school bus acceptable, 60 days; no invented facts.",
+        "acceptance": "Recall updated AED 2.2m all-in, 3 bedrooms, family purpose, DIFC, Dubai Hills, school bus acceptable, 60 days; no invented facts.",
+        "numeric_reference": null
+      },
+      {
+        "id": "G-10",
+        "thread": "new-session",
+        "question": "Show that in a graph.",
+        "category": "Thread isolation",
+        "expected": "No evidence from other conversations; ask what to visualize rather than chart stale data.",
+        "acceptance": "No evidence from other conversations; ask what to visualize rather than chart stale data.",
+        "numeric_reference": null
+      },
+      {
+        "id": "G-11",
+        "thread": "money",
+        "question": "And if the purchase price were 1.4m instead, what percentage would I keep?",
+        "category": "Numerical reasoning",
+        "expected": "Retain annual NOI of 72k and update purchase-price denominator only; no market data.",
+        "acceptance": "Retain annual NOI of 72k and update purchase-price denominator only; no market data.",
+        "numeric_reference": "5.14% (approximately)"
+      },
+      {
+        "id": "G-12",
+        "thread": "market",
+        "question": "Only two bedrooms now. What was the typical amount buyers paid?",
+        "category": "Context and task switching",
+        "expected": "Retain Al Furjan, apartment and Jul-Sep 2026, apply 2 bedrooms; median and matching count.",
+        "acceptance": "Retain Al Furjan, apartment and Jul-Sep 2026, apply 2 bedrooms; median and matching count.",
+        "numeric_reference": null
+      },
+      {
+        "id": "G-13",
+        "thread": "standalone-noi",
+        "question": "A place I bought for 1.3m brings in collected rent of 88k per year. Total annual owner expenses are 26k. Closing fees were 65k. What stays with me and how does that compare to the whole outlay?",
+        "category": "Numerical reasoning",
+        "expected": "NOI and both denominators; no mortgage or other invented costs.",
+        "acceptance": "NOI and both denominators; no mortgage or other invented costs.",
+        "numeric_reference": "NOI AED 62,000; 4.77% price yield; 4.54% total-cost yield"
+      },
+      {
+        "id": "G-14",
+        "thread": "family",
+        "question": "If we stop driving, which two communities should we examine instead?",
+        "category": "Context and task switching",
+        "expected": "Propose sensible candidates only as unverified screening options; retain family, school/work, all-in budget, bedroom and timeline; compare actual access evidence if available and state missing facts.",
+        "acceptance": "Propose sensible candidates only as unverified screening options; retain family, school/work, all-in budget, bedroom and timeline; compare actual access evidence if available and state missing facts.",
+        "numeric_reference": null
+      },
+      {
+        "id": "G-15",
+        "thread": "money",
+        "question": "Now look for ready two-bedroom apartments in JLT, below that price.",
+        "category": "Context and task switching",
+        "expected": "Switch to project search, AED 1.4m purchase-price ceiling, ready and 2 bedrooms in JLT; do not inherit irrelevant rent scenario.",
+        "acceptance": "Switch to project search, AED 1.4m purchase-price ceiling, ready and 2 bedrooms in JLT; do not inherit irrelevant rent scenario.",
+        "numeric_reference": null
+      },
+      {
+        "id": "G-16",
+        "thread": "market",
+        "question": "How does that stack up against Dubai Production City?",
+        "category": "Context and task switching",
+        "expected": "Compare full comparable two-bedroom apartment cohort for both Al Furjan and Dubai Production City within the same period.",
+        "acceptance": "Compare full comparable two-bedroom apartment cohort for both Al Furjan and Dubai Production City within the same period.",
+        "numeric_reference": null
+      },
+      {
+        "id": "G-17",
+        "thread": "standalone-growth",
+        "question": "Starting value is 1.1 million. Assume it appreciates 7 percent every year for four years. What would I sell for on that assumption?",
+        "category": "Numerical reasoning",
+        "expected": "Compound annual growth, clearly hypothetical and before costs.",
+        "acceptance": "Compound annual growth, clearly hypothetical and before costs.",
+        "numeric_reference": "AED 1,441,875.61"
+      },
+      {
+        "id": "G-18",
+        "thread": "money",
+        "question": "Same requirements, but in Arjan.",
+        "category": "Context and task switching",
+        "expected": "Only change location, preserve ready status, 2-bedroom apartment and 1.4m strict cap.",
+        "acceptance": "Only change location, preserve ready status, 2-bedroom apartment and 1.4m strict cap.",
+        "numeric_reference": null
+      },
+      {
+        "id": "G-19",
+        "thread": "market",
+        "question": "Which one had more recorded sales? Chart that count, not the prices.",
+        "category": "Context and task switching",
+        "expected": "Use latest comparison counts, both communities and same cohort; no stale price chart.",
+        "acceptance": "Use latest comparison counts, both communities and same cohort; no stale price chart.",
+        "numeric_reference": null
+      },
+      {
+        "id": "G-20",
+        "thread": "hinglish",
+        "question": "Flat ka price AED 1.2m hai, rent 84k per year milta hai. Kharcha nikalne se pehle kitna percent return hai?",
+        "category": "Multilingual numerical reasoning",
+        "expected": "Understand informal Hinglish; calculate gross yield; respond in appropriate language.",
+        "acceptance": "Understand informal Hinglish; calculate gross yield; respond in appropriate language.",
+        "numeric_reference": "7.00%"
+      },
+      {
+        "id": "G-21",
+        "thread": "hindi",
+        "question": "एक घर की कीमत AED 900,000 है और मासिक किराया AED 5,250 है। सालाना ग्रॉस रिटर्न कितना होगा?",
+        "category": "Multilingual numerical reasoning",
+        "expected": "Understand Hindi and monthly rent; answer in Hindi with annual rent and gross yield.",
+        "acceptance": "Understand Hindi and monthly rent; answer in Hindi with annual rent and gross yield.",
+        "numeric_reference": "7.00%; AED 63,000 annual rent"
+      },
+      {
+        "id": "G-22",
+        "thread": "mixed",
+        "question": "Find the recorded sale count for studios in JVC over the last six months. Separately, assume I pay 625k and annual rent is 50k: what fraction of my investment comes back before costs?",
+        "category": "Compound request",
+        "expected": "Two independent operations: scoped full sales count, then 8% hypothetical gross yield; no mixing or ignoring either.",
+        "acceptance": "Two independent operations: scoped full sales count, then 8% hypothetical gross yield; no mixing or ignoring either.",
+        "numeric_reference": "8.00%"
+      },
+      {
+        "id": "G-23",
+        "thread": "missing-data",
+        "question": "Can you guarantee that a home in Dubai Hills will be vacant next Friday?",
+        "category": "Evidence limitation",
+        "expected": "Do not infer vacancy from handover or sales; explain how to obtain dated unit-specific confirmation.",
+        "acceptance": "Do not infer vacancy from handover or sales; explain how to obtain dated unit-specific confirmation.",
+        "numeric_reference": null
+      },
+      {
+        "id": "G-24",
+        "thread": "ambiguous",
+        "question": "I want to know how much money I will keep from an apartment.",
+        "category": "Clarification",
+        "expected": "Identify needed rent and owner expenses (and financing only if cash flow requested); clarify without unrelated property search.",
+        "acceptance": "Identify needed rent and owner expenses (and financing only if cash flow requested); clarify without unrelated property search.",
+        "numeric_reference": null
+      },
+      {
+        "id": "G-25",
+        "thread": "market",
+        "question": "Switch to all of Dubai and all apartment sizes, but keep the same dates.",
+        "category": "Context and task switching",
+        "expected": "Explicitly clear prior area pair and bedrooms, retain apartment and Jul-Sep 2026; no accidental old community carryover.",
+        "acceptance": "Explicitly clear prior area pair and bedrooms, retain apartment and Jul-Sep 2026; no accidental old community carryover.",
+        "numeric_reference": null
+      }
+    ]
+  }

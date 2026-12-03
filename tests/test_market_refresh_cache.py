@@ -34,8 +34,10 @@ def test_refresh_backfills_after_sync_and_preserves_synced_data(monkeypatch, emb
     def execute(sql, params=None):
         if sql.startswith("select job"):
             return []
+        if sql.startswith("set local lock_timeout"):
+            events.append(("lock_timeout", sql))
         if sql.startswith("refresh materialized view"):
-            events.append(("view", sql.split(".")[-1]))
+            events.append(("view", sql))
         if sql.startswith("update public.propai_refresh_runs"):
             events.append(("result", (params[0], params[3])))
 
@@ -63,7 +65,10 @@ def test_refresh_backfills_after_sync_and_preserves_synced_data(monkeypatch, emb
 
     assert events[:-1] == [
         *(("sync", job) for job in mr.JOBS),
-        *(("view", view) for view in mr.VIEWS),
+        *(event for view in mr.VIEWS for event in (
+            ("lock_timeout", "set local lock_timeout = '10s'"),
+            ("view", f"refresh materialized view concurrently public.{view}"),
+        )),
         ("embeddings", None),
     ]
     assert events[-1] == (

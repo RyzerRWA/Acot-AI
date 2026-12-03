@@ -292,6 +292,55 @@ def test_limitations_follow_the_requested_metric_without_claiming_no_records():
     assert "same unit" in answer and "completed sale date" in answer
 
 
+def test_rejected_sql_template_is_preserved_only_with_matching_typed_evidence():
+    prepared = {
+        "question": "Compare the two areas for net income.",
+        "advice_kind": "net_income_comparison",
+        "fast_answer": "The matched gross rents are equal. Net income needs verified costs.",
+        "use_fast": True,
+        "response_judge_evidence": {"retrieval_receipts": [{
+            "source": "net_income_comparison", "data": {
+                "rows": [{"area": "Motor City"}, {"area": "Sports City"}],
+                "rent_statistic": "median", "lease_scope": "same project and bedrooms",
+                "net_income_verified": False,
+            },
+        }]},
+    }
+    answer = prepared["fast_answer"]
+    payload = validation.evaluation_payload(prepared["question"], {}, prepared, answer, "en")
+    rejected = _grade("PARTIAL", "response_generation", facts="fail")
+    assert validation.verified_template_verdict(prepared, answer, payload, rejected) == "VALID_LIMITATION"
+    assert validation.verified_template_verdict(prepared, answer + " Invented detail.", payload, rejected) is None
+    assert validation.verified_template_verdict(prepared, answer, payload, _grade("FAIL", "intent_routing")) is None
+    assert validation.verified_template_verdict(
+        prepared, answer, payload, _grade("FAIL", "data_retrieval", entities_and_constraints="fail"),
+    ) is None
+    prepared["response_judge_evidence"]["retrieval_receipts"].clear()
+    assert validation.verified_template_verdict(prepared, answer, payload, rejected) is None
+
+
+def test_service_charge_proof_overrides_only_a_judges_arithmetic_disagreement():
+    from app.answers.finance_calc import verify_buyer_calculation
+
+    question = "My annual service charge cap is AED 16000 annually, for 1180 chargeable sq ft. Check my maximum."
+    decision = {"calculation": "service_charge_cap", "operands": [
+        {"field": "annual_cap", "value": 16000, "basis": "AED 16000 annually"},
+        {"field": "area_sqft", "value": 1180, "basis": "1180 chargeable sq ft"},
+    ]}
+    with capture_evidence() as receipts:
+        answer = verify_buyer_calculation(question, decision)
+    prepared = {**run._fast_answer(question, answer), "advice_kind": "calc", "verified_calculation": True,
+                "response_judge_evidence": {"retrieval_receipts": receipts}}
+    payload = validation.evaluation_payload(question, {}, prepared, answer, "en")
+    reject = _grade("FAIL", "calculation", numbers="fail")
+    assert "13.55" in answer and "15,989" in answer
+    assert validation.verified_template_verdict(prepared, answer, payload, reject) == "PASS"
+    assert validation.verified_template_verdict(prepared, answer.replace("13.55", "13.56"), payload, reject) is None
+    assert validation.verified_template_verdict(
+        prepared, answer, payload, _grade("FAIL", "calculation", entities_and_constraints="fail"),
+    ) is None
+
+
 def test_sales_repair_resolves_developer_qualified_project(monkeypatch):
     from app.retrieval import propai_catalog
 

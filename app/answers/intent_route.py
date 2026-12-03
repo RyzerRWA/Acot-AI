@@ -151,7 +151,7 @@ _RENT = re.compile(r"\b(?:rent|rental|to rent|yearly rent)\b", re.I)
 _STUDIO = re.compile(r"\bstudios?\b", re.I)
 _VILLA = re.compile(r"\bvillas?\b", re.I)
 _FOUR_BED = re.compile(r"\b4\s*-?\s*(?:bed(?:room)?s?|br)\b", re.I)
-_BED = re.compile(r"\b(\d+)\s*-?\s*(?:bed(?:room)?s?|br)\b", re.I)
+_BED = re.compile(r"\b(\d+)\s*-?\s*(?:bed(?:room)?s?|br|bhk)\b", re.I)
 _BED_NAMED = re.compile(
     r"\b(studio|one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s*-?\s*"
     r"(?:bed(?:room)?s?|br)\b",

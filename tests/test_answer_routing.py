@@ -2566,7 +2566,32 @@ def test_data_freshness_answers_today_and_max_sale_date(monkeypatch):
     assert out.get("documents") == []
     assert "today is" in out["fast_answer"].lower()
     assert "3 Nov 2026" in out["fast_answer"]
-    assert "nothing after these dates" in out["fast_answer"]
+    assert "These are transaction and lease dates." in out["fast_answer"]
+    assert "do not give the date the records were imported" in out["fast_answer"]
+    assert out["structured_summary"]["data_freshness"]["latest_sale_date"] == "2026-11-03"
+    assert out["structured_summary"]["data_freshness"]["last_data_refresh"] is None
+
+
+def test_explicitly_verified_action_covers_shorter_requirement_quote():
+    from run import _with_requirement_coverage
+
+    prepared = {
+        "requirements": [("source", "latest recorded sale")],
+        "requested_action_coverage": [
+            {"action": "data_freshness", "request": "what is the date of the latest recorded sale", "status": "verified"}
+        ],
+    }
+    answer = "The latest recorded sale is dated **01 Dec 2026**."
+    assert _with_requirement_coverage(prepared, answer) == answer
+
+
+def test_project_browse_summary_distinguishes_price_scope_and_basis():
+    from app.answers.structured_answer import _price_range_clause
+
+    median = {"price_kind": "recent_sale", "price": 1_000_000}
+    latest = {"price_kind": "latest_sale", "price": 1_100_000}
+    assert "for 1 of the 2 projects" in _price_range_clause([median, {}])
+    assert _price_range_clause([median, latest]) == ""
 
 
 def test_data_freshness_paraphrases_about_recent_sales_data(monkeypatch):

@@ -2,7 +2,7 @@
 import re
 
 
-def sales_window(question: str | None) -> dict:
+def sales_window(question: str | None, *, default_recent=True) -> dict:
     text = question or ""
     if re.search(r"\b(?:all[- ]time|full history|entire history|all historical)\b", text, re.I):
         return {}
@@ -18,7 +18,7 @@ def sales_window(question: str | None) -> dict:
     year_only = re.search(r"\b(20\d{2})\b", text)
     if year_only:
         return {"year": int(year_only[1])}
-    if re.search(r"\b(?:recent(?:ly)?|lately|latest|newest|last year|past year)\b", text, re.I):
+    if default_recent and re.search(r"\b(?:recent(?:ly)?|lately|latest|newest|last year|past year)\b", text, re.I):
         return {"months": 12}
     return {}
 

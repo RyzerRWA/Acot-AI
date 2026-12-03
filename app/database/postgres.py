@@ -11,6 +11,7 @@ from app.retrieval.evidence_capture import record_property_rows
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
 _pool: ConnectionPool | None = None
+_READ_POOL_TIMEOUT_SECONDS = 5
 
 
 def _get_pool() -> ConnectionPool:
@@ -44,7 +45,9 @@ def _retry(work):
     """Run work(); if the connection died (server restart, idle timeout), try once more on a fresh one."""
     try:
         return work()
-    except (psycopg.OperationalError, psycopg_pool.PoolTimeout):
+    except (psycopg.errors.LockNotAvailable, psycopg_pool.PoolTimeout):
+        raise
+    except psycopg.OperationalError:
         return work()
 
 
@@ -52,9 +55,15 @@ def fetch(sql: str, params: tuple = ()) -> list[dict]:
     """Run a SELECT; each row comes back as a plain JSON-style dict (numbers, ISO-string
     timestamps), the same shapes the previous REST client returned. Embeddings are dropped."""
     def work():
-        with _get_pool().connection() as conn:
-            # no parameters -> no placeholder parsing, so a literal % (ILIKE '%x%') is safe
-            return [row[0] for row in conn.execute(f"select to_jsonb(r) - 'embedding' from ({sql}) r", params or None)]
+        with _get_pool().connection(timeout=_READ_POOL_TIMEOUT_SECONDS) as conn, conn.pipeline():
+            # Apply both limits only to this read transaction. An abandoned
+            # client must not retain its read locks and stall a market refresh.
+            conn.execute(
+                "select set_config('lock_timeout', '4s', true), "
+                "set_config('idle_in_transaction_session_timeout', '30s', true)"
+            )
+            rows = conn.execute(f"select to_jsonb(r) - 'embedding' from ({sql}) r", params or None)
+            return [row[0] for row in rows]
     try:
         rows = _retry(work)
     except Exception:
@@ -97,8 +106,10 @@ def scalar(sql: str, params: tuple = ()):
 # The one definition of a usable recorded sale. Every sales statistic filters with this,
 # so the same question gets the same number whichever answer path handles it.
 # Under AED 100k, or AED 150/sq ft (non-land), is a partial transfer or a typo, not a market sale.
+DUBAI_TODAY_SQL = "(now() at time zone 'Asia/Dubai')::date"
+
 CLEAN_SALE = (
     "deleted_at is null and coalesce(outlier_flag, '') <> 'True' and sale_price >= 100000 "
-    "and instance_date <= current_date "
+    f"and instance_date <= {DUBAI_TODAY_SQL} "
     "and (property_type = 'Land' or price_per_sqft is null or price_per_sqft >= 150)"
 )

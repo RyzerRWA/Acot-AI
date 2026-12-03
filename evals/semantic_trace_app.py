@@ -81,9 +81,18 @@ def result_metadata(result):
         return result[0].get("response_judge_status", {"returned": True})
     if not isinstance(result, Mapping):
         return {"returned": result is not None}
-    return {key: result[key] for key in ("route", "metric", "scope", "question_type", "advice_kind",
-                                         "action", "subject", "information_source", "task_relation", "stage", "verdict")
-            if isinstance(result.get(key), str)}
+    fields = ("route", "metric", "requested_metric", "scope", "question_type", "advice_kind", "action",
+              "requested_action", "subject", "information_source", "task_relation", "stage", "verdict", "home_type",
+              "months", "record_limit", "calculation")
+    metadata = {key: result[key] for key in fields if isinstance(result.get(key), (str, int))}
+    if result.get("actions"):
+        metadata["actions"] = json.dumps([{key: item[key] for key in fields if item.get(key) is not None}
+                                          for item in result["actions"]])
+    if result.get("constraints"):
+        metadata["constraint_fields"] = ",".join(item["field"] for item in result["constraints"])
+    if chart := (result.get("structured_summary") or {}).get("chart"):
+        metadata["chart_values"] = json.dumps([bar["value"] for bar in chart["bars"]])
+    return metadata
 
 
 def instrument(module, name, span_name=None):
