@@ -830,6 +830,68 @@ async def listing_from_url_route(request: ListingFromUrlRequest, x_internal_key:
     return {"result": result, "images": page["images"]}
 
 
+class PdfAttachment(BaseModel):
+    name: str = Field(default="brochure.pdf", max_length=200)
+    contentBase64: str = Field(..., min_length=1, max_length=40_000_000)
+
+
+class ListingFromTextRequest(BaseModel):
+    text: str = Field(default="", max_length=40000)
+    url: str = Field(default="", max_length=1000)
+    images: list[str] = Field(default_factory=list, max_length=4)
+    pdfs: list[PdfAttachment] = Field(default_factory=list, max_length=4)
+
+
+@app.post("/api/listing-from-text")
+async def listing_from_text_route(request: ListingFromTextRequest, x_internal_key: str | None = Header(default=None)):
+    """Extract create-project fields from pasted text, brochure PDFs, or images."""
+    from starlette.concurrency import run_in_threadpool
+
+    from app.intelligence.listing_extract_llm import ListingExtractUnavailable, extract_from_text
+
+    _internal_only(x_internal_key)
+    if not request.text.strip() and not request.images and not request.pdfs:
+        raise HTTPException(status_code=422, detail="Paste page text, upload a brochure PDF, or upload images first.")
+    try:
+        result = await run_in_threadpool(
+            extract_from_text,
+            request.text,
+            request.url,
+            request.images,
+            [p.model_dump() for p in request.pdfs],
+        )
+    except ListingExtractUnavailable as exc:
+        raise HTTPException(status_code=503, detail=f"No AI model answered: {exc}") from exc
+    if not result:
+        raise HTTPException(status_code=422, detail="Could not extract readable text from what you uploaded. Try pasting the brochure text or uploading screenshots.")
+    return {"result": result}
+
+
+class ListingTurnRequest(BaseModel):
+    details: dict = Field(default_factory=dict)
+    problems: list[dict] = Field(default_factory=list)
+    question: dict | None = None
+    history: list[dict] = Field(default_factory=list)
+    message: str = Field(..., min_length=1, max_length=2000)
+
+
+@app.post("/api/listing-import-turn")
+async def listing_import_turn_route(request: ListingTurnRequest, x_internal_key: str | None = Header(default=None)):
+    """Turn one agent chat answer into a listing form patch and confirmation reply."""
+    from starlette.concurrency import run_in_threadpool
+
+    from app.intelligence.listing_turn_llm import ListingTurnUnavailable, listing_turn
+
+    _internal_only(x_internal_key)
+    try:
+        result = await run_in_threadpool(listing_turn, request.model_dump())
+    except ListingTurnUnavailable as exc:
+        raise HTTPException(status_code=503, detail=f"No AI model answered: {exc}") from exc
+    if not result:
+        raise HTTPException(status_code=502, detail="Could not understand that answer.")
+    return result
+
+
 @app.post("/api/account/summary/refresh/{user_id}")
 def account_summary_refresh(user_id: str):
 
