@@ -3744,8 +3744,9 @@ def _pending_sale_project_turn(name, state, conversation_memory):
     return result
 
 
-def _reset_market_references(memory, place):
-    memory.active_candidates = []
+def _reset_market_references(memory, place, *, preserve_cards=False):
+    if not preserve_cards:
+        memory.active_candidates = []
     memory.last_sale_projects = []
     memory.transaction_names = None
     memory.transaction_offset = 0
@@ -5678,9 +5679,9 @@ def _on_screen_compare_or_pick(question, conversation_memory) -> bool:
     return False
 
 
-def _compare_shown_turn(question, conversation_memory):
+def _compare_shown_turn(question, conversation_memory, *, understood=False):
     """Compare N (or all) on-screen projects or rentals in a table + Acot Recommend."""
-    limit = _shown_compare_limit(question)
+    limit = _shown_compare_limit(question) or (_COMPARE_ALL_LIMIT if understood else None)
     if not limit:
         return None
     if _TRANSACTION.search(question or ""):
@@ -5712,6 +5713,7 @@ def _compare_shown_turn(question, conversation_memory):
         data = {"community": [], "projects": rows, "sub_communities": []}
     summary["recommendation"] = ranked.get("recommendation")
     summary["comparison"] = True
+    recommendation = ranked.get("recommendation") or {}
     return {
         "question": question,
         "standalone_question": question,
@@ -5726,6 +5728,10 @@ def _compare_shown_turn(question, conversation_memory):
         },
         "use_fast": True,
         "fast_answer": answer,
+        "shown_comparison": {
+            "compared_count": len(rows),
+            "has_recommendation": bool(ranked.get("winner") or recommendation.get("tied")),
+        },
         "context": None,
         "small_talk": None,
     }
@@ -6534,6 +6540,7 @@ async def _try_agent_turn(question, components, timing_ms, ask_started):
 
 _LATEST_SALE_ASK = re.compile(r"\b(?:latest|most recent|last)\b[\s\S]{0,40}\b(?:sale|transaction)\b", re.I)
 _COVERAGE_ASK = re.compile(r"\b(?:substantiat\w*|coverage|behind|lag|source|how far|up to date)\b", re.I)
+_SALE_RECORD_EVIDENCE_ASK = re.compile(r"\b(?:substantiat\w*|transaction (?:id|number)|(?:with|cite|include) (?:the |its )?(?:date and )?(?:record|source))\b", re.I)
 
 
 def _area_clause(label):
@@ -6614,14 +6621,17 @@ def _supply_turn(question):
     )
     place = next((k.title() for k in _PLAIN_NAMES if k in text.lower()), place.title())
     by_year = {r["y"]: r for r in rows}
-    lines = [f"From Dubai Land Department project records for **{place}** (counted in projects, not homes):", ""]
+    lines = [
+        f"I can’t verify the number of homes delivered or announced in **{place}** from these records.",
+        "",
+        "The Dubai Land Department project records show the following project counts by listed end year:",
+        "",
+    ]
     for y in sorted(set(years)):
         r = by_year.get(y) or {"done": 0, "planned": 0}
-        lines.append(f"- **{y}:** {r['done']} project{'s' if r['done'] != 1 else ''} recorded as completed, "
-                     f"{r['planned']} still under construction or not started with that completion date")
-    lines += ["", "Unit counts per project are not in ACOT's records, so the number of homes cannot be given. "
-              "Planned dates are developer targets and often move. To verify a project, look it up on the DLD / "
-              "Dubai REST project status service (completion percentage and escrow), and compare with the developer's notice."]
+        lines.append(f"- **{y}:** {r['done']} marked completed and {r['planned']} still planned or in progress.")
+    lines += ["", "The listed end year does not establish the actual handover date. A verified homes count needs "
+              "dated handover records with the number of units delivered and dated announcements with the number planned."]
     return _fast_answer(question, "\n".join(lines))
 
 
@@ -6973,6 +6983,18 @@ async def _two_area_analysis_turn(question, conversation_memory, components, *, 
             if metric == "unit_comparison":
                 return _fast_answer(question, "Which two communities or buildings should I compare for the requested unit characteristics?")
             return None
+        from app.retrieval.propai_catalog import outside_dubai_city
+
+        if any(outside_dubai_city(area) for area in areas):
+            return _fast_answer(
+                question,
+                f"I can’t verify a like-for-like comparison of **{areas[0]}** and **{areas[1]}** "
+                "from the available market records. For each location, compare the same unit type, "
+                "purchase and sale costs, achieved rent, vacancy, owner costs and financing in a common currency.\n\n"
+                "Your tax residence and ownership structure, holding period, spending currency and "
+                "income goals can change which option works. Confirm the applicable tax treatment "
+                "for your circumstances before comparing after-tax returns.",
+            )
         if net_income:
             from app.answers.net_income_comparison import answer_net_income_comparison
 
@@ -7594,8 +7616,14 @@ def _evidence_metric_turn(question, memory, decision):
         elif candidates:
             text = f"Several project records match **{project}**. Please confirm the developer or community before I quote a price."
         else:
-            text = f"I couldn’t verify a project named **{project}**. I can’t confirm that the requested unit exists or give a price without a matching project record. The exact registered name or project number would help."
-        return _fast_answer(question, text)
+            text = (f"I couldn’t verify a project named **{project}**. I can’t confirm that the requested unit "
+                    "exists or give a price without a matching project record. Check the exact registered project "
+                    "name or number in Dubai Land Department’s Project Status service or Dubai REST. "
+                    "Even a project match would still need dated confirmation for that unit.")
+        result = _fast_answer(question, text)
+        if not candidates:
+            result["covered_evidence_family"] = "unverified_project_source"
+        return result
     metric = "source_verification" if asks_to_verify_unidentified_source(question) else decision.get("metric")
     if metric == "asking_inventory" and decision.get("requested_metric") == "current_rent":
         metric = "current_rent"
@@ -7841,13 +7869,14 @@ def _execute_contextual_market(question, memory, decision):
     if action == "search" and explain_edit:
         previous = state.get("source_question") or getattr(memory, "last_user_question", None) or ""
         updated_types = _browse_home_types(question)
+        previous_types = _browse_home_types(previous) or [state.get("search_property_type")]
         previous_beds = parse_bedrooms(previous)
         current_beds = parse_bedrooms(question)
-        if bedroom_op not in {"prefer", "clear", "remove"} and not current_beds and len(previous_beds) == 1:
-            if previous_beds[0] == 0 and set(updated_types) & {"townhouse", "villa"}:
-                updates.pop("beds", None)
-            else:
-                updates["beds"] = previous_beds[0]
+        type_changed = bool(updated_types and not set(updated_types).issubset(previous_types))
+        if type_changed and not current_beds and bedroom_op not in {"keep", "prefer"}:
+            updates["beds"] = None
+        elif bedroom_op not in {"prefer", "clear", "remove"} and not current_beds and len(previous_beds) == 1:
+            updates["beds"] = previous_beds[0]
         if bedroom_op not in {"prefer", "clear", "remove"} and len(current_beds) == 1:
             updates["beds"] = current_beds[0]
         updates["source_question"] = question
@@ -7887,6 +7916,7 @@ def _execute_contextual_market(question, memory, decision):
             turn["fast_answer"] += f"\n\n{constraint_note}"
     if constraint_note:
         turn["search_edit_explained"] = True
+        turn["covered_evidence_family"] = "search_edit"
         turn["search_edit_note"] = constraint_note
         turn["search_edit_scope"] = _applied_filters({
             "ready_only": updates.get("ready_only"),
@@ -8133,6 +8163,20 @@ async def _execute_plan_action(question, components, decision, *, input_question
     action = decision.get("requested_action")
     from app.answers.compound_inputs import supplied_scenario, covers_action
 
+    if (action == "project_comparison" and decision.get("subject") == "shown_projects"
+            and not any(decision.get(field) for field in (
+                "constraints", "project", "developer", "requested_metric", "budget_aed", "ready",
+                "actions", "secondary_actions",
+            )) and decision.get("beds") is None):
+        compared = await asyncio.to_thread(_compare_shown_turn, question, memory, understood=True)
+        if compared is not None:
+            return compared
+        if len(_shown_compare_rows(question, memory)[1]) < 2:
+            return _fast_answer(
+                question,
+                "Which projects should I compare? I need at least two project names for a side-by-side comparison.",
+            )
+
     # The full buyer message owns the operands; the action quote is a label.
     if action == "calculate" or (action in {"area_comparison", "project_comparison", "market_evidence", "attribute"}
                                  and decision.get("information_source") != "conversation"):
@@ -8179,7 +8223,7 @@ async def _execute_plan_action(question, components, decision, *, input_question
                 if turn is not None:
                     return turn
     if action == "calculate":
-        from app.answers.finance_calc import VerifiedCalculation, verified_finance_answer, verify_buyer_calculation
+        from app.answers.finance_calc import VerifiedCalculation, VerifiedYieldCheck, verified_finance_answer, verify_buyer_calculation
 
         original = input_question or question
         if decision.get("calculation"):
@@ -8191,6 +8235,8 @@ async def _execute_plan_action(question, components, decision, *, input_question
         if isinstance(answer, VerifiedCalculation):
             turn = _fast_answer(question, answer)
             turn["verified_calculation"] = True
+            if isinstance(answer, VerifiedYieldCheck):
+                turn["covered_evidence_family"] = "quoted_yield_check"
             turn["action_status"] = "verified"
             return turn
         if typed and typed.issue and decision.get("task_relation") == "new":
@@ -8203,6 +8249,10 @@ async def _execute_plan_action(question, components, decision, *, input_question
         from app.answers.turn_resolve import contextual_freshness_decision, market_today
 
         decision = contextual_freshness_decision(decision, memory)
+        original = input_question or question
+        if (action == "data_freshness" and decision.get("requested_metric") == "latest_sale_date"
+                and _LATEST_SALE_ASK.search(original) and _SALE_RECORD_EVIDENCE_ASK.search(original)):
+            decision = {**decision, "requested_metric": "latest_sale_record"}
         if action == "data_freshness" and decision.get("requested_metric") == "latest_sale_record":
             from app.answers.latest_sale_evidence import record_scope, render_record
             from app.retrieval.propai_catalog import exact_project_candidates, latest_sales
@@ -8212,7 +8262,6 @@ async def _execute_plan_action(question, components, decision, *, input_question
             if not name:
                 return _fast_answer(question, "Which Dubai area or project should I check for the latest recorded sale?")
             today = market_today()
-            original = input_question or question
             completed_property = bool(re.search(r"\b(?:completed|ready|existing)[ -]+(?:properties|property|apartments?|homes?|villas?|buildings?)\b", original, re.I))
             if completed_property:
                 decision = {**decision, "ready": True}
@@ -8485,8 +8534,13 @@ async def _execute_plan_action(question, components, decision, *, input_question
         updates["search_budget_operator"] = operator if updates.get("budget_aed") is not None else None
         if updates["search_budget_operator"]:
             updates["strict_budget"] = True
-    if previous.get("place") != area[0] or action != previous.get("action"):
-        _reset_market_references(memory, area[0])
+    same_area = str(previous.get("place") or "").casefold() == area[0].casefold()
+    if not same_area or action != previous.get("action"):
+        # Recent transactions change the task, while the cards previously
+        # shown for the same area remain available for a comparison.
+        _reset_market_references(memory, area[0], preserve_cards=same_area and action in {
+            "sales_list", "sales_count", "sales_stat",
+        })
     displayed = previous.get("displayed_sales") or {}
     if (action in {"sales_count", "sales_stat"} and decision.get("task_relation") == "continue"
             and displayed.get("place") == area[0]
@@ -8622,6 +8676,8 @@ async def _execute_compound_plan(question, components, actions, *, original_ques
 
 
 async def _whole_request_turn(question, memory):
+    from app.answers.advice_turn import live_vacancy_answer
+    from app.answers.finance_calc import visa_cash_check
     from app.answers import whole_request as whole
     from app.answers.turn_resolve import market_today
 
@@ -8629,6 +8685,11 @@ async def _whole_request_turn(question, memory):
     text = None
     evidence = None
     try:
+        if re.search(r"\bask only (?:for |me )?what(?:['’]s| is) missing\b", question, re.I):
+            if availability := live_vacancy_answer(question, memory):
+                turn = _fast_answer(question, availability)
+                turn["advice_kind"] = "availability"
+                return turn
         if subjects := whole.registration_subjects(question):
             from app.retrieval.propai_catalog import exact_project_candidates
             candidates = await asyncio.to_thread(exact_project_candidates, subjects[0])
@@ -8657,6 +8718,10 @@ async def _whole_request_turn(question, memory):
             turn = await asyncio.to_thread(_cohort_turn, question, memory)
             if turn is not None:
                 return turn
+        elif _SUPPLY_ASK.search(question) and _PLANNED_ASK.search(question):
+            return await asyncio.to_thread(_supply_turn, question)
+        elif text := visa_cash_check(question, full_request=True):
+            family = "cash_reserve_eligibility"
     except Exception:
         logging.getLogger("acot.chat").exception("Whole-request evidence lookup unavailable")
         turn = _fast_answer(question, "I couldn’t complete the requested evidence lookup. I won’t substitute an unrelated search or make up a result.")
@@ -8680,6 +8745,13 @@ async def _buyer_context_turn(question, memory, plan):
     if mode is None:
         return None
     if error:
+        from app.answers.advice_turn import live_vacancy_answer
+
+        if plan.get("requested_action") == "acknowledge" and (availability := live_vacancy_answer(question, memory)):
+            return _fast_answer(question, availability)
+        if plan.get("requested_action") in {"guidance", "feasibility", "recommend", "area_comparison"}:
+            # A proposed profile update can fail validation without blocking the current question.
+            return None
         turn = _fast_answer(question, error)
         turn.update(action_status="clarification", advice_kind="buyer_context")
         return turn
@@ -8850,6 +8922,18 @@ async def _prepare_acot_turn_inner(
                     timing_ms=timing_ms, ask_started=ask_started, rag_chain=rag_chain, conversation_memory=conversation_memory)
         return turn
     actions = requested_actions(source_question, plan)
+    if len(actions) > 1:
+        from app.answers.compound_inputs import record_gap_clause
+
+        records = [item for item in actions if item.get("requested_action") == "data_freshness"
+                   and _LATEST_SALE_ASK.search(item["quote"])]
+        if (len(records) == 1 and all(item is records[0] or record_gap_clause(item["quote"]) for item in actions)
+                and (records[0].get("requested_metric") == "latest_sale_record"
+                     or _SALE_RECORD_EVIDENCE_ASK.search(records[0]["quote"]))):
+            record_action = {k: v for k, v in records[0].items() if k != "quote"}
+            plan = {**plan, **record_action, "requested_metric": "latest_sale_record", "actions": [], "secondary_actions": []}
+            coverage_context["decision"] = plan
+            actions = []
     if len(actions) > 1:
         coverage_context["execution_path"] = "compound"
         turn = await _execute_compound_plan(question, components, actions, original_question=routing_question)
@@ -9127,6 +9211,8 @@ async def _prepare_acot_turn_inner(
                 })
                 kind = "pre_handover_rental_income"
             elif route == "guidance":
+                from app.answers.advice_turn import school_access_note
+
                 if decision.get("requested_metric") == "vacant_possession":
                     from app.answers.advice_turn import possession_verification
 
@@ -9134,9 +9220,7 @@ async def _prepare_acot_turn_inner(
                     answer_text = possession_verification(
                         timing if timing and timing.casefold() in routing_question.casefold() else None
                     )
-                elif decision.get("school") == "walk" and decision.get("information_source") == "none":
-                    from app.answers.advice_turn import school_access_note
-
+                elif (decision.get("school") == "walk" and decision.get("information_source") == "none") or school_access_note(routing_question):
                     answer_text = school_access_note(routing_question, admission_check=True)
                 elif decision.get("requested_metric") == "commute_time":
                     from app.answers.advice_turn import commute_verification

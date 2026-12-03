@@ -39,6 +39,17 @@ def test_partially_grounded_nonchart_compound_is_not_silently_promoted():
     assert router.single_action_decision(decision, actions) == decision
 
 
+def test_record_age_does_not_replace_the_record_with_a_calendar_answer():
+    decision = {"route": "delegate", "requested_action": "data_freshness",
+                "requested_metric": "latest_sale_record", "place": "Remraam", "ready": True}
+    age = {"route": "delegate", "requested_action": "calendar_date", "quote": "How old is that transaction"}
+    result = router.single_action_decision({**decision, "actions": [age]}, [age])
+    assert result == {**decision, "actions": []}
+    independent_date = {**age, "quote": "What is the date in Dubai today"}
+    result = router.single_action_decision({**decision, "actions": [independent_date]}, [independent_date])
+    assert result["requested_action"] == "calendar_date"
+
+
 def test_chart_keeps_existing_duplicate_list_elimination():
     quote = "chart those sales"
     decision = {"requested_action": "sales_list", "actions": [

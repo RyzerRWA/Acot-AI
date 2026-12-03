@@ -287,3 +287,51 @@ def test_chart_does_not_repeat_the_displayed_sales_list():
     list_action = {**implicit_list, "quote": "please list each sale as well"}
     assert requested_actions(f"{clause} and please list each sale as well",
                              {"actions": [chart, list_action]}) == [chart, list_action]
+
+
+@pytest.mark.parametrize("sale_area", ["Remraam", "Arjan"])
+def test_sales_followup_only_retains_the_shortlist_for_its_area(monkeypatch, sale_area):
+    from app.answers import recommend
+
+    memory = ConversationMemory(None)
+    memory.set_dialogue_state({"action": "recommend", "place": "Remraam", "catalog_place_level": "master"})
+    cards = [
+        {"name": "First Residence", "community": "Remraam", "price": 750000, "price_kind": "recent_sale",
+         "sales_count": 25, "size_sqft": 800},
+        {"name": "Second Residence", "community": "Remraam", "price": 990000, "price_kind": "recent_sale",
+         "sales_count": 5, "size_sqft": 800},
+    ]
+    memory.active_candidates = cards
+    monkeypatch.setattr(catalog, "exact_catalog_area", lambda name: (name, "master"))
+    monkeypatch.setattr(catalog, "latest_sales", lambda **_: {
+        "sales": [{"project": "Another Building", "date": "2026-11-30", "price": 755000}]
+    })
+    monkeypatch.setattr(recommend, "attach_market_activity", lambda _: None)
+    components = {"conversation_memory": memory}
+
+    async def followup():
+        await run._execute_plan_action(f"Show recent transactions in {sale_area}", components, {
+            "route": "area_sales", "requested_action": "sales_list", "information_source": "market",
+            "subject": "area", "task_relation": "switch", "place": sale_area,
+        })
+        return await run._execute_plan_action("Set those options side by side and pick the strongest", components, {
+            "route": "delegate", "requested_action": "project_comparison", "information_source": "market",
+            "subject": "shown_projects", "task_relation": "switch",
+        })
+
+    result = asyncio.run(followup())
+    assert memory.get_dialogue_state()["action"] == "sales_list"
+    if sale_area != "Remraam":
+        assert "Which projects should I compare?" in result["fast_answer"]
+        assert not memory.active_candidates
+        return
+    assert result["question_type"] == "comparison"
+    assert result["structured_summary"]["projects"] == cards
+    assert "Another Building" not in result["fast_answer"]
+    result["requirements"] = [
+        ("comparison", "compare all properties"), ("clarification", "which one is best"),
+        ("comparison", "compare the net yields"),
+    ]
+    note = run._with_requirement_coverage(result, result["fast_answer"])
+    assert "compare all properties" not in note and "which one is best" not in note
+    assert "compare the net yields" in note

@@ -109,9 +109,10 @@ def render_record(name, row, today, filters):
         details.append(f"{filters['year']}-{filters['month']:02}" if filters.get("month") else str(filters["year"]))
     if filters.get("max_price") is not None:
         details.append(f"price {'below' if filters.get('exclusive_max_price') else 'up to'} AED {filters['max_price']:,}")
+    source = "Dubai Land Department sale records"
     lines += ["", "Scope: " + (", ".join(details) if details else "all matching recorded sale types") + ".",
               f"The newest matching record is **{lag} calendar day{'s' if lag != 1 else ''}** before the Dubai date ({today.isoformat()}).",
-              "Source: Dubai Land Department sale records in ACOT’s database. This is the record-date gap for this scope, not proof of the ingestion delay or live availability."]
+              f"Source: {source}. The gap is measured from the record date. Ingestion time and current availability are unverified."]
     evidence = {"place": name, "latest_sale_date": sold.isoformat(), "record_date_gap_days": lag,
-                "filters": filters, "sale": dict(row)}
+                "source": source, "filters": filters, "sale": dict(row)}
     return "\n".join(lines), evidence

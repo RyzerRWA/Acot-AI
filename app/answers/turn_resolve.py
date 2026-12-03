@@ -234,6 +234,9 @@ specifies the operation within it. A count and a list are different actions, as 
 explaining a process. For explicit mixed requests choose a primary action and list the other actions separately.
 Use information_source=none for the system calendar and requested_metric=latest_sale_date for the newest
 sale date, latest_lease_date for the newest registered lease date, or ingestion_date for a refresh timestamp.
+A request for the age or coverage lag of a specific newest record uses the same latest-record action.
+Compute the gap from that record's date and the system date. A reference to today in that calculation
+does not ask for the date as a separate deliverable.
 For independently requested deliverables, put all actions in actions, in the order requested. Give each
 action a short verbatim quote from the current request and its own scope, period, record limit and operands.
 The quote labels the action; extract its inputs from the entire current message, including clauses outside the quote.
@@ -294,10 +297,16 @@ request for all sales or a new independent cohort. Do not equate ready with resa
 A filter-only edit to market activity keeps sales_stat, market_activity and the unchanged period.
 A chart of previously displayed records is a single chart action. A lookup needed only to build a chart
 belongs to the chart action. Include a list only when the user asks to see the records separately.
+When the user wants the displayed projects compared and asks which one is best on the same basis,
+use one project_comparison action with subject=shown_projects. An intervening sales list does not
+become a fresh property search. Keep a separate action for any different metric or scope explicitly requested.
 Name requested_metric independently of the action or proxy. Use stable English snake_case names such as
 sale_count, recorded_sale_price, registered_rent, net_income, net_yield, gross_yield, stock_share, time_on_market,
 unit_availability, handover, service_charge, commute_time for rush-hour route feasibility,
 or resale_price_growth for appreciation comparisons.
+An open request for the best properties to buy is a purchase recommendation. Use requested_action=recommend
+and a null metric unless the buyer specifies a ranking metric. Use top_projects only when the current message
+explicitly asks for a ranking by recorded sales or gives that criterion. Buying a property does not imply that criterion.
 Use unit_comparison in metric for any same-bedroom or same-unit comparison of noise, resale liquidity or
 tenant demand, even when requested_action is area_comparison or project_comparison. Keep all named area targets.
 An unresolved common price is a missing feature of the matched cohort, not permission to use all-property totals.
@@ -655,6 +664,13 @@ def single_action_decision(decision, actions):
     item = dict(actions[0])
     item.pop("quote", None)
     action = item.get("requested_action")
+    if (action == "calendar_date" and (decision or {}).get("requested_action") == "data_freshness"
+            and decision.get("requested_metric") == "latest_sale_record"):
+        from app.answers.compound_inputs import record_gap_clause
+
+        if record_gap_clause(actions[0].get("quote")):
+            # The verified record already provides the date used to compute its age.
+            return {**decision, "actions": []}
     item["route"] = _ACTION_ROUTES.get(action, item.get("route"))
     return {**(decision or {}), **item, "actions": []}
 
@@ -1391,7 +1407,8 @@ Rules (meaning + state — never require exact wording):
   roi = ROI / return on investment / total return / how much I make (rent + price growth) — NOT the same as yield;
   psf = price per sq ft; trend = prices going up or down; invest = "is X a good investment";
   profile = "tell me about X", "what is X like", living in X, or a general overview of ONE named area
-- Top / best-selling / most popular projects by sales → top_projects (year and place when given)
+- Best-selling projects or projects ranked by recorded transaction count → top_projects (year and place when given).
+- Open requests for the best projects to buy → recommend. Use the buyer's stated goal and filters.
 - Price, handover, developer, size or details of ONE named project ("price of Sobha Central") → project_detail, project=name
 - How many projects a developer has → project_count with developer; "off-plan" / "ready" → kind off_plan / ready
 - Handovers in a named year ("handing over in 2027", "completed in 2025") → handovers with year (kind upcoming for a

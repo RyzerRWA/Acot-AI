@@ -18,6 +18,8 @@ from app.answers.compound_inputs import supplied_scenario, covers_action, reuse_
     ('Annual appreciation of 10% on 800k for two years. Calculate exit value.', 'compound_growth', ('968,000',)),
     ('The brochure says 900 sq ft, the listing says 820, and projected rent is 90k. At 1.3m how does each area affect price/sq ft and what should I verify before proceeding?', 'unit_area', ('1,444.44','1,585.37','registered title plan')),
     ('Brochure shows 1000 sq ft, listing states 800 sq ft. At AED 2m compare price per square foot.', 'unit_area', ('2,000.00','2,500.00')),
+    ('Annual rent is AED 80k and operating expenses are AED 20k. Without a purchase price, can you calculate the net yield? What purchase price supports a 5% net yield?',
+     'target_net_yield_price', ('60,000', '1,200,000', 'needs the actual purchase price')),
 ])
 def test_calculates_from_original_operands(question, family, expected):
     result = supplied_scenario(question)
@@ -45,6 +47,8 @@ def test_action_coverage_is_not_a_blanket_success():
     assert covers_action('gross_yield', 'explain what a buyer still needs for net yield')
     assert not covers_action('gross_yield', 'Show me projects in JVC')
     assert not covers_action('gross_yield', 'Calculate mortgage repayment')
+    assert covers_action('target_net_yield_price', 'What purchase price supports a 5% net yield?')
+    assert not covers_action('target_net_yield_price', 'What is the net yield after closing fees?')
 
 
 RECEIPT = {'place': 'Dubai Hills', 'latest_sale_date': '2026-12-01', 'record_date_gap_days': 2,

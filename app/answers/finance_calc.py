@@ -37,6 +37,10 @@ class VerifiedCalculation(str):
     """A rendered result that has passed input and arithmetic validation."""
 
 
+class VerifiedYieldCheck(VerifiedCalculation):
+    """A quoted yield checked with its practical effect on required income."""
+
+
 def _amount(match, group=1):
     number = Decimal(match[group].replace(",", ""))
     return number * _SCALE.get((match[group + 1] or "").lower(), 1)
@@ -410,8 +414,14 @@ def _area_price_check(question, prior):
     return answer
 
 
-def _visa_cash_check(question):
+def visa_cash_check(question, *, full_request=False):
     if not re.search(r"\b(?:visa|residen(?:ce|cy))\b", question, re.I):
+        return None
+    downside = re.search(r"\b(?:downside|stress test|vacancy risk)\b", question, re.I)
+    if full_request and (not downside or re.search(
+        r"\b(?:find|list|show|recommend)\b[^.?!]{0,40}\b(?:properties|homes|units|apartments|projects)\b",
+        question, re.I,
+    )):
         return None
     cash_buy = re.search(r"\bbuy\s+for\s+" + _MONEY + r"\s+(?:in\s+)?cash\b", question, re.I)
     total = re.search(r"\b(?:have|with)\s+" + _MONEY + r"\s+total cash\b", question, re.I)
@@ -425,18 +435,22 @@ def _visa_cash_check(question):
     stage = (f"At a purchase price of {_aed(price)}, keep your {_aed(liquid)} cash reserve separate."
              if cash_buy else f"Keeping {_aed(liquid)} liquid leaves **{_aed(price)} before purchase fees**, "
              "so the cash purchase price must be lower once fees are included.")
-    return (
+    reply = (
         f"{stage}\n\n"
         "- **Golden Visa:** This purchase on its own falls below the AED 2 million qualifying property value."
         " Check any other qualifying holdings and your ownership documents with DLD."
         " [DLD investor Golden Visa](https://dubailand.gov.ae/en/eservices/request-for-golden-visa-investor/)\n"
-        "- **Taskeen:** DLD lists a separate two-year residence permit. Its published criteria allow an individual "
-        "owner to apply regardless of property value and list an AED 400,000 minimum share for a joint owner. "
-        "Confirm the current requirements and your title documents with DLD."
-        " [DLD Investor Residence Application](https://dubailand.gov.ae/en/eservices/request-for-investor-visa/)\n"
         "- **Rent:** Check the unit’s annual rent, expected vacancy, approved service charges and other owner costs. "
         "Compare annual net income with total acquisition cost, keeping the cash reserve available."
     )
+    if downside:
+        reply += (
+            "\n- **Downside check:** For example, with three empty months and a 10% cut to the quoted rent, "
+            "you would collect **67.5% of the quoted annual rent** (9 ÷ 12 × 90%). Subtract the full year’s "
+            "service charges, maintenance, and other owner costs. Check whether the cash left after fees still "
+            "covers your reserve and any shortfall. The exact AED result needs the unit’s rent and owner costs."
+        )
+    return reply
 
 
 _NET_YIELD_COST = re.compile(r"\b(?:costs?|purchase price(?: is| of)?)\s+" + _MONEY + r"\s+(?:plus|\+)\s+" + _MONEY + r"\s+fees\b", re.I)
@@ -582,6 +596,30 @@ def _nominal_scenario(question):
     return None
 
 
+def _check_stated_noi_yield(question):
+    """Check a quoted yield claim only with an explicitly stated NOI and price base."""
+    if not re.search(r"\b(?:check|recheck|verify|correct|recalculate)\b", question, re.I):
+        return None
+    matches = list(re.finditer(
+        rf"{_MONEY}\s+(?:annual\s+)?(?:NOI|net operating income)\s+(?:on|against|over)\s+"
+        rf"{_MONEY}\s*(?:purchase price\s*)?(?:is|equals|gives|yields)\s+{_PERCENT}", question, re.I,
+    ))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    income, price, claim = _amount(match), _amount(match, 3), Decimal(match[5])
+    if price <= 0:
+        return None
+    annual_yield = 100 * income / price
+    implied_income = price * claim / 100
+    result = f"**The net yield is {annual_yield:.2f}%** on the stated price. {_aed(income)} ÷ {_aed(price)} × 100 gives {annual_yield:.2f}%."
+    if abs(annual_yield - claim) >= Decimal("0.005"):
+        direction = "lower" if annual_yield < claim else "higher"
+        result += (f" That is **{abs(annual_yield - claim):.2f} percentage points {direction}** than the quoted "
+                   f"{claim:g}%. At that price, {claim:g}% would require {_aed(implied_income)} in annual NOI.")
+    return VerifiedYieldCheck(result)
+
+
 def verified_finance_answer(question, memory):
     """Calculate supported buyer-supplied scenarios before the language model."""
     if re.search(r"\b(?:break[- ]even|crossover)\b", question, re.I) and _direct_buyer_operands(question, "cash_vs_financed"):
@@ -595,10 +633,10 @@ def verified_finance_answer(question, memory):
         recent_questions.insert(0, last_question)
     prior = recent_questions[0] if recent_questions else ""
     return (
-        _return_scenario(question, prior, memory) or _nominal_scenario(question)
+        _check_stated_noi_yield(question) or _return_scenario(question, prior, memory) or _nominal_scenario(question)
         or _amortization(question, prior) or _purchase_cash(question, recent_questions) or _ready_vs_offplan(question)
         or _delay_cash(question, prior) or _portfolio_yield(question, prior) or _area_price_check(question, prior)
-        or _visa_cash_check(question)
+        or visa_cash_check(question)
     )
 
 

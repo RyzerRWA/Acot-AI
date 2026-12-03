@@ -100,6 +100,12 @@ def rental_comparison(text):
 
 def covered_requirement(family, quote):
     """Suppress only redundant coverage notes for results actually returned."""
+    if family == "search_edit":
+        return bool(re.fullmatch(r"(?:which|what) (?:earlier |previous )?(?:constraints|requirements) (?:are you retaining|remain|still apply)(?: and why)?", quote, re.I))
+    if family == "quoted_yield_check":
+        return bool(re.fullmatch(r"(?:explain|show|describe) (?:the )?(?:practical )?(?:consequence|impact|difference)(?: and correct the estimate)?", quote, re.I))
+    if family == "unverified_project_source":
+        return bool(re.fullmatch(r"(?:show|give|provide) (?:a |the )?(?:official )?source", quote, re.I))
     if family == 'annual_rent_comparison':
         return bool(re.search(r'\b(?:renewals?|non[- ]?annual contract bias|counts?|median annual)\b', quote, re.I)
                     and not re.search(r'\b(?:sales?|forecast|mortgage|source|verify|availability|listings?|growth|ingestion)\b', quote, re.I))

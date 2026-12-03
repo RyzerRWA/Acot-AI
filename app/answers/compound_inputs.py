@@ -41,6 +41,25 @@ def supplied_scenario(text):
     """Return (family, answer) only for an unambiguous supported scenario."""
     if not text or _matches(text, _MARKET) or _matches(text, r'\b(?:alternative scenario|option [ab]|property [ab]|both properties|second property)\b'):
         return None
+    if (_matches(text, r'\b(?:price (?:is )?(?:unknown|missing|unstated)|without (?:a |the )?(?:purchase )?price)\b')
+            and _matches(text, r'\bnet yield\b') and _matches(text, r'\b(?:price|value)\s+(?:would |that )?(?:correspond\w*|support\w*|achieve\w*|giv\w*)\b')
+            and not _matches(text, r'\b(?:mortgage|financing|cash.on.cash|monthly|including fees)\b')):
+        rent = _unique(text, r'\b(?:gross|annual|yearly) rent\s*(?:is\s+|of\s+|:\s*)?' + _money('rent'), 'rent')
+        costs = _unique(text, r'\b(?:annual |operating )?(?:expenses|costs)\s*(?:are\s+|of\s+|:\s*)?' + _money('costs'), 'costs')
+        rates = list(re.finditer(_RATE, text))
+        if rent is not None and costs is not None and len(rates) == 1:
+            rate = Decimal(rates[0]['rate']) / 100
+            if 0 < rate <= 1:
+                income = rent - costs
+                price = (
+                    f"**{_aed(income / rate)} before purchase fees** would give a {rate:.2%} net yield."
+                    if income > 0 else f"No positive purchase price gives a positive {rate:.2%} yield at this level of income."
+                )
+                return 'target_net_yield_price', (
+                    f"A single net yield needs the actual purchase price. {price}\n\n"
+                    f"Assuming annual figures, net operating income is {_aed(rent)} − {_aed(costs)} = {_aed(income)}. "
+                    f"Net yield is that income divided by the purchase price. The target price divides it by {rate:.2%}."
+                )
     # NOI for a single property, with a complete stated expense scenario.
     # All rates are attached to explicit roles; do not guess missing expenses.
     if _matches(text, r'\b(?:noi|net operating income|net yields?)\b') and not _matches(text, r'\b(?:portfolio|option [ab]|mortgage|financed|monthly|per month)\b'):
@@ -122,6 +141,8 @@ def supplied_scenario(text):
 def covers_action(family, label):
     """Only merge action labels whose subject is actually answered."""
     patterns={
+        'target_net_yield_price': (r'^(?:(?:can (?:you|i)|is it possible to) )?(?:give|calculate|determine|find) (?:one |the |a )?net yield\b',
+                                   r'^(?:what|which) (?:purchase )?price\b.*\bnet yield\b'),
         'noi_yields': (r'\b(?:noi|net operating income|net yields?)\b',),
         'gross_yield': (_GROSS, r'\bnet yield\b.*\b(?:needs?|require|information|explain)\b|\b(?:needs?|require|explain)\b.*\bnet yield\b'),
         'unit_area': (_AREA,r'\b(?:what|which)\b.*\bverify\b.*\b(?:before|proceed|area|title|offer|negotiat)',r'\b(?:area|title|floor plan)\b.*\bverify\b'),
