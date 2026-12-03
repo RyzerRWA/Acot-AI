@@ -1,0 +1,200 @@
+"""Shared scope normalization for semantic market actions.
+Dates are inclusive in the user/plan representation, exclusive at the SQL end.
+Do not guess a missing year or silently downgrade a range to a calendar year.
+"""
+from datetime import date, timedelta
+from calendar import month_name, monthrange
+import re
+from decimal import Decimal, InvalidOperation
+
+_MONTHS = {n.lower(): i for i,n in enumerate(month_name) if i}
+_MONTHS.update({n[:3]:i for n,i in list(_MONTHS.items())})
+_M = '|'.join(sorted(_MONTHS,key=len,reverse=True))
+_RANGE = re.compile(rf'\b(?:between|from)\s+({_M})\s*(?:(\d{{4}})\s*)?(?:and|to|through|until|[-–])\s+({_M})\s+(\d{{4}})\b',re.I)
+_ISO = re.compile(r'\b(?:between|from)\s+(\d{4}-\d{2}-\d{2})\s+(?:and|to|through|until)\s+(\d{4}-\d{2}-\d{2})\b', re.I)
+_SALES = {'sales_list','sales_count','sales_stat'}
+
+
+def explicit_date_range(text):
+    """Return a closed date interval when the original wording specifies one."""
+    text = text or ''
+    if m := _ISO.search(text):
+        a,b=map(date.fromisoformat,m.groups())
+    elif m := _RANGE.search(text):
+        first,y1,last,y2=m.groups(); y2=int(y2); y1=int(y1 or y2)
+        a=date(y1,_MONTHS[first.lower()],1)
+        month=_MONTHS[last.lower()]; b=date(y2,month,monthrange(y2,month)[1])
+    else:
+        return None
+    if a>b: raise ValueError('Please confirm the start and end dates in chronological order.')
+    return a.isoformat(), b.isoformat()
+
+
+def date_scope(question, decision, previous, *, carry):
+    """Resolve dates into existing sales_scope slots. None means no exact range.
+    A calendar/rolling period supersedes old exact bounds, but location/bed edits do not.
+    """
+    edits={r['field']:r for r in decision.get('constraints') or [] if r.get('operation')!='keep'}
+    explicit=explicit_date_range(question)
+    from_edit,to_edit=edits.get('from_date'),edits.get('to_date')
+    old=(previous.get('sales_scope') or {}) if carry else {}
+    # Stored SQL end is exclusive. An unchanged user period must not be
+    # reinterpreted as an inclusive planner date (which adds another day).
+    text = question or ''
+    temporal_change = re.search(rf'\b(?:{_M}|\d{{4}}|months?|years?|quarters?|weeks?|days?|yesterday|today|last|past|since|until|before|after|earlier|later|date range|period|dates?)\b', text, re.I)
+    same_period = re.search(r'\b(?:same|unchanged|previous|existing)\s+(?:dates?|period|date range|time window|timeframe)\b', text, re.I)
+    if (not explicit and old.get('date_from') and old.get('date_to')
+            and (not temporal_change or same_period and not re.search(rf'\b(?:{_M}|\d{{4}}|last|past|since|until|before|after|earlier|later)\b', text, re.I))):
+        a, end = date.fromisoformat(old['date_from']), date.fromisoformat(old['date_to'])
+        if a >= end:
+            raise ValueError('Please confirm the requested date range.')
+        return {'date_from':a.isoformat(), 'date_to':end.isoformat()}
+    if explicit:
+        a,b=map(date.fromisoformat,explicit)
+        # Prefer original explicit complete interval over a lossy calendar year.
+    elif from_edit or to_edit:
+        if any(r and r.get('operation') not in {'set','clear'} for r in (from_edit,to_edit)):
+            raise ValueError('Please confirm the requested date range.')
+        if from_edit and to_edit and from_edit['operation']==to_edit['operation']=='clear': return None
+        a=(date.fromisoformat(from_edit['value']) if from_edit and from_edit['operation']=='set' else date.fromisoformat(old['date_from']) if not from_edit and old.get('date_from') else None)
+        b=(date.fromisoformat(to_edit['value']) if to_edit and to_edit['operation']=='set' else date.fromisoformat(old['date_to'])-timedelta(days=1) if not to_edit and old.get('date_to') else None)
+        if not a or not b: raise ValueError('Please confirm both dates for the requested sales period.')
+    elif any(k in edits for k in ('month','year','months')):
+        return None
+    elif any(decision.get(k) is not None for k in ('month','year','months')) and (
+        not old.get('date_from') or re.search(rf'\b(?:{_M}|\d{{4}}|months?|years?|quarters?|weeks?|days?)\b', question or '', re.I)):
+        return None
+    elif old.get('date_from') and old.get('date_to'):
+        a=date.fromisoformat(old['date_from']); b=date.fromisoformat(old['date_to'])-timedelta(days=1)
+    else:
+        return None
+    if a>b: raise ValueError('Please confirm the start and end dates in chronological order.')
+    return {'date_from':a.isoformat(),'date_to':(b+timedelta(days=1)).isoformat()}
+
+
+def exact_period_note(scope):
+    scope=scope or {}
+    if scope.get('date_from') and scope.get('date_to'):
+        end=date.fromisoformat(str(scope['date_to']))-timedelta(days=1)
+        return f'\n\nPeriod: **{scope["date_from"]} to {end.isoformat()} inclusive**. Older and later records are excluded.'
+    return ''
+
+
+def carry_task_scope(decision, state):
+    action=decision.get('requested_action'); prior=state.get('action')
+    return decision.get('task_relation')=='continue' and (action==prior or action in _SALES and prior in _SALES)
+
+
+def normalize_scope_slots(decision):
+    """Copy typed set/clear edits to the scalar adapter, never infer a preference is a cap."""
+    result=dict(decision)
+    if result.get('requested_action') not in _SALES | {'search'}:
+        return result
+    for item in decision.get('constraints') or []:
+        field, op, value=item.get('field'),item.get('operation'),item.get('value')
+        slot={'bedrooms':'beds','budget_aed':'budget_aed','months':'months','month':'month','year':'year','ready':'ready','property_type':'home_type','area':'place'}.get(field)
+        if not slot: continue
+        if op=='clear': result[slot]=None if slot!='ready' else False
+        elif op=='set' or field=='budget_aed' and op in {'lt','lte'}:
+            try:
+                if slot=='ready':
+                    if str(value).lower() not in {'true','false'}: raise ValueError('Invalid readiness flag')
+                    result[slot]=str(value).lower()=='true'
+                elif slot=='home_type': result[slot]=str(value).lower()
+                elif slot=='place':
+                    if not isinstance(value,str) or not value.strip(): raise ValueError('Missing place')
+                    result[slot]=value.strip()
+                else:
+                    n=Decimal(str(value));
+                    if not n.is_finite() or n!=n.to_integral_value(): raise ValueError('Invalid integer filter')
+                    if slot=='beds' and not 0<=n<=20: raise ValueError('Invalid bedroom count')
+                    if slot=='budget_aed' and n<=0: raise ValueError('Invalid budget')
+                    if slot=='month' and not 1<=n<=12: raise ValueError('Invalid calendar month')
+                    if slot=='months' and not 1<=n<=1200: raise ValueError('Invalid rolling period')
+                    if slot=='year' and not 1900<=n<=9998: raise ValueError('Invalid calendar year')
+                    result[slot]=int(n)
+            except (InvalidOperation,ValueError,TypeError,OverflowError): raise ValueError(f'Please confirm the {field} filter.')
+    if not result.get('place') and result.get('subject') not in {'named_project','shown_projects'}:
+        targets=list(dict.fromkeys(e['name'] for e in result.get('entities') or [] if e.get('kind')=='area' and e.get('role') in {'target','replace'} and isinstance(e.get('name'),str) and e['name'].strip()))
+        if len(targets)==1: result['place']=targets[0]
+    return result
+
+
+def candidate_cap_rows(rows, cap, exclusive=False):
+    """Only use the same displayed recorded-price measure to enforce a hard cap."""
+    out=[]
+    for row in rows:
+        try: price=Decimal(str(row.get('price')))
+        except (InvalidOperation,TypeError,ValueError): continue
+        if price.is_finite() and price>0 and (price<cap if exclusive else price<=cap): out.append(row)
+    return out
+
+
+def referenced_purchase_cap(question, memory):
+    """Resolve an explicitly referenced purchase-price cap from the last user turn.
+
+    Do not take a generated answer, a property median, or a random earlier amount
+    as the buyer's budget. If several values could be the reference, clarify.
+    """
+    if not re.search(r'\b(?:below|under|less than|up to|at most|within)\s+(?:that|the same|this|previous)\s+(?:price|amount|budget|cap)\b',question or '',re.I):
+        return False,None
+    prior=getattr(memory,'last_user_question',None) or ''
+    from app.answers.semantic_contract import _parse
+    # Preserve decimal points and thousands separators in source clauses.
+    chunks=re.split(r'[.!?;](?!\d)|,(?!\d)|\b(?:and|but|instead)\b',prior,flags=re.I)
+    values={_parse('purchase_price',c) for c in chunks}; values.discard(None)
+    values={v for v in values if v.is_finite() and v>0 and v==v.to_integral_value()}
+    return True,int(next(iter(values))) if len(values)==1 else None
+
+
+def covered_by_verified_quote(requirement, request):
+    """Match the verified request, allowing sentence-terminal punctuation only."""
+    def norm(value):
+        return ' '.join(str(value or '').casefold().split()).strip(' .!?;:।')
+    a,b=norm(requirement),norm(request)
+    return bool(a and b and f' {a} ' in f' {b} ')
+
+
+def comparison_names(question, decision, detected, registered_aliases):
+    """Retain exact mentioned catalog labels and grounded semantic targets.
+
+    Known registered-sale aliases are not necessarily present in the project
+    catalog's place list. Their existing mapping applies to sales only.
+    """
+    text = ' '.join(str(question or '').casefold().split())
+    def mentioned(name):
+        return isinstance(name,str) and bool(name.strip()) and bool(re.search(r'(?<!\w)'+re.escape(' '.join(name.casefold().split()))+r'(?!\w)',text))
+    names=list(detected or [])
+    for name in [decision.get('place'), *[item.get('name') for item in decision.get('entities') or [] if item.get('kind')=='area' and item.get('role') in {'target','replace'}], *registered_aliases]:
+        if mentioned(name) and name.casefold() not in {n.casefold() for n in names}:
+            names.append(name)
+    # A registered alias and its corresponding historical master are one cohort.
+    found={str(n).casefold() for n in names}
+    names=[n for n in names if not any(n.casefold()==master.casefold() and alias in found for alias,master in registered_aliases.items())]
+    return names
+
+
+def resolve_sales_comparison_area(name, resolve, registered_aliases):
+    registered=registered_aliases.get(str(name).casefold())
+    if registered:
+        # This is the existing explicit sales-cohort mapping, not fuzzy matching.
+        # Use the exact registered master in the same-filter sales query even
+        # when the marketing label has no matching project catalog entry.
+        return name, 'master'
+    return resolve(name)
+
+
+def comparison_date_decision(question, decision, state):
+    """Use the same exact-period contract for aggregate comparisons and charts."""
+    dates = date_scope(question, decision, state, carry=True)
+    if not dates:
+        return decision
+    result = dict(decision, year=None, month=None, months=None)
+    result['constraints'] = [item for item in decision.get('constraints') or []
+                             if item.get('field') not in {'year','month','months','from_date','to_date'}]
+    end = date.fromisoformat(dates['date_to']) - timedelta(days=1)
+    result['constraints'].extend([
+        {'field':'from_date','operation':'set','value':dates['date_from']},
+        {'field':'to_date','operation':'set','value':end.isoformat()},
+    ])
+    return result

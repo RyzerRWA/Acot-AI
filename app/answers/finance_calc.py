@@ -33,6 +33,14 @@ _PERCENT = r"(\d+(?:\.\d+)?)\s*%"
 _SCALE = {"m": 1_000_000, "million": 1_000_000, "k": 1_000, "thousand": 1_000}
 
 
+class VerifiedCalculation(str):
+    """A rendered result that has passed input and arithmetic validation."""
+
+
+class VerifiedYieldCheck(VerifiedCalculation):
+    """A quoted yield checked with its practical effect on required income."""
+
+
 def _amount(match, group=1):
     number = Decimal(match[group].replace(",", ""))
     return number * _SCALE.get((match[group + 1] or "").lower(), 1)
@@ -43,6 +51,9 @@ def _aed(value):
 
 
 def _operand_value(field, basis):
+    if field == "area_sqft":
+        match = re.fullmatch(r"(\d[\d,]*(?:\.\d+)?)\s*(?:chargeable\s+)?(?:sq\.?\s*ft\.?|square feet)", basis.strip(), re.I)
+        return Decimal(match[1].replace(",", "")) if match else None
     if field == "rate_pct":
         match = re.search(_PERCENT, basis)
         return Decimal(match[1]) if match else None
@@ -69,22 +80,39 @@ def verify_buyer_calculation(question, decision):
     required = {
         "equal_exit_cost": ("ready_price", "alternative_price", "ready_income", "alternative_income", "years"),
         "cash_vs_financed": ("purchase_price", "acquisition_fees", "principal", "annual_noi", "rate_pct"),
+        "service_charge_cap": ("annual_cap", "area_sqft"),
     }.get(decision.get("calculation"))
     if required is None:
         return None
     observed = {}
     for operand in decision.get("operands") or []:
         field, basis, value = (operand.get(key) for key in ("field", "basis", "value"))
-        if field not in required or field in observed or not basis or basis.casefold() not in question.casefold():
+        if field not in required or field in observed or not isinstance(basis, str) or not basis.strip() or basis.casefold() not in question.casefold():
             continue
+        if field == "annual_cap":
+            occurrences = list(re.finditer(re.escape(basis), question, re.I))
+            annual_basis = any(re.search(
+                r"\b(?:annual(?:ly)?|per year|a year|yearly)\b",
+                re.split(r"[!?;\n.]([^\d]|$)", question[match.end():match.end() + 32], maxsplit=1)[0] + " " + basis,
+                re.I,
+            ) for match in occurrences)
+            if not annual_basis:
+                continue
         parsed = _operand_value(field, basis)
         if parsed is not None and type(value) in {int, float} and math.isfinite(value) and parsed == Decimal(str(value)):
             observed[field] = parsed
     if set(observed) != set(required):
+        if calculation == "service_charge_cap":
+            return "What is your annual service-charge cap and the unit’s chargeable area in square feet?"
         independently_parsed = _direct_buyer_operands(question, decision["calculation"])
         if independently_parsed is None:
             return "I couldn’t verify all the inputs for that comparison. Please confirm the purchase prices, annual cash flows and any financing terms."
         observed = dict(zip(required, independently_parsed))
+    if calculation == "service_charge_cap":
+        annual, area = (observed[key] for key in required)
+        if area <= 0 or annual < 0:
+            return "Please confirm the annual service-charge cap and a positive chargeable area."
+        return _service_charge_cap(annual, area)
     a, b, c, d, e = (observed[key] for key in required)
     if decision["calculation"] == "equal_exit_cost":
         if min(a, b, e) <= 0:
@@ -93,7 +121,7 @@ def verify_buyer_calculation(question, decision):
         difference = alternative - ready
         comparison = ("Both options have the same net cost." if not difference else
                       f"The {'ready' if difference > 0 else 'alternative'} option is ahead by **{_aed(abs(difference))}**.")
-        return (f"Over {int(e)} years at equal exit prices, the ready option’s net cost is **{_aed(ready)}** "
+        return VerifiedCalculation(f"Over {int(e)} years at equal exit prices, the ready option’s net cost is **{_aed(ready)}** "
                 f"and the alternative’s is **{_aed(alternative)}**, after the stated net income. {comparison}")
 
     purchase, fees, loan, noi, rate = a, b, c, d, e
@@ -103,7 +131,7 @@ def verify_buyer_calculation(question, decision):
     interest = loan * rate / 100
     cash_yield, financed_yield = noi / cash, (noi - interest) / equity
     crossover = (noi - cash_yield * equity) / loan
-    return (
+    return VerifiedCalculation(
         f"Using the same fees for both options, the **all-cash yield is {cash_yield:.2%}**, "
         f"the **financed cash-on-cash yield is {financed_yield:.2%}**, and the "
         f"**break-even borrowing rate is {crossover:.2%}**.\n\n"
@@ -386,8 +414,14 @@ def _area_price_check(question, prior):
     return answer
 
 
-def _visa_cash_check(question):
+def visa_cash_check(question, *, full_request=False):
     if not re.search(r"\b(?:visa|residen(?:ce|cy))\b", question, re.I):
+        return None
+    downside = re.search(r"\b(?:downside|stress test|vacancy risk)\b", question, re.I)
+    if full_request and (not downside or re.search(
+        r"\b(?:find|list|show|recommend)\b[^.?!]{0,40}\b(?:properties|homes|units|apartments|projects)\b",
+        question, re.I,
+    )):
         return None
     cash_buy = re.search(r"\bbuy\s+for\s+" + _MONEY + r"\s+(?:in\s+)?cash\b", question, re.I)
     total = re.search(r"\b(?:have|with)\s+" + _MONEY + r"\s+total cash\b", question, re.I)
@@ -401,18 +435,22 @@ def _visa_cash_check(question):
     stage = (f"At a purchase price of {_aed(price)}, keep your {_aed(liquid)} cash reserve separate."
              if cash_buy else f"Keeping {_aed(liquid)} liquid leaves **{_aed(price)} before purchase fees**, "
              "so the cash purchase price must be lower once fees are included.")
-    return (
+    reply = (
         f"{stage}\n\n"
         "- **Golden Visa:** This purchase on its own falls below the AED 2 million qualifying property value."
         " Check any other qualifying holdings and your ownership documents with DLD."
         " [DLD investor Golden Visa](https://dubailand.gov.ae/en/eservices/request-for-golden-visa-investor/)\n"
-        "- **Taskeen:** DLD lists a separate two-year residence permit. Its published criteria allow an individual "
-        "owner to apply regardless of property value and list an AED 400,000 minimum share for a joint owner. "
-        "Confirm the current requirements and your title documents with DLD."
-        " [DLD Investor Residence Application](https://dubailand.gov.ae/en/eservices/request-for-investor-visa/)\n"
         "- **Rent:** Check the unit’s annual rent, expected vacancy, approved service charges and other owner costs. "
         "Compare annual net income with total acquisition cost, keeping the cash reserve available."
     )
+    if downside:
+        reply += (
+            "\n- **Downside check:** For example, with three empty months and a 10% cut to the quoted rent, "
+            "you would collect **67.5% of the quoted annual rent** (9 ÷ 12 × 90%). Subtract the full year’s "
+            "service charges, maintenance, and other owner costs. Check whether the cash left after fees still "
+            "covers your reserve and any shortfall. The exact AED result needs the unit’s rent and owner costs."
+        )
+    return reply
 
 
 _NET_YIELD_COST = re.compile(r"\b(?:costs?|purchase price(?: is| of)?)\s+" + _MONEY + r"\s+(?:plus|\+)\s+" + _MONEY + r"\s+fees\b", re.I)
@@ -488,17 +526,35 @@ def _occupancy_result(scenario):
     return f"Break-even occupancy is **{ratio:.2%}**. At full occupancy, annual cash flow is **{_aed(net)}**."
 
 
+def _service_charge_cap(annual, area):
+    # Round the quoted rate down so the annual bill stays under the cap.
+    rate = ((annual * 100) // area) / 100
+    from app.retrieval.evidence_capture import record_evidence
+
+    record_evidence("service_charge_calculation", {
+        "annual_cap": str(annual), "chargeable_sqft": str(area), "maximum_rate": str(rate),
+        "annual_bill": str(rate * area), "rate_increment": "0.01",
+    })
+    return VerifiedCalculation(
+        f"Your highest rate quoted to two decimals is **{_aed(rate)} per sq ft per year**. "
+        f"Divide {_aed(annual)} by {area:,} sq ft and round down to stay within the budget. "
+        f"At that rate the annual charge is about {_aed(rate * area)}.\n\n"
+        "Check the approved rate for the exact building and billing year in the Dubai Land Department "
+        "Service Charge Index. Confirm the chargeable area on the statement, multiply it by the "
+        "approved rate and check for separately billed items."
+    )
+
+
 def _nominal_scenario(question):
-    if re.search(r"\bservice charges?\b", question, re.I) and re.search(r"\bmaximum\b", question, re.I):
+    if re.search(r"\bservice[ -]charges?\b", question, re.I):
         size = re.search(r"\b(\d[\d,]*(?:\.\d+)?)\s*(?:sq\.?\s*ft|square feet)\b", question, re.I)
-        fee = re.search(r"\b(?:afford|budget(?: is| of)?)\s+" + _MONEY + r"\s+(?:a|per) year\b", question, re.I)
+        fee = re.search(
+            r"\b(?:afford|(?:budget|cap)(?:\s+(?:is|of))?)\s+" + _MONEY
+            + r"\s+(?:(?:a|per) year|annual(?:ly)?)\b",
+            question, re.I,
+        )
         if size and fee and (area := Decimal(size[1].replace(",", ""))) > 0:
-            annual = _amount(fee)
-            return (
-                f"Your maximum is **{_aed(annual / area)} per sq ft per year** "
-                f"({_aed(annual)} ÷ {area:,} sq ft). Check the approved rate for the building and budget year in "
-                "the Dubai Land Department Service Charge Index. Apply it to the unit’s titled chargeable area."
-            )
+            return _service_charge_cap(_amount(fee), area)
     if (re.search(r"\b(?:eur|euros?)\b", question, re.I) and re.search(r"\bAED\s+(?:income|rent)\b", question, re.I)
             and re.search(r"\b(?:increase|rises?|higher)\b.*\b(?:lower|falls?|decrease)\b", question, re.I | re.S)):
         return (
@@ -540,6 +596,30 @@ def _nominal_scenario(question):
     return None
 
 
+def _check_stated_noi_yield(question):
+    """Check a quoted yield claim only with an explicitly stated NOI and price base."""
+    if not re.search(r"\b(?:check|recheck|verify|correct|recalculate)\b", question, re.I):
+        return None
+    matches = list(re.finditer(
+        rf"{_MONEY}\s+(?:annual\s+)?(?:NOI|net operating income)\s+(?:on|against|over)\s+"
+        rf"{_MONEY}\s*(?:purchase price\s*)?(?:is|equals|gives|yields)\s+{_PERCENT}", question, re.I,
+    ))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    income, price, claim = _amount(match), _amount(match, 3), Decimal(match[5])
+    if price <= 0:
+        return None
+    annual_yield = 100 * income / price
+    implied_income = price * claim / 100
+    result = f"**The net yield is {annual_yield:.2f}%** on the stated price. {_aed(income)} ÷ {_aed(price)} × 100 gives {annual_yield:.2f}%."
+    if abs(annual_yield - claim) >= Decimal("0.005"):
+        direction = "lower" if annual_yield < claim else "higher"
+        result += (f" That is **{abs(annual_yield - claim):.2f} percentage points {direction}** than the quoted "
+                   f"{claim:g}%. At that price, {claim:g}% would require {_aed(implied_income)} in annual NOI.")
+    return VerifiedYieldCheck(result)
+
+
 def verified_finance_answer(question, memory):
     """Calculate supported buyer-supplied scenarios before the language model."""
     if re.search(r"\b(?:break[- ]even|crossover)\b", question, re.I) and _direct_buyer_operands(question, "cash_vs_financed"):
@@ -553,10 +633,10 @@ def verified_finance_answer(question, memory):
         recent_questions.insert(0, last_question)
     prior = recent_questions[0] if recent_questions else ""
     return (
-        _return_scenario(question, prior, memory) or _nominal_scenario(question)
+        _check_stated_noi_yield(question) or _return_scenario(question, prior, memory) or _nominal_scenario(question)
         or _amortization(question, prior) or _purchase_cash(question, recent_questions) or _ready_vs_offplan(question)
         or _delay_cash(question, prior) or _portfolio_yield(question, prior) or _area_price_check(question, prior)
-        or _visa_cash_check(question)
+        or visa_cash_check(question)
     )
 
 

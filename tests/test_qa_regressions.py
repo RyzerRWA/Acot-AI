@@ -261,21 +261,27 @@ def test_registration_request_keeps_the_full_name_and_followup():
 
 def test_unit_market_comparison_uses_matched_bedrooms_and_period(monkeypatch):
     from app.database import postgres
+    from app.retrieval import propai_catalog
 
+    calls = []
     def fetch(sql, params):
-        assert params[2] == params[5] == 1
-        assert "last_sale_date < instance_date" in sql
-        assert "current_date - interval '12 months' and current_date" in sql
-        return [{"sales": 42, "leases": 80, "median_rent": 90_000}]
+        calls.append(sql)
+        assert params[:3] == (["DUBAI MARINA", "JUMEIRAH LAKES TOWERS"], ["master", "master"], 1)
+        assert "s.last_sale_date < s.instance_date" in sql
+        assert "s.instance_date >= i.date_from" in sql and "r.contract_start_date >= i.date_from" in sql
+        assert params[6] == 12
+        return [{"sales": 42, "leases": 80, "median_rent": 90_000}] * 2
 
     monkeypatch.setattr(postgres, "fetch", fetch)
+    monkeypatch.setattr(propai_catalog, "exact_catalog_area", lambda label: (label, "master"))
     answer = run._compare_unit_markets(
         "Two one-beds cost the same in Dubai Marina and JLT. Compare resale liquidity and rental demand, and explain the unit noise checks.",
         ("Dubai Marina", "Jumeirah Lakes Towers"),
     )
+    assert len(calls) == 1
     assert "Dubai Marina | 42 | 80 | AED 90,000" in answer
     assert "Jumeirah Lakes Towers | 42 | 80 | AED 90,000" in answer
-    assert "time to sell" in answer and "visit the exact unit" in answer
+    assert "time to sell" in answer and "visit the exact unit" in answer.casefold()
 
 
 def test_school_constrained_recommendation_preserves_ready_and_all_in():

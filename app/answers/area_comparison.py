@@ -56,12 +56,15 @@ def _resolve(text: str) -> str | None:
     text = re.sub(r"^the\s+", "", text, flags=re.I)
     text = re.sub(r"\s+(?:area|community|neighbourhood|neighborhood)$", "", text, flags=re.I)
     known = _known_areas()
+    from app.retrieval.propai_catalog import canonical_area_name
+
     for candidate in (text, re.sub(r",?\s*dubai$", "", text, flags=re.I)):
         key = candidate.lower().strip()
         if not key or len(key) > 60:
             continue
         alias = ALIASES.get(key)
-        for name in (_PLAIN_NAMES.get(key), alias.lower() if alias else None, key, f"dubai {key}"):
+        for name in (canonical_area_name(key).casefold(), _PLAIN_NAMES.get(key),
+                     alias.lower() if alias else None, key, f"dubai {key}"):
             if name and name in known:
                 return known[name]
     # Speech-to-text slips: "business way" for Business Bay. Only near-identical names count.
@@ -177,6 +180,54 @@ def market_signals(official: str) -> dict | None:
         "gross_yield_pct": round(100 * rent / price, 1) if rent and price else None,
         "growth_3y_pct": growth,
         "growth_years": (year - 3, year) if growth is not None else None,
+    }
+
+
+def appreciation_evidence(place: str) -> dict:
+    """Compare the same completed-apartment price measure over two equal windows."""
+    from app.retrieval.propai_catalog import exact_catalog_area
+
+    cohort = exact_catalog_area(place)
+    if not cohort:
+        return {"area": place, "lookup": "unresolved"}
+    label, level = cohort
+    column = {"master": "master_project_prop_ai", "area": "area_name_prop_ai"}.get(level)
+    if column is None:
+        return {"area": place, "lookup": "unresolved"}
+    rows = fetch(
+        f"""
+        with sample as (
+            select instance_date, price_per_sqft,
+                   instance_date >= current_date - interval '12 months' as recent
+            from public.propai_sales
+            where upper(btrim({column})) = upper(%s) and {CLEAN_SALE}
+              and property_sub_type_en = 'Flat' and development_status = 'Existing'
+              and price_per_sqft > 0
+              and instance_date between current_date - interval '24 months' and current_date
+        )
+        select
+            count(*) filter (where recent) as recent_sales,
+            count(*) filter (where not recent) as previous_sales,
+            percentile_cont(0.5) within group (order by price_per_sqft) filter (where recent) as recent_median,
+            percentile_cont(0.5) within group (order by price_per_sqft) filter (where not recent) as previous_median,
+            max(instance_date)::date as latest_sale,
+            current_date::date as window_end
+        from sample
+        """,
+        (label,),
+    )
+    row = rows[0] if rows else {}
+    current, previous = row.get("recent_median"), row.get("previous_median")
+    current_count, previous_count = (row.get(key) or 0 for key in ("recent_sales", "previous_sales"))
+    enough = min(current_count, previous_count) >= 30 and current and previous
+    return {
+        "area": place, "catalog_label": label, "location_level": level, "lookup": "completed",
+        "measure": "median AED per sq ft for recorded completed-apartment sales",
+        "windows": "trailing 12 months versus the preceding 12 months", "window_end": row.get("window_end"),
+        "recent_sales": current_count, "previous_sales": previous_count, "latest_sale": row.get("latest_sale"),
+        "recent_psf": round(current) if current and current_count >= 30 else None,
+        "previous_psf": round(previous) if previous and previous_count >= 30 else None,
+        "change_pct": round(100 * (current / previous - 1), 1) if enough else None,
     }
 
 
