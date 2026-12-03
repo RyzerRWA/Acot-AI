@@ -6,13 +6,16 @@ Phase 1: create / update / read. Follow-up routing builds on this later.
 from __future__ import annotations
 
 from typing import Any
+from copy import deepcopy
 
 
 ACTIONS = frozenset({
     "search",
     "project_count",
     "sales_count",
+    "sales_stat",
     "sales_list",
+    "area_comparison",
     "developer_inventory",
     "availability",
     "affordability",
@@ -59,6 +62,10 @@ def empty_dialogue_state() -> dict[str, Any]:
         "place": None,
         "catalog_place_level": None,
         "beds": None,
+        "preferred_beds": None,
+        "search_preferences": {},
+        "search_budget_operator": None,
+        "search_property_type": None,
         "budget_aed": None,
         "strict_budget": False,
         "inventory": None,
@@ -76,6 +83,9 @@ def empty_dialogue_state() -> dict[str, Any]:
         "last_result": None,
         "sales_scope": None,
         "sales_window": None,
+        "sale_property_type": None,
+        "displayed_sales": None,
+        "analysis_context": None,
         "source_question": None,
         # Family-areas ranking flags (kids / avoid_towers / villas).
         "focus": None,
@@ -120,6 +130,25 @@ def normalize_dialogue_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     if base["place"] and level in {"master", "area"}:
         base["catalog_place_level"] = level
     base["beds"] = _clean_int(raw.get("beds"))
+    if raw.get("sale_property_type") in {"apartment", "villa", "townhouse"}:
+        base["sale_property_type"] = raw["sale_property_type"]
+    if isinstance(raw.get("displayed_sales"), dict):
+        base["displayed_sales"] = dict(raw["displayed_sales"])
+    if base["action"] == "area_comparison" and isinstance(raw.get("analysis_context"), dict):
+        base["analysis_context"] = deepcopy(raw["analysis_context"])
+    preferred_beds = _clean_int(raw.get("preferred_beds"))
+    if preferred_beds is not None and 0 <= preferred_beds <= 20:
+        base["preferred_beds"] = preferred_beds
+    preferences = raw.get("search_preferences")
+    if isinstance(preferences, dict):
+        base["search_preferences"] = {key: value for key, value in preferences.items()
+                                      if key in {"budget_aed", "ready", "property_type", "developer"}
+                                      and isinstance(value, str) and 0 < len(value) <= 120}
+    if base["action"] == "search":
+        if raw.get("search_budget_operator") in {"lt", "lte"}:
+            base["search_budget_operator"] = raw["search_budget_operator"]
+        if raw.get("search_property_type") in {"apartment", "villa", "townhouse"}:
+            base["search_property_type"] = raw["search_property_type"]
     base["budget_aed"] = _clean_int(raw.get("budget_aed"))
     base["strict_budget"] = bool(raw.get("strict_budget"))
     for key in ("inventory", "availability", "affordability", "cohort"):
@@ -148,7 +177,7 @@ def normalize_dialogue_state(raw: dict[str, Any] | None) -> dict[str, Any]:
         base["sales_window"] = {key: _clean_int(window[key]) for key in ("months", "year", "month") if window.get(key) is not None}
     if isinstance(scope, dict):
         base["sales_scope"] = {key: scope[key] for key in (
-            "date_from", "date_to", "apartments", "status", "metric",
+            "date_from", "date_to", "apartments", "status", "metric", "repeat_sales",
         ) if key in scope}
     base["source_question"] = _clean_text(raw.get("source_question"))
     focus = raw.get("focus")
@@ -183,9 +212,21 @@ def patch_dialogue_state(
     for key, value in updates.items():
         if key not in state:
             continue
+        # Optional preferences are independent of mandatory search filters.
+        # Handle them before the None guard so explicit clearing works.
+        if key in {"search_budget_operator", "search_property_type"}:
+            state[key] = value
+            continue
+        if key == "preferred_beds":
+            state[key] = _clean_int(value)
+            continue
+        if key == "search_preferences":
+            state[key] = dict(value) if isinstance(value, dict) else {}
+            continue
         if value is None and key not in {
             "ready_only", "prefer_cheaper", "exclude_names", "offset", "limit",
             "last_result", "focus", "sales_scope", "sales_window", "inventory", "availability", "affordability", "cohort",
+            "sale_property_type", "displayed_sales", "analysis_context",
         }:
             # Explicit clear only when caller passes empty string for text slots.
             continue
@@ -214,10 +255,13 @@ def patch_dialogue_state(
                     if str(name or "").strip()
                 ][:40]
             continue
+        if key == "analysis_context":
+            state[key] = deepcopy(value) if isinstance(value, dict) else None
+            continue
         if key == "last_result":
             state["last_result"] = dict(value) if isinstance(value, dict) else None
             continue
-        if key in {"sales_scope", "sales_window", "inventory", "availability", "affordability", "cohort"}:
+        if key in {"sales_scope", "sales_window", "inventory", "availability", "affordability", "cohort", "displayed_sales"}:
             state[key] = dict(value) if isinstance(value, dict) else None
             continue
         if key in {"ready_only", "prefer_cheaper", "strict_budget"}:
@@ -245,7 +289,7 @@ def patch_dialogue_state(
             text = _clean_text(value)
             state["kind"] = text if text in RECOMMEND_KINDS else state["kind"]
             continue
-        if key in {"place", "catalog_place_level", "source_question"}:
+        if key in {"place", "catalog_place_level", "source_question", "sale_property_type"}:
             state[key] = _clean_text(value)
     return normalize_dialogue_state(state)
 
@@ -297,6 +341,12 @@ def sale_filters_from_state(state: dict[str, Any] | None) -> dict[str, Any] | No
         "source_question": current.get("source_question"),
         "action": current.get("action"),
         "limit": current.get("limit"),
+        "catalog_place_level": current.get("catalog_place_level"),
+        "sales_window": current.get("sales_window"),
+        "sales_scope": current.get("sales_scope"),
+        "sale_property_type": current.get("sale_property_type"),
+        "budget_aed": current.get("budget_aed"),
+        "strict_budget": current.get("strict_budget"),
     }
     if isinstance(current.get("last_result"), dict) and current["last_result"].get("count") is not None:
         out["count"] = current["last_result"]["count"]

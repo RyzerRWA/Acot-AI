@@ -29,7 +29,7 @@ def test_written_and_spoken_replies_filter_internal_words(monkeypatch):
     async def generate(**kwargs):
         return "I take from this dataset. Annual rent is AED 55,000. See the Prop AI records."
 
-    async def prepare(question, components):
+    async def prepare(question, components, *, semantic_decision=None, input_question=None):
         return run._ensure_prepared_turn({
             "question": question, "use_fast": False, "context": "", "question_type": "general",
             "companion_suffix": "The database has no additional figures.",

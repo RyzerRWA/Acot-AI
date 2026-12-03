@@ -2234,27 +2234,30 @@ def _unique_field(projects, key):
 
 def _price_range_clause(projects):
     prices = []
+    bases = set()
     for project in projects:
         text = _format_aed(project.get("price"))
         if not text:
             continue
         prices.append(float(text.replace("AED", "").replace(",", "").strip()))
+        bases.add(str(project.get("price_kind")).lower() if _recent_sale_row(project) else "starting")
 
-    if not prices:
+    if not prices or len(bases) != 1:
         return ""
 
     low = _format_aed(min(prices))
     high = _format_aed(max(prices))
     if not low or not high:
         return ""
-    recent = any(_recent_sale_row(project) for project in projects)
+    basis = {
+        "recent_sale": "project-level recorded median",
+        "latest_sale": "latest recorded sale price",
+        "starting": "starting price",
+    }[bases.pop()]
+    coverage = f" for {len(prices)} of the {len(projects)} projects" if len(prices) < len(projects) else ""
     if low == high:
-        if recent:
-            return f", with a median recorded sale of {low}"
-        return f", with a starting price of {low}"
-    if recent:
-        return f", with median recorded sale prices from {low} to {high}"
-    return f", with starting prices from {low} to {high}"
+        return f", with a {basis} of {low}{coverage}"
+    return f", with {basis}s from {low} to {high}{coverage}"
 
 
 def _browse_intro(projects, ambiguous_label=None):

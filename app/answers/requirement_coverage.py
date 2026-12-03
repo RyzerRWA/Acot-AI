@@ -38,8 +38,20 @@ _ALL_IN = re.compile(r"\ball[- ]in\b|including (?:closing |acquisition )?fees", 
 _SOLD = re.compile(r"\b(?:recorded|registered|completed)\s+(?:home |unit )?(?:sales|transactions|resales)\b", re.I)
 _LEASE = re.compile(r"\b(?:registered|signed|recorded)\s+(?:rental )?(?:contracts|leases|rents)\b", re.I)
 _DATE_REQUEST = re.compile(r"\b(?:dates?|dated|when|date each|period|start/end date)\b", re.I)
+_RECORD_SOURCE_REQUEST = re.compile(
+    r"(?:(?:with|give|include|cite|show) )?(?:(?:the|its) )?(?:date and )?source"
+    r"(?: and (?:its |the )?(?:date|transaction (?:id|number)))?"
+)
 _CALC_REQUEST = re.compile(r"^(?:what\b|how much\b|calculat\w*\b|comput\w*\b|(?:give|show|estimate|work out)\b|"
                            r"(?:the )?(?:net yield|gross yield|return|interest rate|monthly payment|price for|median|average)\b)", re.I)
+_CARD_COMPARISON = re.compile(
+    r"(?:compare (?:them|(?:(?:all|both|these|those) )?(?:the )?"
+    r"(?:shown |displayed )?(?:projects|properties|options|cards)|all|both)"
+    r"|side by side(?: comparison)?)"
+)
+_CARD_PICK = re.compile(
+    r"(?:tell me |show me )?which(?: one| option| project| property)? is (?:the )?best"
+)
 
 
 class Status(str, Enum):
@@ -103,6 +115,22 @@ def _numbers(resources):
 
 def _structured_status(kind, quote, answer, prepared):
     summary = prepared.get("structured_summary") or {}
+    if kind == "source" and _RECORD_SOURCE_REQUEST.fullmatch(_normalize(quote)):
+        freshness = summary.get("data_freshness") or {}
+        record = freshness.get("sale") or {}
+        source = freshness.get("source")
+        transaction_id = record.get("transaction_id")
+        sale_date = freshness.get("latest_sale_date")
+        if (source and transaction_id and sale_date and _normalize(source) in _normalize(answer)
+                and str(transaction_id) in answer and str(sale_date) in answer):
+            return Status.VERIFIED, "The reply names the recorded source and supplies the dated transaction ID."
+    comparison = prepared.get("shown_comparison") or {}
+    if summary.get("comparison") and comparison.get("compared_count", 0) >= 2:
+        request = _normalize(quote)
+        if kind == "comparison" and _CARD_COMPARISON.fullmatch(request):
+            return Status.VERIFIED, "The reply compares the displayed property cards side by side."
+        if kind in {"comparison", "clarification"} and comparison.get("has_recommendation") and _CARD_PICK.fullmatch(request):
+            return Status.VERIFIED, "The reply identifies the leading option or a tie."
     sales = summary.get("transactions") or []
     leases = summary.get("listings") or []
     # Project and advertised prices can have a different basis. Only structured recorded sales

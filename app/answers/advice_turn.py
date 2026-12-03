@@ -372,13 +372,7 @@ def verified_guidance(question: str) -> str | None:
     if (re.search(r"\b(?:active (?:tenancy|lease)|tenanted|current tenant)\b", text, re.I)
             and re.search(r"\b(?:move[- ]in|move in|possession)\b", text, re.I)):
         timing = re.search(r"\b(?:occupy|move[- ]in|take possession) (?:within|in) (\d{1,3}) days\b", text, re.I)
-        deadline = f" Confirm that they can give vacant possession within {timing[1]} days." if timing else ""
-        return (
-            "Completion and vacant possession are separate. Confirm the unit’s tenancy and possession date before relying on a move-in promise. "
-            "Ask for the tenancy agreement and registration, the signed move-out agreement or relevant notice, "
-            "and written confirmation of when keys and vacant possession will be handed over. "
-            f"Make the purchase conditional on the possession terms you need.{deadline}"
-        )
+        return possession_verification(f"within {timing[1]} days" if timing else None)
     if (re.search(r"\b(?:dated next month|next month['’]s|next calendar month)\b", text, re.I)
             and re.search(r"\b(?:sale|transaction)\b", text, re.I)
             and re.search(r"\b(?:as (?:a )?closed|as if|as completed)\b", text, re.I)):
@@ -567,7 +561,66 @@ def live_vacancy_answer(question: str, memory=None) -> str | None:
     )
 
 
-def school_access_note(question: str) -> str | None:
+def possession_verification(timing: str | None = None) -> str:
+    deadline = f" Your stated deadline is **{timing}**." if timing else ""
+    return (
+        "A completed home can still be occupied by a tenant. Confirm when you can take vacant possession before "
+        "relying on a move-in date." + deadline + "\n\n"
+        "- Check the tenancy agreement and its registration, including the expiry and renewal dates.\n"
+        "- Ask for the signed move-out agreement or relevant notice and proof of when it was served.\n"
+        "- Get the vacant-possession date and key handover in writing. Check what happens under the sale agreement "
+        "if the tenant has not moved out by then."
+    )
+
+
+def rental_before_handover(handover_year: int | None = None) -> str:
+    handover = (f"If handover is in {handover_year}, plan for **no ordinary tenant rent from that unit until it is ready to lease**. "
+                if handover_year else "")
+    return (
+        "An unfinished property cannot provide ordinary tenant rent before it is completed and handed over. "
+        + handover +
+        "If you need rental income sooner, look for a **completed home that can be leased by your income start date**.\n\n"
+        "- For a vacant home, verify when a tenant can move in and budget for possible vacancy before the first rent payment.\n"
+        "- For a tenanted home, check the registered lease, payment dates and which rent transfers to you at completion.\n"
+        "- If you prefer the off-plan purchase, plan for no ordinary rental income until handover and leasing."
+    )
+
+
+def commute_verification(question: str, timing: str | None) -> str:
+    stated_limit = (f" Use your stated limit of **{timing.strip()}**."
+                    if timing and len(timing) <= 50 and timing.casefold() in question.casefold() else "")
+    return (
+        "I can’t verify a neighbourhood that meets both rush-hour drives from the information available. "
+        "Start with residential addresses in the overlap of the two peak-hour drive-time maps, if there is one."
+        + stated_limit + "\n\n"
+        "- Map from each exact home entrance to each workplace entrance at your actual weekday departure time. "
+        "Include parking, access roads and the walk to the office.\n"
+        "- Test both drives on several workdays. Keep an address only if both door-to-door journeys consistently "
+        "come in under your limit. If the maps have no overlap, decide which commute can be longer before viewing homes."
+    )
+
+
+def school_access_note(question: str, *, admission_check=False) -> str | None:
+    if admission_check:
+        from app.answers.intent_route import extract_place, parse_bedrooms, parse_budget_aed
+        from app.answers.query_rewrite import has_exclusive_price_cap
+
+        place, bedrooms, budget = extract_place(question), parse_bedrooms(question), parse_budget_aed(question)
+        year = re.search(r"\b(?:year|grade)\s+\d{1,2}\b", question, re.I)
+        ceiling = "under" if has_exclusive_price_cap(question) else "up to"
+        scope = ", ".join(value for value in (
+            place, ("studio" if bedrooms[0] == 0 else f"{bedrooms[0]} bedrooms") if len(bedrooms) == 1 else None,
+            f"{ceiling} AED {budget:,}" if budget else None,
+        ) if value)
+        return (
+            "Confirm the exact school campus, intake date and whether a seat is available "
+            + (f"for **{year[0].title()}**" if year else "for your child’s year group")
+            + ". Ask the school about admission requirements and waiting lists.\n\n"
+            "Walk from the candidate building entrance to the school gate at drop-off time. Check the walking "
+            "time, continuous footpaths, crossings and gated access.\n\n"
+            + (f"For the property shortlist, I’d keep **{scope}**. " if scope else "")
+            + "I haven’t verified a current unit that meets the property and school requirements."
+        )
     if (re.search(r"\brecommend\w*\b", question, re.I) and re.search(r"\bschools?\b", question, re.I)
             and re.search(r"\b(?:verify|check)\b", question, re.I)):
         return (

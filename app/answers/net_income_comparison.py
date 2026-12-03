@@ -6,6 +6,7 @@ import re
 from app.answers.area_comparison import parse_area_comparison
 from app.answers.intent_route import parse_bedrooms, parse_budget_aed
 from app.database.postgres import CLEAN_SALE, fetch
+from app.retrieval.evidence_capture import record_evidence
 from app.retrieval.place_lock import sales_place_sql
 
 
@@ -123,20 +124,20 @@ def _comparison_answer(areas: tuple[str, str], beds: int, budget: int, low: int,
     return "\n".join(lines)
 
 
-def answer_net_income_comparison(question: str, memory=None) -> str | None:
+def answer_net_income_comparison(question: str, memory=None, *, areas=None) -> str | None:
     """Handle comparisons with a declared budget and a single apartment size."""
     scope = question
-    followup = bool(_RUNNING_COSTS.search(question) and _RANKING_CHANGE.search(question)
+    followup = bool(areas is None and _RUNNING_COSTS.search(question) and _RANKING_CHANGE.search(question)
                     and not parse_area_comparison(question))
     if followup:
         scope = getattr(memory, "last_user_question", None) or ""
-    if not (_NET_INCOME.search(scope) or (_RUNNING_COSTS.search(scope) and _RENT.search(scope))):
+    if areas is None and not (_NET_INCOME.search(scope) or (_RUNNING_COSTS.search(scope) and _RENT.search(scope))):
         return None
     beds = parse_bedrooms(scope)
     budget = parse_budget_aed(scope)
     if len(beds) != 1 or budget is None:
         return None
-    areas = parse_area_comparison(scope)
+    areas = areas or parse_area_comparison(scope)
     if areas is None:
         return None
     areas = tuple(area.title() if area.isupper() and len(area) > 4 else area for area in areas)
@@ -148,6 +149,14 @@ def answer_net_income_comparison(question: str, memory=None) -> str | None:
     except Exception:
         _LOG.warning("Net income comparison data was unavailable", exc_info=True)
         return "I couldn’t load the matching sales and rent records for this comparison. Please try again."
+    record_evidence("net_income_comparison", {
+        "bedrooms": beds[0], "price_low": low, "price_high": high, "months": 12,
+        "sale_scope": "recorded sales of existing apartments",
+        "lease_scope": "registered annual leases joined to sales by project key and bedroom count",
+        "rent_statistic": "median of each matched project's median annual rent; each project has equal weight",
+        "net_income_verified": False,
+        "rows": [{"area": area, **row} for area, row in zip(areas, evidence)],
+    })
     if followup:
         return (
             f"For the {_aed(budget)} comparison between **{areas[0]}** and **{areas[1]}**, "
