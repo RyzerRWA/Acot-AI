@@ -112,8 +112,41 @@ def _attach_brochures(projects: list[dict]) -> None:
 
 def _attach_photos(projects: list[dict]) -> None:
     """Use the copied JPEGs. The links stored on the project row expire after one hour."""
-    keys = [str(project["id"]) for project in projects if project.get("id")]
+    agent_ids = [
+        str(project["id"])[len("agent_project_"):]
+        for project in projects
+        if str(project.get("id") or "").startswith("agent_project_")
+    ]
+    if agent_ids:
+        try:
+            agent_rows = fetch(
+                """
+                select listing_id::text as listing_id, url
+                from acot.agent_listing_files
+                where listing_id = any(%s::uuid[]) and kind = 'photo' and url is not null
+                order by listing_id, position, created_at
+                """,
+                (agent_ids,),
+            )
+            by_agent: dict[str, list[str]] = {}
+            for row in agent_rows:
+                photos = by_agent.setdefault(f"agent_project_{row['listing_id']}", [])
+                if len(photos) < 8:
+                    photos.append(str(row["url"]))
+            for project in projects:
+                stored = by_agent.get(str(project.get("id")))
+                if stored:
+                    project["photos"] = stored
+        except Exception:
+            pass
+
+    keys = [
+        str(project["id"])
+        for project in projects
+        if project.get("id") and not str(project["id"]).startswith("agent_project_")
+    ]
     if not keys:
+        _fallback_photos(projects)
         return
     try:
         rows = fetch(
@@ -533,10 +566,18 @@ def _agent_id(key: str) -> str:
 _AGENT_IDS: dict[str, str] | None = None
 
 
-def _id_index() -> dict[str, str]:
+def _id_index(refresh: bool = False) -> dict[str, str]:
     global _AGENT_IDS
-    if _AGENT_IDS is None:
-        rows = fetch("select key from propai_projects where coalesce(key, '') <> ''")
+    if _AGENT_IDS is None or refresh:
+        rows = fetch(
+            """
+            select key from propai_projects where coalesce(key, '') <> ''
+            union all
+            select 'agent_project_' || id::text as key
+            from acot.agent_listings
+            where status = 'live' and coalesce(details->>'projectName', '') <> ''
+            """
+        )
         _AGENT_IDS = {_agent_id(row["key"]): row["key"] for row in rows}
     return _AGENT_IDS
 
@@ -889,6 +930,38 @@ def browse_projects_near_budget(
     }
 
 
+_UNIFIED_CATALOG_FROM = """(
+                select key, location_key, name, developer, developer_group, area, master_project,
+                       offplan_status, status_group, development_status, end_date, description,
+                       null::numeric as agent_price_from,
+                       null::int as agent_bed_min,
+                       null::int as agent_bed_max,
+                       null::text as agent_handover
+                from propai_projects
+                union all
+                select
+                  'agent_project_' || l.id::text as key,
+                  null::text as location_key,
+                  l.details->>'projectName' as name,
+                  l.details->>'developerName' as developer,
+                  l.details->>'developerName' as developer_group,
+                  l.details->>'community' as area,
+                  l.details->>'community' as master_project,
+                  case when l.details->>'status' = 'off_plan' then 'On Sale' else 'Ready' end as offplan_status,
+                  case when l.details->>'status' = 'ready' then 'Completed' else 'Under construction' end as status_group,
+                  case when l.details->>'status' = 'ready' then 'COMPLETED' else 'UNDER_CONSTRUCTION' end as development_status,
+                  null::timestamp as end_date,
+                  l.details->>'description' as description,
+                  (select min((u->>'priceFrom')::numeric) from jsonb_array_elements(coalesce(l.details->'unitTypes', '[]'::jsonb)) u where (u->>'priceFrom') ~ '^[0-9]+$') as agent_price_from,
+                  (select min(case u->>'type' when 'studio' then 0 when '1br' then 1 when '2br' then 2 when '3br' then 3 when '4br' then 4 when '5br' then 5 end) from jsonb_array_elements(coalesce(l.details->'unitTypes', '[]'::jsonb)) u) as agent_bed_min,
+                  (select max(case u->>'type' when 'studio' then 0 when '1br' then 1 when '2br' then 2 when '3br' then 3 when '4br' then 4 when '5br' then 5 end) from jsonb_array_elements(coalesce(l.details->'unitTypes', '[]'::jsonb)) u) as agent_bed_max,
+                  l.details->>'handover' as agent_handover
+                from acot.agent_listings l
+                where l.status = 'live'
+                  and coalesce(l.details->>'projectName', '') <> ''
+            ) propai_projects"""
+
+
 def agent_projects(
     filters: dict,
     limit: int = 8,
@@ -1013,16 +1086,18 @@ def agent_projects(
             ranked = "band_price asc nulls last, name"
     rows = fetch(
         f"""
-        select key, location_key, name, developer, area, master_project, offplan_status, end_date, description
+        select key, location_key, name, developer, area, master_project, offplan_status, end_date, description,
+               agent_price_from, agent_bed_min, agent_bed_max, agent_handover
         from (
             select distinct on (upper(name))
                    key, location_key, name, developer, area, master_project, offplan_status, end_date,
-                   left(description, 400) as description{band_select}
-            from propai_projects
+                   left(description, 400) as description,
+                   agent_price_from, agent_bed_min, agent_bed_max, agent_handover{band_select}
+            from {_UNIFIED_CATALOG_FROM}
             {band_join}
             where {where}
             order by upper(name),
-                     (exists (select 1 from propai_project_images i where i.project_key = propai_projects.key)) desc,
+                     (key like 'agent_project_%%' or exists (select 1 from propai_project_images i where i.project_key = propai_projects.key)) desc,
                      (developer is not null) desc, name
         ) unique_projects
         order by {ranked}
@@ -1037,18 +1112,20 @@ def agent_projects(
         total = len(rows)
     elif band_join:
         count = fetch(
-            f"select count(distinct upper(name))::int as n from propai_projects {band_join} where {where}",
+            f"select count(distinct upper(name))::int as n from {_UNIFIED_CATALOG_FROM} {band_join} where {where}",
             tuple([*band_params, *params]),
         )
         total = count[0]["n"] if count else len(rows)
     else:
         count = fetch(
-            f"select count(distinct upper(name))::int as n from propai_projects where {where}",
+            f"select count(distinct upper(name))::int as n from {_UNIFIED_CATALOG_FROM} where {where}",
             tuple(params),
         )
         total = count[0]["n"] if count else len(rows)
     projects = []
     for row in rows:
+        agent_price = row.get("agent_price_from")
+        asking_price = int(round(float(agent_price))) if agent_price is not None else None
         projects.append({
             "id": row["key"],
             "name": row.get("name"),
@@ -1056,16 +1133,16 @@ def agent_projects(
             "community": row.get("master_project") or row.get("area"),
             "sub_community": row.get("area"),
             "city": "Dubai",
-            "price": None,
-            "price_kind": None,
-            "bedroom_min": None,
-            "bedroom_max": None,
+            "price": asking_price,
+            "price_kind": "asking" if asking_price is not None else None,
+            "bedroom_min": row.get("agent_bed_min"),
+            "bedroom_max": row.get("agent_bed_max"),
             "status": row.get("offplan_status"),
             "project_status": row.get("offplan_status"),
-            "handover_time": _handover(row.get("end_date")),
+            "handover_time": _handover(row.get("end_date")) or row.get("agent_handover"),
             "description": row.get("description"),
             "photos": [],
-            "source": "propai",
+            "source": "agent_listing" if str(row["key"]).startswith("agent_project_") else "propai",
             "size_min": None,
             "size_max": None,
             "property_types": None,
@@ -2099,7 +2176,12 @@ def top_projects_by_sales(
 
 
 def agent_by_id(agent_id: str) -> dict | None:
+    if str(agent_id).startswith("agent_project_"):
+        rows, _ = agent_projects({"key": agent_id}, limit=1)
+        return rows[0] if rows else None
     key = _id_index().get(agent_id)
+    if not key:
+        key = _id_index(refresh=True).get(agent_id)
     if not key:
         return None
     rows, _ = agent_projects({"key": key}, limit=1)
