@@ -21,7 +21,10 @@ STOCK_OPENER = re.compile(
 OPENER_LOOKAHEAD = 40
 MAX_FACT_CHARS = 3000
 MAX_SPOKEN_TOKENS = 180
-SPOKEN_TIMEOUT_S = 8
+SPOKEN_TIMEOUT_S = 15
+
+_SENTENCE_BOUNDARY = re.compile(r"[.!?।؟]+[\"'’)\]]*(?=\s+|$)")
+_SENTENCE_END = re.compile(r"[.!?।؟][\"'’)\]]*\s*$")
 
 _GROUPS = (
     ("projects", "projects"),
@@ -42,8 +45,14 @@ def _record_name(record):
     return ""
 
 
-def spoken_facts(prepared):
-    """What the spoken reply may talk about: counts, top names and the on-screen answer."""
+def spoken_facts(prepared, answer=None):
+    """What the spoken reply may talk about: the on-screen answer (or prepared facts if no answer was passed)."""
+    if answer is not None:
+        cleaned = strip_amenity_codes(str(answer)).strip()[:MAX_FACT_CHARS]
+        if cleaned:
+            return "- The answer on the user's screen (speak ONLY from this):\n" + cleaned
+        return "- No data was found for this question."
+
     summary = prepared.get("structured_summary") or {}
     lines = []
     # Investment questions: the market signals come first so the reply is built around them.
@@ -136,7 +145,7 @@ Rules:
 - If the user asks for a brochure, floor plan or other document, never read it out. If the facts list documents shown on screen, say you've put the brochure on their screen. If none is listed, say you couldn't find one for that project.
 - For broad questions you may end with one short, friendly follow-up question.
 - If the user's message is only a greeting, thanks, or sounds cut off or unfinished (for example "Hello. So, uh,"), do not talk about search results or listings: reply in one short, warm sentence and ask what they would like to know about Dubai property.
-- Otherwise use only the facts below, and never add details that are not in them (no guessed amenities, prices or dates). Never say how near or far something is from a metro, school, beach or park unless the facts say it. Only name projects, listings and areas that the facts say are shown on screen. If the facts say NO EXACT MATCH, say that first ("I couldn't find Emaar projects in Dubai Hills"), then describe the fallback as what it is (other projects there, or rentals). If the facts have read_as, use the corrected place name. If a real search found nothing, say so kindly and suggest widening the search or a nearby area.
+- Say only what the on-screen answer says. Do not add, round differently or reorder rankings. Every project name, price and number you say must appear in the on-screen answer. Never add details that are not in them (no guessed amenities, prices or dates). Never say how near or far something is from a metro, school, beach or park unless the on-screen answer says it. Only name projects, listings and areas that appear in the on-screen answer. If the on-screen answer says nothing matched, say that first, then describe the fallback as what it is. If a real search found nothing, say so kindly and suggest widening the search or a nearby area.
 {name_rule}
 
 - Use the conversation so far to understand follow-ups (like "the second one" or "what about villas?") and don't repeat what you already said.
@@ -158,13 +167,13 @@ def strip_stock_opener(text):
     return stripped[:1].upper() + stripped[1:] if stripped != text else text
 
 
-async def stream_spoken_reply(llm, question, prepared, user_name=None, language=None):
+async def stream_spoken_reply(llm, question, prepared, user_name=None, language=None, answer=None):
     """Yield the spoken reply as the model writes it, minus any "Good question" opener."""
     from app.answers.public_language import PUBLIC_ANSWER_STYLE, PublicAnswerStream
 
     prompt = build_spoken_prompt(
         question,
-        spoken_facts(prepared),
+        spoken_facts(prepared, answer=answer),
         user_name,
         history=recent_history(prepared),
         meaning=str(prepared.get("standalone_question") or ""),
@@ -200,27 +209,86 @@ async def _fixed(text):
     yield public_answer_text(text)
 
 
-class SpokenReply:
-    """Writes the spoken reply in the background while the chat answer streams.
+async def _empty():
+    if False:
+        yield ""
 
-    The caller picks up finished text with drain() between chat deltas, then
-    rest() at the end. A failure or timeout here never breaks the chat answer.
+
+def _plain_spoken_text(text):
+    from app.answers.public_language import public_answer_text
+
+    cleaned = strip_amenity_codes(public_answer_text(str(text or "")))
+    cleaned = re.sub(r"```[\s\S]*?```", " ", cleaned)
+    cleaned = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", cleaned)
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", cleaned)
+    cleaned = re.sub(r"^\s*\|.*$", " ", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"https?://\S+", " ", cleaned)
+    cleaned = re.sub(r"^\s{0,3}(?:#{1,6}|>|[-*+•]|\d+[.)])\s+", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"[*_`~#|]+", "", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def deterministic_spoken_reply(answer, max_sentences=3, max_chars=360):
+    """First 2-3 plain sentences of the finished chat answer, for timeouts or model failure."""
+    plain = _plain_spoken_text(answer)
+    if not plain:
+        return ""
+    sentences = []
+    start = 0
+    for match in _SENTENCE_BOUNDARY.finditer(plain):
+        piece = plain[start : match.end()].strip()
+        if piece:
+            sentences.append(piece)
+        start = match.end()
+    tail = plain[start:].strip()
+    if tail:
+        sentences.append(tail)
+    chosen = []
+    total = 0
+    for sentence in sentences[:max_sentences]:
+        extra = len(sentence) + (1 if chosen else 0)
+        if chosen and total + extra > max_chars:
+            break
+        chosen.append(sentence)
+        total += extra
+    result = " ".join(chosen) if chosen else plain
+    if len(result) > max_chars:
+        result = result[:max_chars].rsplit(" ", 1)[0].rstrip(",;:-")
+    if result and not _SENTENCE_END.search(result):
+        result += "."
+    return result
+
+
+class SpokenReply:
+    """Writes the spoken reply from the finished chat answer.
+
+    A failure or timeout falls back to a deterministic read of the answer so
+    voice mode always receives a complete reply.
     """
 
-    def __init__(self, source, timeout=SPOKEN_TIMEOUT_S):
+    def __init__(self, source, timeout=SPOKEN_TIMEOUT_S, fallback=None):
         self.ok = False
+        self._fallback = fallback
         self._queue = asyncio.Queue()
         self._closed = False
         self._task = asyncio.create_task(self._run(source, timeout))
 
     async def _run(self, source, timeout):
+        emitted = []
         try:
             async with asyncio.timeout(timeout):
                 async for delta in source:
-                    self.ok = True
-                    self._queue.put_nowait(delta)
+                    if delta:
+                        emitted.append(delta)
+                        self.ok = True
+                        self._queue.put_nowait(delta)
         except Exception as exc:  # includes TimeoutError
             print(f"Spoken reply unavailable: {exc!r}")
+            if not emitted and self._fallback:
+                self.ok = True
+                self._queue.put_nowait(self._fallback)
+            elif emitted and not _SENTENCE_END.search("".join(emitted)):
+                self.ok = False
         finally:
             self._queue.put_nowait(None)
 
@@ -246,110 +314,42 @@ class SpokenReply:
         self._task.cancel()
 
 
-def _aed_spoken(value):
-    try:
-        amount = float(value)
-    except (TypeError, ValueError):
-        return None
-    if amount >= 1_000_000:
-        return f"about {amount / 1_000_000:.1f}".rstrip("0").rstrip(".") + " million dirhams"
-    if amount >= 1_000:
-        return f"about {int(round(amount / 1_000))} thousand dirhams"
-    return f"about {int(round(amount))} dirhams"
-
-
-def template_spoken_reply(question, prepared, language=None):
-    """Instant English spoken line for SQL/fast answers — no second model call.
-
-    Voice mode was waiting on a spoken LLM after the screen answer was already
-    ready. Project browses and other templated answers can be spoken from the
-    same facts without that delay. Hindi still uses the model.
-    """
-    if language == "hi":
-        return None
-    if prepared.get("small_talk") and prepared.get("fast_answer"):
-        return str(prepared["fast_answer"]).strip() or None
+def template_spoken_reply(question, prepared, language=None, answer=None):
+    """Instant spoken line for SQL/fast answers — speaks from the finished fast answer."""
+    text = answer if answer is not None else prepared.get("fast_answer")
+    if prepared.get("small_talk") and text:
+        return _plain_spoken_text(text) or None
     if not prepared.get("use_fast"):
         return None
 
-    summary = prepared.get("structured_summary") or {}
-    projects = [
-        item for item in (summary.get("projects") or [])
-        if isinstance(item, dict) and _record_name(item)
-    ]
-    brokers = [
-        item for item in (summary.get("brokers") or [])
-        if isinstance(item, dict) and _record_name(item)
-    ]
-    communities = [
-        item for item in (summary.get("community") or [])
-        if isinstance(item, dict) and _record_name(item)
-    ]
-
-    if projects:
-        total = summary.get("project_total") or len(projects)
-        try:
-            total = int(total)
-        except (TypeError, ValueError):
-            total = len(projects)
-        place = str(summary.get("catalog_place") or "").strip()
-        where = f" in {place}" if place else ""
-        names = [_record_name(item) for item in projects[:3]]
-        if len(names) == 1:
-            named = f" Including {names[0]}."
-        elif len(names) == 2:
-            named = f" Including {names[0]} and {names[1]}."
-        else:
-            named = f" Including {names[0]}, {names[1]}, and {names[2]}."
-        beds = None
-        match = re.search(r"\b(\d+)\s*-?\s*bedroom", str(question or ""), re.I)
-        if match:
-            beds = match.group(1)
-        bed_bit = f" with {beds}-bedroom options" if beds else ""
-        price = None
-        for item in projects:
-            price = _aed_spoken(item.get("price") or item.get("starting_price_aed"))
-            if price:
-                break
-        price_bit = f" Recent sale prices start around {price}." if price else ""
-        return (
-            f"I found {total} projects{where}{bed_bit}. "
-            f"I've put the top ones on your screen.{named}{price_bit} "
-            "Want details on any of them?"
-        )
-
-    if brokers:
-        names = [_record_name(item) for item in brokers[:3]]
-        named = ", ".join(names[:-1]) + (f" and {names[-1]}" if len(names) > 1 else names[0])
-        return (
-            f"I found {len(brokers)} licensed agents for that. "
-            f"I've put them on your screen, including {named}."
-        )
-
-    if communities and not projects:
-        total = summary.get("community_total") or len(communities)
-        names = [_record_name(item) for item in communities[:3]]
-        named = ", ".join(names)
-        return (
-            f"I found {total} communities. "
-            f"I've put some on your screen, including {named}."
-        )
-
-    answer = str(prepared.get("fast_answer") or "").strip()
-    if not answer:
+    plain = _plain_spoken_text(text)
+    if not plain:
         return None
-    # Short template answers (comparisons, single facts): speak a cleaned version.
-    plain = re.sub(r"[*_`#]+", "", answer)
-    plain = re.sub(r"\s+", " ", plain).strip()
     if len(plain) <= 320:
         return plain
-    return plain[:300].rsplit(" ", 1)[0] + ". The full details are on your screen."
+    prefix = plain[:300]
+    matches = list(re.finditer(r"[.!?।؟](?=\s|$)", prefix))
+    if matches and matches[-1].end() >= 40:
+        cut = prefix[: matches[-1].end()].strip()
+    else:
+        cut = prefix.rsplit(" ", 1)[0].rstrip(",;:-") + "."
+    tail = (
+        "पूरी जानकारी आपकी स्क्रीन पर है।"
+        if (language == "hi" or re.search(r"[\u0900-\u097F]", cut))
+        else "The full details are on your screen."
+    )
+    return f"{cut} {tail}"
 
 
-def start_spoken_reply(llm, question, prepared, user_name=None, language=None):
-    # Fast English answers speak from a template so voice mode isn't blocked on a
-    # second model call. Hindi (and messy non-fast turns) still use the LLM.
-    templated = template_spoken_reply(question, prepared, language=language)
+def start_spoken_reply(llm, question, prepared, user_name=None, language=None, answer=None):
+    templated = template_spoken_reply(question, prepared, language=language, answer=answer)
     if templated:
         return SpokenReply(_fixed(templated))
-    return SpokenReply(stream_spoken_reply(llm, question, prepared, user_name, language))
+    fallback_source = answer if answer is not None else prepared.get("fast_answer")
+    fallback = deterministic_spoken_reply(fallback_source) if fallback_source else None
+    if llm is None:
+        return SpokenReply(_fixed(fallback)) if fallback else SpokenReply(_empty())
+    return SpokenReply(
+        stream_spoken_reply(llm, question, prepared, user_name, language, answer=answer),
+        fallback=fallback,
+    )

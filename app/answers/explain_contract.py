@@ -29,7 +29,7 @@ def build_motive(intent: str = "browse", *, detail: str | None = None) -> str:
         "recommend": (
             "**Acot Recommend:** I ranked the options on recorded Dubai sales activity, "
             "recent sale prices, and rental contracts where we have them — so the shortlist "
-            "reflects what the market actually paid, not brochure starting prices alone."
+            "reflects what buyers paid in recorded sales."
         ),
         "split": (
             "**Acot Recommend:** Your ask mixes two product paths, so I built two "

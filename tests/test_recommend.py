@@ -172,6 +172,33 @@ def test_ready_stock_quotes_latest_sale_not_old_handover():
     assert "sales in the last 12 months" in text
 
 
+def test_unspecified_area_recommendation_names_sales_basis(monkeypatch):
+    from app.answers import intent_turns
+    from app.answers.turn_resolve import contextual_market_resolution
+    from app.retrieval.evidence_capture import capture_evidence
+    from run import _route_from_turn_resolution
+
+    def projects(place, *, limit, by_activity):
+        assert (place, limit, by_activity) == ("Dubai Marina", 3, True)
+        return [
+            {"name": "Tower B", "community": place, "price": 2_000_000, "sales_count": 46},
+            {"name": "Tower A", "community": place, "price": 1_600_000, "sales_count": 33},
+        ], []
+
+    monkeypatch.setattr(intent_turns, "fetch_recommend_projects", projects)
+    question = "Could you recommend good properties in Dubai Marina?"
+    decision = {"requested_action": "recommend", "place": "Dubai Marina", "information_source": "market"}
+    route = _route_from_turn_resolution(contextual_market_resolution(question, None, decision))
+    with capture_evidence() as evidence:
+        turn = intent_turns.recommend_data_turn(question, route=route)
+    answer = turn["fast_answer"]
+    assert "Tower B" in answer and answer.index("Tower B") < answer.index("Tower A")
+    assert "last 12 months" in answer and "median sale price" in answer
+    assert "Current availability needs separate confirmation" in answer
+    assert evidence[-1]["data"]["order"] == "highest recorded sale count first"
+    assert not contextual_market_resolution(question, None, {**decision, "goal": "invest"})["general_area_shortlist"]
+
+
 def test_old_completion_does_not_beat_a_more_recent_sale():
     projects = [
         {

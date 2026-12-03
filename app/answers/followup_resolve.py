@@ -54,6 +54,10 @@ _NEW_TASK = re.compile(
     re.I,
 )
 _AGENTS_ASK = re.compile(r"\b(?:agents?|brokers?)\b", re.I)
+_BUDGET_EDIT = re.compile(
+    r"\b(?:raise|increase|lower|reduce|change|update|set|adjust|make|cap)\b.{0,35}"
+    r"\b(?:budget|spending cap|price limit|upper limit|maximum(?: price)?)\b", re.I,
+)
 # Stand-alone buy/need/want sentences carry their own intent and slots.
 _FRESH_INTENT = re.compile(
     r"\b(?:i\s+(?:need|want|would\s+like)|i['’]?m\s+looking|i\s+am\s+looking|"
@@ -365,10 +369,20 @@ def _offline_resolve(question: str, state: dict[str, Any]) -> dict[str, Any]:
             "action": state.get("action"),
             "patch": {},
         }
+    from app.answers.query_rewrite import changed_location, is_absolute_budget_edit, named_location
+    from app.retrieval.propai_catalog import exact_catalog_area
+
     patch: dict[str, Any] = {}
-    place = extract_place(text)
+    beds = parse_bedrooms(text)
+    budget = parse_budget_aed(text)
+    changed_place = changed_location(text)
+    named = changed_place or named_location(text)
+    area = exact_catalog_area(named) if named else None
+    if changed_place and not area and re.search(r"\b(?:phase|district|cluster)\b", changed_place, re.I):
+        return {"kind": "clarify_place", "place": changed_place}
+    place = area[0] if area else extract_place(text)
     # Sales asks often name short project codes ("in AC3") that extract_place misses.
-    if not place and str(state.get("action") or "") in {
+    if not place and not beds and budget is None and str(state.get("action") or "") in {
         "sales_list", "sales_count", "search",
     }:
         try:
@@ -379,12 +393,15 @@ def _offline_resolve(question: str, state: dict[str, Any]) -> dict[str, Any]:
             place = None
     if place:
         patch["place"] = place
-    beds = parse_bedrooms(text)
+    if area:
+        patch["catalog_place_level"] = area[1]
     if beds:
         patch["beds"] = beds[0]
-    budget = parse_budget_aed(text)
+    budget_edit = budget is not None and is_absolute_budget_edit(text)
     if budget is not None:
         patch["budget_aed"] = budget
+    if budget_edit and prior_action == "search":
+        patch["strict_budget"] = True
     if re.search(r"\b(?:ready(?:\s+only)?|only\s+ready)\b", text, re.I):
         patch["ready_only"] = True
     if re.search(r"\b(?:cheaper|cheapest|more affordable|lower budget)\b", text, re.I):
@@ -412,7 +429,7 @@ def _offline_resolve(question: str, state: dict[str, Any]) -> dict[str, Any]:
         action in {"sales_list", "sales_count"}
         and bool(beds or place)
         and (
-            bool(_REF_HINT.search(text))
+            bool(changed_place or _REF_HINT.search(text))
             or len(re.findall(r"[a-z0-9]+", text.lower())) <= 8
         )
         and not _NEW_TASK.search(text)
@@ -459,8 +476,11 @@ def _offline_resolve(question: str, state: dict[str, Any]) -> dict[str, Any]:
         and (
             continue_same
             or sales_slot_tweak
+            or bool(changed_place and area)
+            or budget_edit
             or token_count <= 5
             or bool(_REF_HINT.search(text))
+            or (budget is not None and _BUDGET_EDIT.search(text))
             or bool(re.search(
                 r"\b(?:raise|increase|lower|reduce|change|update|set|adjust)\b.*"
                 r"\b(?:budget|bedrooms?|beds?)\b", text, re.I
@@ -637,10 +657,13 @@ def apply_followup(
     if not resolution or resolution.get("kind") != "continue":
         return None
     updates = dict(resolution.get("patch") or {})
-    if updates and not resolution.get("more"):
+    if updates and (not resolution.get("more") or any(
+        (state or {}).get(key) != value for key, value in updates.items() if key != "offset"
+    )):
         # A changed filter starts a new result set; old page exclusions must not hide matches.
         updates["exclude_names"] = []
         updates["offset"] = 0
+        updates["last_result"] = None
         scope = dict((state or {}).get("sales_scope") or {})
         if scope:
             if "month" in updates or "year" in updates:

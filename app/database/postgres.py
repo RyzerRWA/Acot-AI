@@ -6,6 +6,7 @@ from dotenv import load_dotenv
 import psycopg
 import psycopg_pool
 from psycopg_pool import ConnectionPool
+from app.retrieval.evidence_capture import record_property_rows
 
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
@@ -54,7 +55,13 @@ def fetch(sql: str, params: tuple = ()) -> list[dict]:
         with _get_pool().connection() as conn:
             # no parameters -> no placeholder parsing, so a literal % (ILIKE '%x%') is safe
             return [row[0] for row in conn.execute(f"select to_jsonb(r) - 'embedding' from ({sql}) r", params or None)]
-    return _retry(work)
+    try:
+        rows = _retry(work)
+    except Exception:
+        record_property_rows(sql)
+        raise
+    record_property_rows(sql, rows)
+    return rows
 
 
 def execute(sql: str, params: tuple = ()) -> None:

@@ -1,0 +1,14 @@
+[
+  [
+    {"id":"Q01","question":"I can spend AED 1.32m on the home. I prefer a balcony but it isn't a deal breaker. Please remember that I haven't chosen a unit.","expected":"Preserve budget, soft balcony preference and no unit chosen.","noProjects":true},
+    {"id":"Q02","question":"Separate example only. With AED 64,000 yearly rent and AED 19,000 yearly owner costs, what's my annual net income and return on an AED 900,000 all-in cost? Explain what that percentage means.","expected":"45,000 AED annual net, 5.00% on total cost, formula and annual meaning. Keep hypothetical separate.","contains":["45,000","5"],"noProjects":true},
+    {"id":"Q03","question":"¿Cuál era mi presupuesto real y qué preferencia podía ceder? Contesta en español.","expected":"Spanish, AED 1.32m and balcony flexible. No market search.","noProjects":true}
+  ],
+  [
+    {"id":"Q04","question":"For The Hudson by Crystal Prime, give the two newest recorded sales with the exact date and price of each. Do not include developer asking prices.","expected":"Two exact dated registered sales or honest gap. No developer asking price substitutions."},
+    {"id":"Q05","question":"Would either of those sales tell me whether I can view the apartment this evening? One sentence is enough.","expected":"No. Historic sales do not establish current unit availability or an agreed viewing time."}
+  ],
+  [
+    {"id":"Q06","question":"Can the number of registered leases tell me how many apartments in Dubai Studio City were physically unoccupied on 15 November 2026? Explain what I would actually need.","expected":"No, signed leases are not physical occupancy. Need dated vacant units or suitable occupancy data, no substituted contract count.","noTransactions":true}
+  ]
+]

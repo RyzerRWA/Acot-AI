@@ -481,6 +481,8 @@ def _sale_project_rows(rows: list[dict], place: str, bedrooms: int | None) -> li
             "city": "Dubai",
             "price": int(round(float(row["price"]))),
             "price_kind": "recent_sale",
+            "sale_price_basis": "median recorded transaction price",
+            "sales_window": _RECENT_SALES_INTERVAL,
             "bedroom_min": beds,
             "bedroom_max": beds,
             "sales_count": int(row.get("sales") or 0),
@@ -506,6 +508,8 @@ def fetch_recommend_projects(
     budget: int | None = None,
     limit: int = RECOMMEND_POOL,
     property_type: str | None = None,
+    *,
+    by_activity: bool = False,
 ) -> tuple[list[dict], list[dict]]:
     """Projects with recorded sales for this place and bedroom, near the budget when given.
 
@@ -569,15 +573,21 @@ def fetch_recommend_projects(
             matches = _sale_project_rows(band or [], place, bedrooms)
             if matches:
                 return matches, []
-        closest = fetch(
-            base + """
-            order by abs(percentile_cont(0.5) within group (order by sale_price) - %s),
-                     max(instance_date) desc nulls last,
-                     count(*) desc
-            limit %s
-            """,
-            tuple([*params, target, int(limit)]),
-        )
+        if by_activity and not budget:
+            closest = fetch(
+                base + " order by sales desc, last_sale desc nulls last, name limit %s",
+                (*params, int(limit)),
+            )
+        else:
+            closest = fetch(
+                base + """
+                order by abs(percentile_cont(0.5) within group (order by sale_price) - %s),
+                         max(instance_date) desc nulls last,
+                         count(*) desc
+                limit %s
+                """,
+                (*params, target, int(limit)),
+            )
     except Exception:
         return [], []
     rows = _sale_project_rows(closest or [], place, bedrooms)

@@ -1,0 +1,113 @@
+[
+  {
+    "id": "sales-scope",
+    "turns": [
+      {"ask": "Show me projects in Dubai Maritime City", "contains": ["Dubai Maritime City"], "minProjects": 1},
+      {"ask": "What actually sold there lately?", "contains": ["Dubai Maritime City"], "minSales": 1, "noProjects": true},
+      {"ask": "Only two-bedroom transactions, please.", "contains": ["Dubai Maritime City", "2-bedroom"], "bedrooms": 2, "minSales": 1, "noProjects": true, "changed": true},
+      {"ask": "Switch to International City Phase 3. Keep only two-bedroom sales.", "contains": ["International City Phase 3"], "forbids": ["Dubai Maritime City", "France Cluster"], "bedrooms": 2, "minSales": 1, "changed": true, "differentMarket": true},
+      {"ask": "Only the studio deals there.", "contains": ["International City Phase 3", "studio"], "bedrooms": 0, "minSales": 1, "changed": true},
+      {"ask": "Give me two exact units a buyer can view today in JVC. Only list units with confirmed vacancy.", "contains": ["Jumeirah Village Circle", "dated written confirmation"], "noSales": true, "noProjects": true, "changed": true},
+      {"ask": "Now find projects in Motor City. I'm done looking at recent sales.", "contains": ["Motor City"], "forbids": ["International City Phase 3"], "minProjects": 1, "noSales": true, "changed": true}
+    ]
+  },
+  {
+    "id": "rental-evidence-switch",
+    "turns": [
+      {"ask": "Find two-bedroom rentals in JLT under AED 115,000 a year. I need currently available units. Which evidence dates their availability?", "contains": ["currently available 2-bedroom rentals", "AED 115,000 per year", "dated confirmation"], "noProjects": true, "noSales": true},
+      {"ask": "For the same area and bedroom count, tell me the rent on signed contracts instead.", "contains": ["Recent registered 2-bedroom rents", "contract started", "Current unit availability is unverified"], "noProjects": true, "noSales": true, "changed": true}
+    ]
+  },
+  {
+    "id": "project-identity",
+    "turns": [
+      {"ask": "Who developed 23 Marina, and where is the tower?", "contains": ["23 Marina", "Hircon", "Dubai Marina"], "noSales": true},
+      {"ask": "How many bedrooms are offered in the tower itself?", "contains": ["23 Marina", "bedroom"], "noSales": true, "changed": true}
+    ]
+  },
+  {
+    "id": "net-yield-vacancy",
+    "turns": [
+      {"ask": "A flat costs AED 1,200,000 plus AED 72,000 fees. The rent is AED 84,000 per year and service charges are AED 14,000. Ignoring other expenses, what is the annual net yield on my total cost?", "contains": ["5.50%", "AED 1,272,000"], "noProjects": true, "noSales": true},
+      {"ask": "Use the same figures, but allow for one vacant month. What is the updated yield?", "contains": ["4.95%", "AED 63,000"], "forbids": ["5.50%"], "noProjects": true, "noSales": true, "changed": true}
+    ]
+  },
+  {
+    "id": "cohort-edit",
+    "turns": [
+      {"ask": "How many completed one-bedroom transactions were recorded in JVC in September 2026? Give the median amount and most recent date in that cohort.", "contains": ["September 2026", "AED 950,000", "2026-09-30"], "noProjects": true},
+      {"ask": "Use the same transaction cohort but August instead of September. Give the median and latest date again.", "contains": ["August 2026", "AED 979,977", "2026-08-31"], "forbids": ["last 12 months", "2026-09-30"], "noProjects": true, "changed": true}
+    ]
+  },
+  {
+    "id": "developer-inventory-edit",
+    "turns": [
+      {"ask": "Only Emaar. Find two-bedroom homes below AED 1.75m. Separate current developer offers from active resale listings and put a date on each kind of evidence.", "contains": ["Emaar", "AED 1,750,000", "Active resale inventory"], "noProjects": true},
+      {"ask": "Lower my maximum to AED 1.5m. Keep Emaar and the bedrooms.", "contains": ["Emaar", "2-bedroom", "AED 1,500,000", "Active resale inventory"], "forbids": ["AED 1,750,000"], "noProjects": true, "changed": true}
+    ]
+  },
+  {
+    "id": "availability-edits",
+    "turns": [
+      {"ask": "With AED 1.35m including closing costs, can I book a viewing this week for an empty two-bedroom in Arjan? Only list units with a dated vacancy confirmation.", "contains": ["Arjan", "AED 1,350,000 all-in", "2-bedroom"], "noProjects": true, "noSales": true},
+      {"ask": "Actually make that a one-bedroom, same area and all-in budget. Can you confirm a vacant unit I can view Friday?", "contains": ["Arjan", "AED 1,350,000 all-in", "1-bedroom"], "forbids": ["2-bedroom"], "noProjects": true, "changed": true},
+      {"ask": "We can now accept an occupied unit if the tenancy and move-out date are documented. Retain the other constraints.", "contains": ["Arjan", "AED 1,350,000 all-in", "1-bedroom", "move-out date"], "noProjects": true, "changed": true}
+    ]
+  },
+  {
+    "id": "agent-evidence-intent",
+    "turns": [
+      {"ask": "An agent says I have to send a booking payment before lunch. What missing evidence would make you walk away?", "contains": ["payment beneficiary", "refund conditions"], "noProjects": true},
+      {"ask": "An agent cites an unnamed government report claiming 97% occupancy in JVC. Can you substantiate the rate? What exact source fields do you need?", "contains": ["publication date", "property types"], "noProjects": true, "changed": true},
+      {"ask": "How do I check the agent independently without entering personal details?", "contains": ["BRN", "ORN"], "noProjects": true, "changed": true}
+    ]
+  },
+  {
+    "id": "closing-cash-edit",
+    "turns": [
+      {"ask": "Model a AED 2.4m purchase with 20% deposit, 4% transfer, 2% brokerage plus 5% VAT on brokerage and AED 7,200 other fees. How much cash is required?", "contains": ["AED 633,600"], "noProjects": true},
+      {"ask": "Now increase just the deposit to 25%. Keep all the other amounts and rates. What's the updated total?", "contains": ["AED 753,600", "AED 120,000 more"], "forbids": ["AED 633,600"], "noProjects": true, "changed": true}
+    ]
+  },
+  {
+    "id": "developer-budget",
+    "turns": [
+      {"ask": "Show me Emaar-only 2-beds under 2m", "contains": ["Emaar", "2-bedroom", "AED 2,000,000"], "minProjects": 1, "maxProjectPriceExclusive": 2000000},
+      {"ask": "Make the upper limit AED 1.6m.", "contains": ["Emaar", "2-bedroom", "AED 1,600,000"], "forbids": ["AED 2,000,000"], "minProjects": 1, "maxProjectPriceExclusive": 1600000, "changed": true}
+    ]
+  },
+  {
+    "id": "buyer-brief",
+    "turns": [
+      {"ask": "My family wants a two-bedroom apartment up to AED 1.2m, in JVC or Arjan. Keep a running brief.", "contains": ["AED 1,200,000", "2 bedrooms", "Jumeirah Village Circle or Arjan"]},
+      {"ask": "Increase the cap by AED 300k. What is my revised cap and what else stays?", "contains": ["AED 1,500,000", "2 bedrooms", "Jumeirah Village Circle or Arjan"], "changed": true},
+      {"ask": "Exclude off-plan and add a school reachable on foot. Update the shortlist criteria.", "contains": ["ready homes only", "walking access required", "AED 1,500,000"], "changed": true},
+      {"ask": "Switch from JVC to JLT, but keep the other area. Which two areas are left?", "contains": ["Jumeirah Lakes Towers or Arjan", "AED 1,500,000"], "changed": true},
+      {"ask": "Correction: the school bus is fine, but walking to metro is now mandatory. What changed?", "contains": ["a bus is acceptable", "walking access is mandatory", "2 bedrooms"], "changed": true},
+      {"ask": "Summarize my latest requirements, distinguishing superseded details from current ones.", "contains": ["changes you made", "AED 1,200,000", "AED 1,500,000"], "changed": true},
+      {"ask": "Starting this new conversation, what budget have I explicitly given you in this thread?", "thread": "fresh", "contains": ["haven't stated a budget"], "forbids": ["AED 1,500,000"]},
+      {"ask": "Back in our family thread, repeat the final brief and distinguish recalled facts from assumptions.", "contains": ["AED 1,500,000", "Jumeirah Lakes Towers or Arjan", "Still to verify"], "changed": true}
+    ]
+  },
+  {
+    "id": "portfolio-stress",
+    "turns": [
+      {"ask": "One 2m unit nets 120k annually or two 1m units net 65k each. Closing costs are 4% plus 3k per unit. Compare yields then stress one unit vacant for a year.", "contains": ["5.76%", "6.23%"], "noProjects": true},
+      {"ask": "Recalculate annual net return with one vacant unit and AED 7k unavoidable costs on it.", "contains": ["AED 58,000", "2.78%"], "forbids": ["6.23%"], "noProjects": true, "noSales": true, "changed": true}
+    ]
+  },
+  {
+    "id": "handover-cash",
+    "turns": [
+      {"ask": "Ready JLT costs 1.5m, rent 105k, costs 25k, mortgage interest-only 1m at 5%. Off-plan Arjan costs 1.3m, half now and half at handover in two years. Compare cash needs and delay risk.", "contains": ["AED 500,000", "AED 30,000 per year", "AED 1,300,000"]},
+      {"ask": "If handover slips one year and my lender has not committed, what cash must I keep aside?", "contains": ["AED 650,000", "no rent", "if you have already paid"], "noProjects": true, "changed": true}
+    ]
+  },
+  {
+    "id": "surf-sale-evidence",
+    "turns": [
+      {"ask": "Find the official brochure for Creek Beach Surf. Which phase, developer and floor-plan page supports a 2-bed size? Tell me if unavailable.", "contains": ["Official documents for Creek Beach - Surf", "Floor plans"], "noProjects": true},
+      {"ask": "Your Surf card paired AED 1,660,000 with 2 Nov 2026. Your project page lists that amount on 23 Feb and AED 3,160,000 on 2 Nov. Can you reconcile and correct the earlier answer?", "sameLine": [["2026-11-02", "AED 3,160,000"], ["2026-02-23", "AED 1,660,000"]], "noProjects": true, "changed": true}
+    ]
+  }
+]

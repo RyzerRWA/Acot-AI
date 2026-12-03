@@ -1118,6 +1118,26 @@ def _filtered_turn(question: str, route: dict, conversation_memory=None) -> dict
             filters["property_types"] = ["Townhouses"]
         elif ptype == "apartment":
             filters["property_types"] = ["Apartments"]
+    if place and route.get("general_area_shortlist") and not route.get("months") and set(filters) == {"communities"}:
+        from app.retrieval.evidence_capture import record_evidence
+
+        rows, _ = fetch_recommend_projects(place, limit=3, by_activity=True)
+        rows = [row for row in rows if _has_transaction_evidence(row)]
+        if rows:
+            record_evidence("area_recommendation_basis", {
+                "area": place, "order": "highest recorded sale count first",
+                "price_basis": "median of recorded sale prices in the same 12-month area cohort",
+                "window": "last 12 months", "projects": [row["name"] for row in rows],
+            })
+            lines = [f"Here are **{len(rows)} projects in {place}** to compare, ordered by recorded sales activity "
+                     "over the last 12 months.", ""]
+            for row in rows:
+                lines.append(f"- **{row['name']}** — {row['sales_count']:,} recorded sales, "
+                             f"median sale price **AED {row['price']:,}**.")
+            lines.extend(["", "Sales activity shows how often units changed hands. The median is a project-level "
+                          "benchmark. Share your budget, bedroom count, and whether you’re buying to live in or "
+                          "invest, and I can narrow the shortlist. Current availability needs separate confirmation."])
+            return _turn(question, "\n".join(lines), rows)
     matches, closest = _recommend_pool(filters, skip_names=skip)
     months = route.get("months")
     exact = matches

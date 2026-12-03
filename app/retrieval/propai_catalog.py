@@ -16,7 +16,7 @@ import os
 import random
 import re
 import time
-from datetime import datetime
+from datetime import date, datetime
 
 from app.database.postgres import CLEAN_SALE, fetch
 from app.listings.tools import ALIASES
@@ -238,8 +238,7 @@ def top_yield_projects(max_price=None, min_price=None, place=None, bedrooms=None
           select location_key_project as k, count(*)::int as n, percentile_cont(0.5) within group (order by sale_price)::float8 as price,
                  max(instance_date) as last_sale
           from propai_sales
-          where location_key_project is not null and deleted_at is null and sale_price between 100000 and 2000000000
-            and coalesce(outlier_flag, '') <> 'True' and (property_type = 'Land' or price_per_sqft is null or price_per_sqft >= 150)
+          where location_key_project is not null and {CLEAN_SALE} and sale_price <= 2000000000
             and instance_date between current_date - interval '12 months' and current_date{bed_sql}
           group by 1 having count(*) >= 10),
         r as (
@@ -404,11 +403,13 @@ def _maybe_expire_sale_facts() -> None:
         _SALE_FACTS_LOADED_AT = None
 
 
-def _add_sale_facts(projects: list[dict], bedrooms=None) -> None:
+def _add_sale_facts(projects: list[dict], bedrooms=None, *, by_location=False, sale_filters=()) -> None:
     global _SALE_FACTS_LOADED_AT
     _maybe_expire_sale_facts()
-    names = [str(project["name"]).upper() for project in projects if project.get("name")]
-    if not names:
+    field = "location_key" if by_location else "name"
+    sale_field = "location_key_project" if by_location else "project_name_prop_ai"
+    keys = [str(project[field]).upper() for project in projects if project.get(field)]
+    if not keys:
         return
     bed_key = None
     try:
@@ -416,18 +417,20 @@ def _add_sale_facts(projects: list[dict], bedrooms=None) -> None:
     except (OverflowError, TypeError, ValueError):
         bed_key = None
     cache_prefix = (
-        f"M{int(RECENT_SALE_MONTHS)}|"
+        ("KEY|" if by_location else "") + f"M{int(RECENT_SALE_MONTHS)}|"
         + (f"B{bed_key}|" if bed_key is not None else "")
+        + ("|".join(sale_filters) + "|" if sale_filters else "")
     )
     missing = [
-        name for name in dict.fromkeys(names)
-        if f"{cache_prefix}{name}" not in _SALE_FACTS
+        key for key in dict.fromkeys(keys)
+        if f"{cache_prefix}{key}" not in _SALE_FACTS
     ]
     if missing:
         parts = [
             CLEAN_SALE,
             f"instance_date >= current_date - interval '{int(RECENT_SALE_MONTHS)} months'",
-            "upper(project_name_prop_ai) = any(%s)",
+            f"upper({sale_field}) = any(%s)",
+            *sale_filters,
         ]
         params: list = [missing]
         if bed_key is not None:
@@ -436,7 +439,7 @@ def _add_sale_facts(projects: list[dict], bedrooms=None) -> None:
         try:
             stats = fetch(
                 f"""
-                select upper(project_name_prop_ai) as name,
+                select upper({sale_field}) as name,
                        count(*)::int as sales,
                        percentile_cont(0.5) within group (order by sale_price) as price,
                        min(bedrooms) filter (where bedrooms between 0 and 10) as bedroom_min,
@@ -457,7 +460,7 @@ def _add_sale_facts(projects: list[dict], bedrooms=None) -> None:
         if _SALE_FACTS_LOADED_AT is None:
             _SALE_FACTS_LOADED_AT = time.time()
     for project in projects:
-        stat = _SALE_FACTS.get(f"{cache_prefix}{str(project['name']).upper()}")
+        stat = _SALE_FACTS.get(f"{cache_prefix}{str(project.get(field) or '').upper()}")
         if not stat:
             # No invented recent_sale label when SQL returned no sale facts.
             if project.get("price") is None:
@@ -538,6 +541,15 @@ def _id_index() -> dict[str, str]:
     return _AGENT_IDS
 
 
+# Public spellings paired with their exact catalog label and geographic level.
+_CATALOG_LABELS = {
+    "dubai silicon oasis": ("SILICON OASIS", "master"),
+    "al jaddaf": ("AL JADAF", "area"),
+}
+# This historic registration label covers a sales cohort. It must not widen the current project catalog.
+_REGISTERED_SALE_MASTERS = {"dubai production city": "INTERNATIONAL MEDIA PRODUCTION ZONE"}
+
+
 def _expanded(values) -> list[str]:
     names = []
     for value in values or []:
@@ -550,6 +562,9 @@ def _expanded(values) -> list[str]:
             names.append(alias)
     # DLD writes "Jumeirah Lakes Towers"; people (and ALIASES) write "Lake": JLT showed no sales (ACOT QA AI-019).
     for name in list(names):
+        if alias := _CATALOG_LABELS.get(name.casefold()):
+            if alias[0] not in names:
+                names.append(alias[0])
         if re.search(r"\blake towers\b", name, re.I):
             plural = re.sub(r"(?i)\blake towers\b", "Lakes Towers", name)
             if plural not in names:
@@ -644,6 +659,9 @@ def exact_catalog_area(text: str) -> tuple[str, str] | None:
     if not norm:
         return None
     keys = [norm] if norm.startswith("DUBAI") else [norm, f"DUBAI{norm}"]
+    stored_label = _CATALOG_LABELS.get(canonical.casefold())
+    if stored_label:
+        keys.append(_compact_place(stored_label[0]).upper())
     if phase := _SPOKEN_PHASE.search(canonical):
         numbered = _compact_place(canonical[:phase.start()] + f"Phase {_PHASE_NUMBER_WORDS[phase[1].lower()]}").upper()
         keys.append(numbered)
@@ -660,6 +678,9 @@ def exact_catalog_area(text: str) -> tuple[str, str] | None:
         return None
     if rows:
         label = rows[0]["label"]
+        level = rows[0]["level"]
+        if stored_label and level == stored_label[1] and label.casefold() == stored_label[0].casefold():
+            return canonical, level
         return aliases.get(label.lower(), label.title()), rows[0]["level"]
     return None
 
@@ -814,8 +835,19 @@ def _propai_rejects_filters(filters: dict) -> bool:
     )
 
 
-def _wants_villa(filters: dict) -> bool:
-    return any(str(t).strip().lower().rstrip("s") in {"villa", "townhouse"} for t in (filters.get("property_types") or []))
+def _browse_sale_filters(filters: dict) -> list[str]:
+    kinds = {str(t).strip().lower().rstrip("s") for t in (filters.get("property_types") or [])}
+    clauses = []
+    if "villa" in kinds:
+        clauses.append("(property_type_en = 'Villa' or property_sub_type_en = 'Villa')")
+    if "townhouse" in kinds:
+        clauses.append("property_sub_type_en ilike '%%townhouse%%'")
+    if not clauses:
+        return []
+    scope = ["(" + " or ".join(clauses) + ")"]
+    if filters.get("ready_only"):
+        scope.append("development_status = 'Existing'")
+    return scope
 
 
 def browse_projects_near_budget(
@@ -833,7 +865,8 @@ def browse_projects_near_budget(
         filters, limit=limit, sort=sort, skip_names=skip_names
     )
     asked_max = filters.get("max_price")
-    if rows or asked_max is None:
+    if (rows or asked_max is None or filters.get("strict_developer") or filters.get("strict_budget")
+            or (filters.get("exclusive_max_price") and not filters.get("allow_related_results"))):
         return rows, total, None
     loose = {
         key: value
@@ -886,7 +919,11 @@ def agent_projects(
             parts.append(clause)
             params.extend(extra)
     developers = [str(name).strip() for name in (filters.get("developers") or []) if str(name).strip()]
-    if developers:
+    strict_developer = bool(developers and filters.get("strict_developer"))
+    if strict_developer:
+        parts.append("upper(btrim(developer_group)) = any(%s::text[]) and nullif(btrim(developer), '') is not null")
+        params.append([developer.upper() for developer in developers])
+    elif developers:
         parts.append("(developer ilike any(%s::text[]) or developer_group ilike any(%s::text[]))")
         params.extend([_likes(developers)] * 2)
     name = str(filters.get("name") or "").strip()
@@ -894,12 +931,7 @@ def agent_projects(
     for token in tokens:
         parts.append("name ilike %s")
         params.append(_likes([token])[0])
-    if _wants_villa(filters):
-        # Townhouses are registered as villas; a studio tower must not answer a townhouse ask (ACOT QA AI-015).
-        parts.append(
-            "upper(name) in (select upper(project_name_prop_ai) from propai_sales "
-            "where property_type_en = 'Villa' or property_sub_type_en ilike '%%townhouse%%')"
-        )
+    sale_filters = _browse_sale_filters(filters)
     if filters.get("handover_year") is not None:
         parts.append("extract(year from end_date) = %s")
         params.append(int(filters["handover_year"]))
@@ -947,11 +979,13 @@ def agent_projects(
     # project. Without this the 200 candidates were the first 200 by name and everything after "Ag..." was never seen.
     band_join, band_params, band_select = "", [], ""
     lo, hi = filters.get("min_price"), filters.get("max_price")
-    if lo is not None or hi is not None:
+    exclusive_max = filters.get("exclusive_max_price", False)
+    if lo is not None or hi is not None or sale_filters:
         median = "percentile_cont(0.5) within group (order by sale_price)"
         band_where = [
             CLEAN_SALE, "coalesce(project_name_prop_ai, '') <> ''",
             f"instance_date >= current_date - interval '{int(RECENT_SALE_MONTHS)} months'",
+            *sale_filters,
         ]
         having = []
         if filters.get("bedrooms") is not None:
@@ -961,11 +995,16 @@ def agent_projects(
             having.append(f"{median} >= %s")
             band_params.append(lo)
         if hi is not None:
-            having.append(f"{median} <= %s")
+            having.append(f"{median} {'<' if exclusive_max else '<='} %s")
             band_params.append(hi)
+        by_location = strict_developer or bool(sale_filters)
+        sale_key = "location_key_project" if by_location else "project_name_prop_ai"
+        project_key = "location_key" if by_location else "name"
+        band_having = f"having {' and '.join(having)}" if having else ""
         band_join = (
-            f"join (select upper(project_name_prop_ai) as band_name, {median} as band_price from propai_sales "
-            f"where {' and '.join(band_where)} group by 1 having {' and '.join(having)}) band on band.band_name = upper(name)"
+            f"join (select upper({sale_key}) as band_key, {median} as band_price from propai_sales "
+            f"where {' and '.join(band_where)} group by 1 {band_having}) band "
+            f"on band.band_key = upper(propai_projects.{project_key})"
         )
         band_select = ", band_price"
         if sort == "priciest":
@@ -974,10 +1013,10 @@ def agent_projects(
             ranked = "band_price asc nulls last, name"
     rows = fetch(
         f"""
-        select key, name, developer, area, master_project, offplan_status, end_date, description
+        select key, location_key, name, developer, area, master_project, offplan_status, end_date, description
         from (
             select distinct on (upper(name))
-                   key, name, developer, area, master_project, offplan_status, end_date,
+                   key, location_key, name, developer, area, master_project, offplan_status, end_date,
                    left(description, 400) as description{band_select}
             from propai_projects
             {band_join}
@@ -1033,8 +1072,14 @@ def agent_projects(
             "brochure_url": None,
         })
     bedrooms = filters.get("bedrooms")
-    _add_sale_facts(projects, bedrooms=bedrooms)
-    _add_rent_yield(projects, bedrooms=bedrooms)
+    if strict_developer or sale_filters:
+        for project, row in zip(projects, rows):
+            project["location_key"] = row.get("location_key")
+            project["sale_evidence_scoped"] = True
+        _add_sale_facts(projects, bedrooms=bedrooms, by_location=True, sale_filters=sale_filters)
+    else:
+        _add_sale_facts(projects, bedrooms=bedrooms)
+        _add_rent_yield(projects, bedrooms=bedrooms)
     if communities:
         projects = drop_numbered_siblings(projects, communities)
         # Soft reject only: drop rows that clearly name a *different* marketing
@@ -1081,7 +1126,7 @@ def agent_projects(
             project for project in projects
             if project.get("price")
             and (lo is None or project["price"] >= lo)
-            and (hi is None or project["price"] <= hi)
+            and (hi is None or project["price"] < hi or (not exclusive_max and project["price"] == hi))
             # Budget answers only from recent recorded sales — never stale catalog.
             and (project.get("last_sold_on") or project.get("last_sale"))
         ]
@@ -1116,7 +1161,7 @@ def agent_projects(
     return projects, total
 
 
-def recent_sales(name, limit: int = 8, per_project: int = 5, offset: int = 0, *, months=None, year=None, month=None) -> dict:
+def recent_sales(name, limit: int = 8, per_project: int = 5, offset: int = 0, *, months=None, year=None, month=None, bedrooms=None) -> dict:
     """Recent recorded sales for the named projects.
 
     Newest sale first overall (bi-daily loads stay on top). Each project still
@@ -1146,6 +1191,9 @@ def recent_sales(name, limit: int = 8, per_project: int = 5, offset: int = 0, *,
     per = max(1, min(int(per_project or 5), 8))
     start = max(0, int(offset or 0))
     window_parts, window_params = _sale_date_window(months, year, month)
+    if bedrooms is not None:
+        window_parts.append("bedrooms = %s")
+        window_params = (*window_params, bedrooms)
     window_sql = " and " + " and ".join(window_parts) if window_parts else ""
     rows = fetch(
         f"""
@@ -1299,6 +1347,8 @@ def latest_sales(
     sales_scope: dict | None = None,
     months: int | None = None,
     project_key: str | None = None,
+    max_price: int | None = None,
+    exclusive_max_price: bool = False,
 ) -> dict:
     """Newest recorded sales, optionally limited to one Dubai area or project name."""
     cap = max(1, min(int(limit or 8), 15))
@@ -1312,7 +1362,8 @@ def latest_sales(
     text = str(place or "").strip()
     if text.casefold() == "dubai":
         text = ""
-    project_row = _exact_project_row(text) if text and not catalog_place_level and not project_key else None
+    registered_master = _REGISTERED_SALE_MASTERS.get(text.casefold())
+    project_row = _exact_project_row(text) if text and not catalog_place_level and not project_key and not registered_master else None
     if project_row and project_row.get("master_project") and (
         " ".join(project_row["name"].upper().split()) == " ".join(project_row["master_project"].upper().split())
     ):
@@ -1326,6 +1377,9 @@ def latest_sales(
         extra_parts, extra_params = _cohort_sales_scope(sales_scope, text)
         parts.extend(extra_parts)
         params.extend(extra_params)
+    elif registered_master:
+        parts.append("upper(btrim(master_project_prop_ai)) = %s")
+        params.append(registered_master)
     elif project_row:
         # Named project (AC3 / The Woods at Sobha Sanctuary): keep building/plot
         # sales and resolve short sale-table titles under the same master.
@@ -1356,6 +1410,9 @@ def latest_sales(
             params.append(int(float(bedrooms)))
         except (OverflowError, TypeError, ValueError):
             pass
+    if type(max_price) is int and max_price > 0:
+        parts.append("sale_price < %s" if exclusive_max_price else "sale_price <= %s")
+        params.append(max_price)
     if year is not None and month is not None:
         parts.append("extract(year from instance_date) = %s")
         parts.append("extract(month from instance_date) = %s")
@@ -1546,6 +1603,9 @@ def count_sales(
         extra_parts, extra_params = _cohort_sales_scope(sales_scope, text)
         parts.extend(extra_parts)
         params.extend(extra_params)
+    elif registered_master := _REGISTERED_SALE_MASTERS.get(text.casefold()):
+        parts.append("upper(btrim(master_project_prop_ai)) = %s")
+        params.append(registered_master)
     elif text:
         clause, extra = contains_place_sql(
             ["area_name_prop_ai", "master_project_prop_ai", "project_name_prop_ai"],
@@ -1590,6 +1650,10 @@ def sale_window_stats(
     place=None,
     bedrooms=None,
     months: int | None = 12,
+    *,
+    year: int | None = None,
+    month: int | None = None,
+    include_mean: bool = False,
 ) -> dict:
     """Evidence behind a cheapest/highest answer: how many sales, min/median/max price.
 
@@ -1618,7 +1682,12 @@ def sale_window_stats(
     if bedrooms is not None and bedrooms != "":
         parts.append("bedrooms = %s")
         params.append(int(float(bedrooms)))
-    if months is not None:
+    if year is not None:
+        start = date(year, month or 1, 1)
+        end = date(year + (month in {None, 12}), 1 if month in {None, 12} else month + 1, 1)
+        parts.append("instance_date >= %s and instance_date < %s")
+        params.extend((start, end))
+    elif months is not None:
         parts.append("instance_date >= current_date - (%s * interval '1 month')")
         params.append(int(months))
     rows = fetch(
@@ -1627,6 +1696,7 @@ def sale_window_stats(
                min(sale_price)::bigint as low,
                max(sale_price)::bigint as high,
                percentile_cont(0.5) within group (order by sale_price)::bigint as median
+               {", round(avg(sale_price))::bigint as mean" if include_mean else ""}
         from propai_sales
         where {' and '.join(parts)}
         """,
@@ -1638,6 +1708,7 @@ def sale_window_stats(
         "low": None if row.get("low") is None else int(row["low"]),
         "high": None if row.get("high") is None else int(row["high"]),
         "median": None if row.get("median") is None else int(row["median"]),
+        **({"mean": None if row.get("mean") is None else int(row["mean"])} if include_mean else {}),
     }
 
 
@@ -2131,6 +2202,16 @@ def list_rents(
     *,
     limit: int = 8,
     sort: str = "newest",
+    annual_min: float | None = None,
+    annual_max: float | None = None,
+    exclusive_max: bool = False,
+    raise_on_error: bool = False,
+    include_median: bool = False,
+    property_types: list[str] | None = None,
+    min_sqft: float | None = None,
+    max_sqft: float | None = None,
+    contract_from=None,
+    contract_before=None,
 ) -> dict:
     """Browse registered rents from propai_rents (not Bayut listings).
 
@@ -2145,50 +2226,80 @@ def list_rents(
         "deleted_at is null",
         "annual_amount > 0",
         "contract_start_date >= date '2025-09-01'",
+        "contract_start_date <= current_date",
+        "lower(coalesce(outlier_flag, '')) not in ('1', 'true')",
         lock,
     ]
     params: list = list(lock_params)
+    for bound, clause in ((contract_from, "contract_start_date >= %s"),
+                          (contract_before, "contract_start_date < %s")):
+        if bound is not None:
+            clauses.append(clause)
+            params.append(bound)
     if beds_min is not None:
         clauses.append("bedrooms >= %s")
         params.append(beds_min)
     if beds_max is not None:
         clauses.append("bedrooms <= %s")
         params.append(beds_max)
+    for value, clause in ((annual_min, "annual_amount >= %s"), (min_sqft, "actual_area_sqft >= %s"),
+                          (max_sqft, "actual_area_sqft <= %s")):
+        if value is not None:
+            clauses.append(clause)
+            params.append(value)
+    if annual_max is not None:
+        clauses.append("annual_amount < %s" if exclusive_max else "annual_amount <= %s")
+        params.append(annual_max)
+    if property_types:
+        clauses.append("lower(btrim(property_type)) = any(%s::text[])")
+        params.append([value.lower() for value in property_types])
     sort_key = str(sort or "newest").lower()
     order = {
         "cheapest": "annual_amount asc nulls last, contract_start_date desc nulls last",
         "priciest": "annual_amount desc nulls last, contract_start_date desc nulls last",
+        "largest": "actual_area_sqft desc nulls last, contract_start_date desc nulls last",
+        "best_value": "annual_amount / nullif(actual_area_sqft, 0) asc nulls last, contract_start_date desc nulls last",
         "newest": "contract_start_date desc nulls last, annual_amount asc nulls last",
     }.get(sort_key, "contract_start_date desc nulls last, annual_amount asc nulls last")
     cap = max(1, min(int(limit or 8), 20))
     where = " and ".join(clauses)
+    cohort = f"""with registered_units as (
+        select distinct on (pai_contract_id, unit_seq)
+               pai_contract_id, unit_seq, property_type, bedrooms, actual_area_sqft, annual_amount,
+               contract_start_date, area_name_prop_ai, master_project_prop_ai, project_name_prop_ai, building_name_prop_ai
+        from propai_rents where {where}
+        order by pai_contract_id, unit_seq, updated_at desc nulls last, contract_start_date desc
+    )"""
     try:
-        total = fetch(
-            f"select count(*)::int as n from propai_rents where {where}",
+        median_sql = ", percentile_cont(0.5) within group (order by annual_amount)::bigint as median" if include_median else ""
+        summary = fetch(
+            f"{cohort} select count(*)::int as n{median_sql} from registered_units",
             tuple(params),
-        )[0]["n"]
+        )[0]
         rows = fetch(
             f"""
-            select pai_contract_id, property_type, bedrooms, actual_area_sqft, annual_amount,
-                   contract_start_date, area_name_prop_ai, master_project_prop_ai,
-                   project_name_prop_ai, building_name_prop_ai
-            from propai_rents
-            where {where}
+            {cohort}
+            select * from registered_units
             order by {order}
             limit %s
             """,
             tuple([*params, cap]),
         )
     except Exception:
+        if raise_on_error:
+            raise
         return {"matching_listings": 0, "listings": [], "note": "Prop-AI rent search failed."}
     listings = [_rent_row_public(row) for row in (rows or [])]
-    return {
-        "matching_listings": int(total or 0),
+    result = {
+        "matching_listings": int(summary["n"] or 0),
         "showing": len(listings),
         "sorted_by": sort,
         "listings": listings,
         "note": "Registered Prop-AI rents (propai_rents), not advertised Bayut listings.",
     }
+    if include_median:
+        result.update(median_annual_rent_aed=summary.get("median"), coverage_start="2025-09-01")
+    return result
 
 
 def rent_stats(areas=None, beds_min=None, beds_max=None) -> dict | None:
@@ -2401,7 +2512,7 @@ _OUTSIDE_DUBAI = {
     "hyderabad", "kolkata", "calcutta", "pune", "ahmedabad", "kochi", "goa",
     "anantapur", "vijayawada", "visakhapatnam", "tirupati", "warangal",
     "coimbatore", "madurai", "mysore", "mysuru", "nagpur", "jaipur", "lucknow",
-    "london", "manchester", "paris", "berlin", "rome", "madrid",
+    "london", "manchester", "birmingham", "paris", "berlin", "rome", "madrid",
     "new york", "nyc", "los angeles", "toronto", "singapore", "hong kong",
     "tokyo", "sydney", "melbourne", "cairo", "istanbul", "moscow",
     "doha", "riyadh", "jeddah", "kuwait", "bahrain", "muscat",
@@ -2516,6 +2627,10 @@ def _fuzzy_dubai_label(compact: str, known: dict[str, str]) -> str | None:
 
 def known_dubai_label(place) -> str | None:
     """Whole-market or a known Dubai community from the static list. Does not query the database."""
+    known = _static_dubai_names()
+    exact = " ".join(str(place or "").strip(" .?!,;:'\"").lower().split())
+    if exact in known:
+        return known[exact]
     raw = _normalize_place(place)
     if not raw:
         whole = re.sub(r"\s+", " ", str(place or "").strip(" .?!,;:'\"")).lower()
@@ -2525,7 +2640,6 @@ def known_dubai_label(place) -> str | None:
     key = raw.lower()
     if key in _WHOLE_MARKET:
         return "Dubai"
-    known = _static_dubai_names()
     if key in known:
         return known[key]
     compact = _compact_place(key)
@@ -2719,7 +2833,7 @@ def project_mention_candidates(question: str | None) -> list[dict]:
     rows = fetch(
         """
         select name, location_key as key, key as catalog_key, master_project, area,
-               developer, end_date, offplan_status, status_group
+               developer, end_date, offplan_status, status_group, left(description, 3600) as description
         from propai_projects
         where (length(name) >= 5 or name ~ '^[A-Za-z]{1,4}[0-9]{1,3}$') and not is_plot
           and location_key is not null
@@ -2743,6 +2857,24 @@ def project_mention_candidates(question: str | None) -> list[dict]:
         if not any(existing["key"] == row["key"] for _, _, existing in matches):
             matches.append((*match.span(), row))
     return [row for _, _, row in matches]
+
+
+def exact_project_candidates(subject: str) -> list[dict]:
+    """Find the whole project name when the buyer explicitly asks for a named fact."""
+    normalized = re.sub(r"[^A-Z0-9]", "", subject.upper())
+    if not normalized:
+        return []
+    return fetch(
+        """
+        select distinct on (location_key) name, location_key as key, key as catalog_key,
+               master_project, area, developer, end_date, offplan_status, status_group
+        from propai_projects
+        where not is_plot and location_key is not null
+          and regexp_replace(upper(name), '[^A-Z0-9]', '', 'g') = %s
+        order by location_key, key limit 8
+        """,
+        (normalized,),
+    ) or []
 
 
 def project_in_question(question: str | None) -> dict | None:
@@ -2990,13 +3122,13 @@ def _doc_links(value) -> list[str]:
     return [value] if isinstance(value, str) and value.startswith("http") else []
 
 
-def project_documents_for_question(question: str | None) -> dict | None:
+def project_documents_for_question(question: str | None, *, exact_name: str | None = None) -> dict | None:
     """The named project's official documents (brochure, floor plans, masterplan) with fresh links, or None.
 
     ACOT QA R06 / AI-013: the brochure is on file for 1,400+ projects but was never shown. Prop-AI links are signed
     for one hour, so they are fetched live; "Creek Beach Surf" must match "Creek Beach - Surf".
     """
-    text = re.sub(r"[^A-Z0-9]", "", (question or "").upper())
+    text = re.sub(r"[^A-Z0-9]", "", (exact_name or question or "").upper())
     if len(text) < 5:
         return None
     rows = fetch(
@@ -3004,10 +3136,11 @@ def project_documents_for_question(question: str | None) -> dict | None:
         select name, location_key as key, master_project, area, developer
         from propai_projects
         where coalesce(name, '') <> '' and length(name) >= 5 and not is_plot
-          and position(regexp_replace(upper(name), '[^A-Z0-9]', '', 'g') in %s) > 0
+          and case when %s then regexp_replace(upper(name), '[^A-Z0-9]', '', 'g') = %s
+                   else position(regexp_replace(upper(name), '[^A-Z0-9]', '', 'g') in %s) > 0 end
         order by length(name) desc limit 5
         """,
-        (text,),
+        (bool(exact_name), text, text),
     )
     row = next((r for r in rows or [] if not known_dubai_label(r.get("name"))), None)
     if not row:
@@ -3035,3 +3168,17 @@ def latest_sale_record(project_name: str | None) -> dict | None:
         (project_name,),
     )
     return rows[0] if rows else None
+
+
+def sales_on_project_dates(project_key: str, dates: list) -> list[dict]:
+    """Return transaction fields together for a project-card correction."""
+    return fetch(
+        f"""
+        select distinct instance_date::date as sold_on, sale_price::bigint as price, bedrooms,
+               transaction_id
+        from propai_sales
+        where {CLEAN_SALE} and location_key_project = %s and instance_date::date = any(%s::date[])
+        order by sold_on desc, price desc, transaction_id
+        """,
+        (project_key, dates),
+    )
