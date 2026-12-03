@@ -407,6 +407,18 @@ def contextual_market_resolution(question, memory, decision):
     if subject not in {"area", "named_project", "shown_projects"}:
         subject = "named_project" if result.get("project") else "area" if result.get("place") else "unspecified"
     result["subject"] = subject
+    if action == "recommend" and subject == "area" and result.get("place"):
+        # Preserve the difference between the buyer's goal and the legacy
+        # recommendation handler's inferred investment default.
+        result["general_area_shortlist"] = (
+            not continuing and decision.get("ready") is not True and decision.get("kind") in (None, "filtered", "open_best")
+            and not any(decision.get(key) for key in ("purpose", "attribute", "requested_metric", "qualifiers"))
+            and not any(item.get("field") not in {"area", "place"} and item.get("value") not in (None, "false")
+                        for item in (decision.get("constraints") or []) if isinstance(item, dict))
+            and str(decision.get("goal") or "").casefold() not in {
+                "budget", "invest", "investment", "family", "live", "buy_to_live", "afford", "yield", "ready",
+            }
+        )
     if subject == "shown_projects" and action == "sales_list":
         result["project_refs"] = _shown_projects(memory)
     if action in {"sales_count", "sales_list"} and subject == "unspecified":

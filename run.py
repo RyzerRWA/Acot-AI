@@ -2381,6 +2381,8 @@ def _route_from_turn_resolution(resolution: dict, question: str | None = None) -
         route["budget_aed"] = resolution["budget_aed"]
     if resolution.get("kind"):
         route["kind"] = resolution["kind"]
+    if resolution.get("general_area_shortlist"):
+        route["general_area_shortlist"] = True
     route["source_question"] = (
         resolution.get("source_question") or route.get("source_question")
     )
