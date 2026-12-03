@@ -615,6 +615,14 @@ Cash-on-cash = (NOI - annual interest or debt service) / (cash put in). Cash put
 (1m price with a 750k loan and 50k fees = 300k), or deposit + closing costs when those are given instead. Break-even
 borrowing rate = the interest rate at which the levered cash-on-cash equals the all-cash yield, unless the buyer
 defines it differently. IRR cash flows: money paid out is negative, received is positive, one entry per year.
+When the answer needs only calculations and comparative conclusions from buyer-provided inputs, also return
+"comparisons" as an array. Each entry has "metric"
+(a short English label), "unit" ("AED" or "%"), "prefer" ("higher" or "lower"), and "options". Each option has
+"label" (copy its exact name from a buyer message), "current" (the full arithmetic expression) and "previous"
+(the expression using the original inputs, or null when no earlier ranking was requested).
+When the buyer asks whether a changed assumption affects winners, supply both previous and current expressions
+for every option and metric. Retain unchanged inputs. Give expressions built from the supplied operands,
+not computed totals or predicted winners. Omit comparisons for cases that require outside evidence.
 Return {{"calcs": []}} if nothing needs computing.
 
 Earlier turns:
@@ -632,6 +640,85 @@ def _format(value) -> str:
         return "undefined"
     text = f"{value:,.2f}" if abs(value) >= 100 else f"{value:,.4f}"
     return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def comparison_result(plan_text, buyer_text, *, one_sentence=False):
+    """Render rankings from evaluated operands, including ties and comparison edits."""
+    match = re.search(r"\{[\s\S]*\}", plan_text or "")
+    try:
+        comparisons = json.loads(match[0]).get("comparisons") if match else None
+    except (ValueError, AttributeError):
+        return None
+    if not isinstance(comparisons, list) or not 1 <= len(comparisons) <= 4:
+        return None
+    inputs = {_amount(match) for match in re.finditer(_MONEY, buyer_text.replace(",", ""), re.I)}
+    summaries, rows = [], []
+    edited = None
+    seen_metrics = set()
+    for comparison in comparisons:
+        if not isinstance(comparison, dict):
+            return None
+        metric, unit, prefer, options = (comparison.get(key) for key in ("metric", "unit", "prefer", "options"))
+        if (not isinstance(metric, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9 /-]{1,38}", metric)
+                or metric.casefold() in seen_metrics or unit not in ("AED", "%") or prefer not in ("higher", "lower")
+                or not isinstance(options, list) or not 2 <= len(options) <= 4):
+            return None
+        seen_metrics.add(metric.casefold())
+        current, previous = {}, {}
+        for option in options:
+            if not isinstance(option, dict):
+                return None
+            label = option.get("label")
+            if (not isinstance(label, str) or not re.fullmatch(r"[\w .'-]{1,40}", label)
+                    or label.casefold() in {key.casefold() for key in current}
+                    or not re.search(rf"(?<!\w){re.escape(label)}(?!\w)", buyer_text, re.I)):
+                return None
+            for field, values in (("current", current), ("previous", previous)):
+                expr = option.get(field)
+                if expr is None and field == "previous":
+                    continue
+                if not isinstance(expr, str) or not re.fullmatch(r"[\d. +*/()-]{1,100}", expr) or "**" in expr or "//" in expr:
+                    return None
+                operands = {Decimal(n) for n in re.findall(r"\d+(?:\.\d+)?", expr)}
+                if not operands & inputs or operands - inputs - {Decimal(n) for n in (0, 1, 12, 100)}:
+                    return None
+                try:
+                    value = evaluate(expr)
+                except (ValueError, ArithmeticError, SyntaxError):
+                    return None
+                if not isinstance(value, (int, float)) or not math.isfinite(value):
+                    return None
+                values[label] = (value, expr)
+        if previous and previous.keys() != current.keys():
+            return None
+        if edited is not None and edited != bool(previous):
+            return None
+        edited = bool(previous)
+        choose = max if prefer == "higher" else min
+
+        def winners(values):
+            best = choose(result[0] for result in values.values())
+            return [label for label, (value, _) in values.items() if math.isclose(value, best, rel_tol=1e-10, abs_tol=1e-10)]
+
+        current_winners = winners(current)
+        outcome = (f"{' and '.join(current_winners)} tie" if len(current_winners) > 1
+                   else f"{current_winners[0]} leads")
+        if edited:
+            outcome += " (unchanged)" if current_winners == winners(previous) else f" (previously {' and '.join(winners(previous))})"
+        display_metric = metric[0].upper() + metric[1:]
+        summaries.append(f"**{display_metric}** — {outcome}")
+        for label, (value, expr) in current.items():
+            result = f"{value:,.2f}%" if unit == "%" else f"AED {value:,.2f}".removesuffix(".00")
+            readable = re.sub(r"\d+(?:\.\d+)?", lambda number: f"{Decimal(number[0]):,f}", expr)
+            operators = {"+": "+", "-": "−", "*": "×", "/": "÷"}
+            readable = re.sub(r"\s*([+*/-])\s*", lambda operator: f" {operators[operator[1]]} ", readable)
+            rows.append((display_metric, label, readable, result))
+    lead = ", and ".join(summaries) + "."
+    if one_sentence:
+        return lead
+    table = ["| Measure | Option | Calculation | Result |", "|---|---|---|---:|",
+             *[f"| {metric} | {label} | {expr} | {result} |" for metric, label, expr, result in rows]]
+    return lead + "\n\n" + "\n".join(table)
 
 
 def results_block(plan_text: str | None) -> str | None:

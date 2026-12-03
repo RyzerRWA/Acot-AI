@@ -7161,8 +7161,11 @@ async def _route_market_turn(question, components, timing_ms, ask_started, *, de
 def _evidence_metric_turn(question, memory, decision):
     from app.answers.area_comparison import areas_in
     from app.answers.market_evidence import asks_to_verify_unidentified_source, evidence_limitation, stock_share
+    from app.answers.public_language import wants_one_sentence
 
     metric = "source_verification" if asks_to_verify_unidentified_source(question) else decision.get("metric")
+    if metric == "asking_inventory" and decision.get("requested_metric") == "current_rent":
+        metric = "current_rent"
     raw_timing = decision.get("timing") or ""
     timing = raw_timing if raw_timing.casefold() in question.casefold() else ""
     if metric == "stock_share" and (share := stock_share(question, decision)):
@@ -7176,10 +7179,17 @@ def _evidence_metric_turn(question, memory, decision):
     place = " and ".join(areas) if len(areas) > 1 else (named_place or next(iter(areas), None) or extract_place(question) or "")
     verified = place and (areas or place.casefold() in question.casefold())
     scope = place.title() if verified and place.isupper() else place if verified else ""
-    limitation = evidence_limitation(metric, scope=scope, timing=timing)
+    concise_availability = (metric == "unit_availability" and wants_one_sentence(question)
+                            and not any(decision.get(key) for key in ("qualifiers", "budget_aed", "comparison"))
+                            and not decision.get("ready") and decision.get("beds") is None)
+    limitation = evidence_limitation(metric, scope=scope, timing=timing, one_sentence=concise_availability)
     if not limitation:
         return None
     if metric == "unit_availability":
+        if concise_availability:
+            result = _fast_answer(question, limitation)
+            result["advice_kind"] = "market_evidence"
+            return result
         from app.answers.advice_turn import availability_clarifier
 
         stated_beds = parse_bedrooms(question)
@@ -7230,6 +7240,19 @@ def _execute_reviewed_sales(question, memory, decision):
     named = resolved.get("project") or (projects[0].get("name") if len(projects) == 1 else None)
     if not (named or (resolved.get("subject") == "area" and resolved.get("place"))):
         return None
+    if named and " by " in named.casefold():
+        from app.retrieval.propai_catalog import project_mention_candidates
+
+        # A developer-qualified label may be longer than the catalog name.
+        # Only shorten it when the retrieved developer supports the qualifier.
+        matches = []
+        for candidate in project_mention_candidates(named):
+            prefix = candidate["name"].casefold() + " by "
+            developer = str(candidate.get("developer") or "").casefold()
+            if named.casefold().startswith(prefix) and named[len(prefix):].strip().casefold() in developer:
+                matches.append(candidate)
+        if len(matches) == 1:
+            named = matches[0]["name"]
     updates = state_updates_from_resolution(resolved)
     updates["place"] = named or resolved["place"]
     if named:
@@ -7519,13 +7542,22 @@ async def _prepare_acot_turn_inner(
             coverage_context["decision"] = decision
             timing_ms["context_resolve"] = _elapsed_ms(resolve_started)
             route = (decision or {}).get("route")
-            if components.get("_reviewed_route") and (decision or {}).get("requested_action") == "sales_list":
+            if components.get("_judge_staged") and (decision or {}).get("requested_action") == "sales_list":
                 reviewed = await asyncio.to_thread(_execute_reviewed_sales, question, conversation_memory, decision)
                 if reviewed:
                     reviewed.update(timing_ms=timing_ms, ask_started=ask_started, rag_chain=rag_chain,
                                     conversation_memory=conversation_memory)
                     return reviewed
-            if route == "conversation_recall":
+            if (decision or {}).get("requested_action") == "calculate" and decision.get("information_source") == "none":
+                kind = "calc"
+                if route == "buyer_calculation":
+                    answer_text = verify_buyer_calculation(routing_question, decision)
+                    coverage_context["verified_calculation"] = bool(answer_text)
+                if not answer_text:
+                    answer_text = await advice_answer(routing_question, conversation_memory, llm_generate, calculation=True)
+                if not answer_text:
+                    answer_text = "I couldn’t verify the calculation using the assumptions you provided."
+            elif route == "conversation_recall":
                 from app.answers.conversation_recall import render_recall
 
                 answer_text = render_recall(conversation_memory, decision)
@@ -8237,7 +8269,7 @@ _NO_ANSWER = ("I couldn't complete that answer right now because the AI service 
               "Please try again in a moment.")
 
 
-def _finalize_acot_turn(prepared, answer, answer_started):
+def _finalize_acot_turn(prepared, answer, answer_started, *, defer_freshness=False):
     prepared = _ensure_prepared_turn(prepared)
     answer = public_answer_text(answer)
     timing_ms = dict(prepared.get("timing_ms") or {})
@@ -8268,7 +8300,7 @@ def _finalize_acot_turn(prepared, answer, answer_started):
         investment_analysis=prepared.get("investment_analysis"),
     )
     response.setdefault("meta", {})["timing_ms"] = timing_ms
-    if prepared.get("advice_kind") in {"recall", "validation_limitation"}:
+    if defer_freshness or prepared.get("advice_kind") in {"recall", "validation_limitation"}:
         response["meta"]["data_through"] = None
     else:
         try:
@@ -8327,7 +8359,8 @@ async def _prepare_chat_turn(question, components, language, *, repair_decision=
         companion_suffix = prepared.pop("companion_suffix", None)
         if companion_suffix:
             answer += f"\n\n{companion_suffix}"
-        answer = _with_requirement_coverage(prepared, answer)
+        if not components.get("_judge_staged"):
+            answer = _with_requirement_coverage(prepared, answer)
         prepared.pop("requirements", None)
         if components.get("_judge_staged"):
             prepared["response_judge_original_language_answer"] = public_answer_text(answer)
@@ -8420,7 +8453,9 @@ async def _judged_candidate(question, working, language, *, streaming=False, rep
     brief = getattr(working.get("conversation_memory"), "buyer_brief", None)
     if brief and (prepared.get("response_judge_router") or {}).get("information_source") in {"conversation", "both"}:
         evidence["current_session_brief"] = brief
-    return prepared, public_answer_text(_with_requirement_coverage(prepared, answer))
+    # The judge receives the requirement statuses separately. Lexical diagnostic
+    # notes are not part of the candidate and must not contradict verified facts.
+    return prepared, public_answer_text(answer)
 
 
 async def _review_and_repair(question, components, memory, language, *, streaming=False):
@@ -8445,7 +8480,7 @@ async def _grade_and_correct(question, components, original_context, prepared, a
 
     memory = components.get("conversation_memory")
     generate = _llm_generate_from(memory, components)
-    structured = getattr(getattr(generate, "__self__", None), "generate_structured", None)
+    structured = validation.judge_generator(getattr(generate, "__self__", None))
     payload = validation.evaluation_payload(question, original_context, prepared, answer, language)
     first = await validation.review(payload, structured)
     if not first:
@@ -8516,14 +8551,14 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
                 if key in working:
                     components[key] = working[key]
         else:
-            answer = ("मैं इस जवाब की पुष्टि नहीं कर सका। कृपया प्रॉपर्टी, इलाका या ज़रूरी शर्त स्पष्ट करें, या फिर से कोशिश करें।"
-                      if language == "hi" else
-                      "I couldn’t verify an answer for this request. Please confirm the property, area, or key requirement, or try again.")
+            from app.answers.response_validation import limitation
+
+            answer = limitation(prepared, status.get("stage"), language)
             prepared = _fast_answer(question, answer)
             prepared["advice_kind"] = "validation_limitation"
         prepared.update(question=question, conversation_memory=memory, fast_answer=answer, use_fast=True)
         prepared["response_judge_status"] = status
-        return prepared, _finalize_acot_turn(prepared, answer, answer_started)
+        return prepared, _finalize_acot_turn(prepared, answer, answer_started, defer_freshness=streaming)
 
 
 def _iter_typewriter_pieces(text):
@@ -8946,14 +8981,17 @@ async def stream_acot(
         )
         answer = response["answer"]
         yield "meta", {"type": "meta", "sources": _stream_sources(prepared)}
-        if mode == "voice":
-            yield "speech", {"type": "speech", "text": answer}
         for piece in _iter_typewriter_pieces(answer):
             yield "delta", {"type": "delta", "text": piece}
         if response.get("followups"):
             yield "followups", {"type": "followups", "questions": response["followups"]}
         if mode == "voice":
+            yield "speech", {"type": "speech", "text": answer}
             yield "speech_done", {"type": "speech_done", "ok": True}
+        if prepared.get("advice_kind") not in {"recall", "validation_limitation", "calc"}:
+            from app.listings.tools import latest_sale_date
+
+            response["meta"]["data_through"] = await asyncio.to_thread(latest_sale_date)
         yield "done", response
         return
 

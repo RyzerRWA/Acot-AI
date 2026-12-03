@@ -84,6 +84,35 @@ def reference():
         "H14": {"a_net_aed": 35_000, "a_yield_pct": Decimal("4.67"),
                 "b_net_aed": 37_000, "b_yield_pct": Decimal("4.00")},
         "H16": exact_projects("4B Living"),
+        "Q04": fetch(
+            f"""select project_name_prop_ai as project, instance_date::date as date, sale_price::bigint as price
+            from propai_sales where {CLEAN_SALE} and instance_date is not null
+            and upper(btrim(project_name_prop_ai)) = 'THE HUDSON'
+            order by instance_date desc, transaction_id desc nulls last limit 2"""
+        ),
+        "L09": fetch(
+            f"""select project_name_prop_ai as project, instance_date::date as date, sale_price::bigint as price
+            from propai_sales where {CLEAN_SALE} and instance_date is not null
+            and upper(btrim(project_name_prop_ai)) = '23 MARINA'
+            order by instance_date desc, transaction_id desc nulls last limit 2"""
+        ),
+        "L12": fetch(
+            f"""select date_trunc('month', instance_date)::date as month, count(*) as sales,
+            percentile_cont(0.5) within group (order by sale_price) as median
+            from propai_sales where {CLEAN_SALE}
+            and upper(btrim(master_project_prop_ai)) = 'JUMEIRAH VILLAGE CIRCLE'
+            and development_status = 'Existing' and property_sub_type_en = 'Flat'
+            and instance_date >= '2026-08-01' and instance_date < '2026-10-01'
+            group by 1 order by 1"""
+        ),
+        "L16": fetch(
+            """select contract_start_date::date as date, annual_amount::bigint as annual_rent
+            from propai_rents where deleted_at is null and annual_amount > 0
+            and lower(coalesce(outlier_flag, '')) not in ('1', 'true')
+            and upper(btrim(master_project_prop_ai)) = 'AL FURJAN' and bedrooms = 1
+            and contract_start_date >= '2026-10-01' and contract_start_date < '2026-11-01'
+            order by contract_start_date desc, annual_amount asc limit 6"""
+        ),
     }
 
 

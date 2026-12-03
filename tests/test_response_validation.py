@@ -13,7 +13,7 @@ from app.retrieval.evidence_capture import capture_evidence, record_evidence, re
 
 def _grade(verdict="PASS", stage=None, **checks):
     return {"verdict": verdict, "stage": stage, "reason": "Review reason", "missing": [],
-            "checks": {key: checks.get(key, "pass") for key in validation.CHECKS}}
+            "checks": {key: checks.get(key, "pass") for key in (*validation.CHECKS, *validation.QUALITY_CHECKS)}}
 
 
 def _prepared(question, answer):
@@ -24,6 +24,44 @@ def _prepared(question, answer):
 
 def _components(model=None):
     return {"conversation_memory": ConversationMemory(model)}
+
+
+def test_computed_winners_for_an_edit_can_change_for_one_measure_only():
+    from app.answers.finance_calc import comparison_result
+
+    def comparison(metric, unit, expressions):
+        return {"metric": metric, "unit": unit, "prefer": "higher", "options": [
+            {"label": label, "current": current, "previous": previous}
+            for label, (current, previous) in zip(("Flat A", "Flat B"), expressions)
+        ]}
+
+    text = "Flat A cost AED 800,000, rent AED 54,000, charges AED 11,000. Flat B cost AED 850,000, rent AED 60,000, charges AED 15,000. Change B charges to AED 19,000."
+    plan = {"comparisons": [
+        comparison("Net income", "AED", (("54000-11000", "54000-11000"), ("60000-19000", "60000-15000"))),
+        comparison("Net yield", "%", (("(54000-11000)/800000*100", "(54000-11000)/800000*100"),
+                                        ("(60000-19000)/850000*100", "(60000-15000)/850000*100"))),
+    ]}
+    answer = comparison_result(json.dumps(plan), text)
+    assert "Net income** — Flat A leads (previously Flat B)" in answer
+    assert "Net yield** — Flat A leads (unchanged)" in answer
+    assert "AED 41,000" in answer and "5.38%" in answer
+    assert "\n" not in comparison_result(json.dumps(plan), text, one_sentence=True)
+    plan["comparisons"][0]["options"][1]["current"] = "60000-26000"
+    assert comparison_result(json.dumps(plan), text) is None
+
+
+def test_single_sentence_constraint_and_bilingual_number_equivalence():
+    from app.answers.chat_language import _numbers
+    from app.answers.market_evidence import evidence_limitation
+    from app.answers.public_language import wants_one_sentence
+
+    assert wants_one_sentence("इन शर्तों को एक वाक्य में बताइए।")
+    assert wants_one_sentence("one sentence pls")
+    assert not wants_one_sentence("give me the current price for a one-bedroom home")
+    assert _numbers("AED १६ लाख और 2 bedrooms") == _numbers("AED 1.6m and two bedrooms")
+    assert _numbers("AED 1.6m") != _numbers("AED 1.5m")
+    answer = evidence_limitation("unit_availability", timing="this evening", one_sentence=True)
+    assert "Recorded sales" in answer and answer.count(".") == 1
 
 
 class Model:
@@ -207,7 +245,7 @@ def test_retrieval_retry_uses_existing_router_and_discards_first_attempt(monkeyp
         assert result["answer"] == "Remraam answer"
         assert memory.get_dialogue_state()["place"] == "Remraam"
     else:
-        assert "verify an answer" in result["answer"]
+        assert "verify the requested records" in result["answer"]
         assert memory.get_dialogue_state()["place"] == "Town Square"
         assert not result["data"]["transactions"]
         assert not result.get("followups")
@@ -239,6 +277,32 @@ def test_expired_review_falls_back_without_waiting_for_the_judge(monkeypatch):
     prepared, response = asyncio.run(run._validated_chat_turn("Question", _components(model), "en"))
     assert prepared["response_judge_status"]["verdict"] == "UNAVAILABLE"
     assert "verify an answer" in response["answer"]
+
+
+def test_weak_explanation_does_not_veto_a_correct_answer():
+    payload = validation.evaluation_payload("Price?", {}, {}, "AED 500,000.", "en")
+    model = Model(_grade("PASS", clarity="fail", explanation="fail", usefulness="fail"))
+    result = asyncio.run(validation.review(payload, model.generate_structured))
+    assert result["verdict"] == "PASS"
+
+
+def test_limitations_follow_the_requested_metric_without_claiming_no_records():
+    prepared = {"response_judge_router": {"requested_metric": "time_on_market"}}
+    answer = validation.limitation(prepared, "data_retrieval", "en")
+    assert "same unit" in answer and "completed sale date" in answer
+
+
+def test_sales_repair_resolves_developer_qualified_project(monkeypatch):
+    from app.retrieval import propai_catalog
+
+    monkeypatch.setattr(propai_catalog, "project_mention_candidates", lambda _: [
+        {"name": "Test Tower", "developer": "Second Developer LLC"},
+    ])
+    monkeypatch.setattr(run, "_execute_sales_from_state", lambda question, memory: memory.get_dialogue_state())
+    decision = {"requested_action": "sales_list", "subject": "named_project", "project": "Test Tower by Second Developer",
+                "record_limit": 2}
+    state = run._execute_reviewed_sales("Two recent sales", ConversationMemory(None), decision)
+    assert state["place"] == "Test Tower" and state["limit"] == 2
 
 
 def test_reviewed_sales_uses_the_structured_limit_and_preserves_original_question(monkeypatch):

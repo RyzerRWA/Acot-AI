@@ -61,7 +61,26 @@ if __name__ == "__main__":
     workbook = json.loads((OUTPUTS / "acot-workbook-retest-2026-12-02/cases.json").read_text(encoding="utf-8"))
     unseen = json.loads((HERE / "semantic_cases.json").read_text(encoding="utf-8"))
     assert sum(map(len, workbook)) == 100
-    if "--response-judge-holdout" in sys.argv:
+    if "--response-judge-logical-targeted" in sys.argv:
+        groups = [group for group in json.loads((HERE / "response_logical_holdout.json").read_text(encoding="utf-8"))
+                  if group[0]["id"] in {"L01", "L09"}]
+    elif "--response-judge-logical" in sys.argv:
+        groups = json.loads((HERE / "response_logical_holdout.json").read_text(encoding="utf-8"))
+    elif "--response-judge-logical-regression" in sys.argv:
+        quality = json.loads((HERE / "response_quality_holdout.json").read_text(encoding="utf-8"))
+        older = json.loads((HERE / "response_judge_holdout.json").read_text(encoding="utf-8"))
+        groups = [[case for case in group if case["id"] not in {"Q03", "H04"}]
+                  for group in quality if len(group) > 1]
+        groups += [group for group in older if group[0]["id"] == "H13"]
+    elif "--response-judge-quality-confirm" in sys.argv:
+        groups = [group for group in json.loads((HERE / "response_judge_holdout.json").read_text(encoding="utf-8"))
+                  if group[0]["id"] == "H13"]
+    elif "--response-judge-quality-unseen-confirm" in sys.argv:
+        groups = [group for group in json.loads((HERE / "response_quality_holdout.json").read_text(encoding="utf-8"))
+                  if len(group) > 1]
+    elif "--response-judge-quality" in sys.argv:
+        groups = json.loads((HERE / "response_quality_holdout.json").read_text(encoding="utf-8"))
+    elif "--response-judge-holdout" in sys.argv:
         groups = json.loads((HERE / "response_judge_holdout.json").read_text(encoding="utf-8"))
     elif "--response-judge" in sys.argv:
         groups = json.loads((HERE / "response_judge_unseen.json").read_text(encoding="utf-8"))

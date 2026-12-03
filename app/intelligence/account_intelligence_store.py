@@ -4,7 +4,7 @@ from app.database.postgres import execute, scalar
 
 
 def save_account_intelligence(analysis: dict) -> None:
-    stats = analysis["statistics"]
+    stats = analysis["statistics"]    
 
     execute(
         "select public.save_account_intelligence(%s, %s::jsonb, %s, %s)",

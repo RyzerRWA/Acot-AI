@@ -233,6 +233,9 @@ Never create a new ordering.
 {investment_instruction if question_type == 'investment' else ''}
 
 Now answer the user directly using ONLY the supplied evidence.
+Keep a simple fact concise. For a search, explain the strongest verified matches to the user's constraints.
+For a comparison or investment decision, explain the evidence-backed trade-off, material risk, and what would
+change the conclusion. For a calculation, show the inputs, formula, result, and its practical meaning when relevant.
 """
 
         output_token_budgets = {

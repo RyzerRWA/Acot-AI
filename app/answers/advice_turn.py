@@ -233,7 +233,7 @@ def _history(conversation_memory, limit: int = 8) -> str:
     return "\n".join(lines) or "(none)"
 
 
-async def advice_answer(question: str, conversation_memory, llm_generate) -> str | None:
+async def advice_answer(question: str, conversation_memory, llm_generate, *, calculation=False) -> str | None:
     """The model's answer, or None (no model, or it failed) so the caller falls through to the normal paths."""
     if llm_generate is None:
         return None
@@ -242,11 +242,20 @@ async def advice_answer(question: str, conversation_memory, llm_generate) -> str
     calcs = ""
     prior_question = getattr(conversation_memory, "last_user_question", None)
     kind = advice_kind(question, prior_question)
-    if kind == "calc" or (kind == "challenge" and (_CALC_METRIC.search(question) or _CALC_METRIC.search(prior_question or ""))):
-        from app.answers.finance_calc import PLAN_PROMPT, results_block
+    if calculation or kind == "calc" or (kind == "challenge" and (_CALC_METRIC.search(question) or _CALC_METRIC.search(prior_question or ""))):
+        from app.answers.finance_calc import PLAN_PROMPT, comparison_result, results_block
+        from app.answers.public_language import wants_one_sentence
+        from app.retrieval.evidence_capture import record_evidence
 
         try:
-            block = results_block(await llm_generate(PLAN_PROMPT.format(history=history, question=question.strip())))
+            plan = await llm_generate(PLAN_PROMPT.format(history=history, question=question.strip()))
+            buyer_text = "\n".join([*(turn.get("user_question") or "" for turn in
+                                      (getattr(conversation_memory, "turns", None) or [])[-8:]), question])
+            comparison = comparison_result(plan, buyer_text, one_sentence=wants_one_sentence(question))
+            if comparison:
+                record_evidence("verified_comparison", comparison)
+                return comparison
+            block = results_block(plan)
         except Exception as exc:
             print(f"advice calc plan failed: {exc}")
             block = None
@@ -259,6 +268,9 @@ async def advice_answer(question: str, conversation_memory, llm_generate) -> str
     prompt = PUBLIC_ANSWER_STYLE + "\n\n" + _PROMPT.format(
         history=history, question=question.strip(), today=today, calcs=calcs,
     )
+    if calculation:
+        prompt += ("\nMake the opening conclusion agree with the calculation below it. When comparing an "
+                   "update with the previous scenario, state whether each result or ranking changed.")
     try:
         text = await llm_generate(prompt)
     except Exception as exc:

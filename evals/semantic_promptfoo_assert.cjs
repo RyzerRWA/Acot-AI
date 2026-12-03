@@ -4,6 +4,11 @@ module.exports = (_output, context) => {
   const normalize = text => text.toLowerCase().replace(/\b(\d+)[-\s]+days?\b/g, "$1 days");
   const answer = normalize(row.answer || "");
   if (row.error || row.http_status !== 200 || !answer) issues.push("incomplete stream");
+  if (checks.singleSentence) {
+    const segmenter = new Intl.Segmenter(row.language === "Hindi" ? "hi" : "en", { granularity: "sentence" });
+    const sentences = [...segmenter.segment(row.answer || "")].filter(item => item.segment.trim());
+    if (sentences.length !== 1) issues.push("answer does not meet the one-sentence requirement");
+  }
   for (const value of checks.contains || []) {
     if (!answer.includes(normalize(value))) issues.push(`missing ${value}`);
   }

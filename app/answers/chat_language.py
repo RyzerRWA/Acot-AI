@@ -3,6 +3,7 @@
 import logging
 import re
 from collections import Counter
+from decimal import Decimal
 
 
 _LOG = logging.getLogger(__name__)
@@ -72,7 +73,11 @@ def _numbers(value: str) -> Counter:
     unit_words = r"bedrooms?|beds?|bhk|बेडरूम|बेड|शयनकक्ष"
     value = re.sub(rf"(?<!\S)({'|'.join(bedroom_numbers)})(?=\s*-?\s*(?:{unit_words})(?:\s|\b|$))",
                    lambda match: bedroom_numbers[match[1].lower()], value, flags=re.I)
-    return Counter(re.findall(r"\d+(?:\.\d+)?", value))
+    scales = {"lakh": 100_000, "लाख": 100_000, "crore": 10_000_000, "करोड़": 10_000_000,
+              "million": 1_000_000, "thousand": 1000, "हज़ार": 1000, "हजार": 1000, "k": 1000, "m": 1_000_000}
+    pattern = r"(\d+(?:\.\d+)?)(?:(k|m)\b|\s*(lakh|लाख|crore|करोड़|million|thousand|हज़ार|हजार)(?!\w))?"
+    return Counter(Decimal(match[1]) * scales.get((match[2] or match[3] or "").casefold(), 1)
+                   for match in re.finditer(pattern, value, re.I))
 
 
 def _translation_fallback(answer, prepared):
@@ -217,6 +222,7 @@ async def hindi_answer(answer: str, prepared: dict, generate) -> str:
             "Translate the entire answer below into natural, conversational Hindi written in Devanagari. "
             "Keep the same level of detail and Markdown. Preserve every numeric value, date, AED amount, "
             "URL, project name, developer name, and area name verbatim. Preserve any uncertainty or limits. "
+            "Keep a one-sentence answer to one sentence and preserve the conclusion, including any changed winner or tie. "
             "Return only the translated answer.\n\n" + answer
         ) or "").strip()
     except Exception:

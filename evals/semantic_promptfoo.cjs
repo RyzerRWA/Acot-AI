@@ -1,10 +1,22 @@
 const fs = require("node:fs");
 const unseen = [...require("./semantic_cases.json").flat(), ...require("./coverage_unseen.json").flat(),
   ...require("./recall_unseen.json").flat(), ...require("./conversation_holdout.json").flat(),
-  ...require("./response_judge_unseen.json").flat(), ...require("./response_judge_holdout.json").flat()];
+  ...require("./response_judge_unseen.json").flat(), ...require("./response_judge_holdout.json").flat(),
+  ...require("./response_quality_holdout.json").flat(), ...require("./response_logical_holdout.json").flat()];
 const rows = fs.readFileSync(process.env.ACOT_REPLAY_PATH, "utf8").trim().split(/\r?\n/).map(JSON.parse);
 
 const critical = {
+  "L02": { contains: ["43,000", "42,000", "4.52"], noProjects: true },
+  "L04": { contains: ["34,000", "4.25"], noProjects: true },
+  "L07": { contains: ["Discovery Gardens", "1,150,000"], singleSentence: true },
+  "L08": { contains: ["tonight", "viewing"], singleSentence: true },
+  "L09": { contains: ["9,900,000", "4,500,000", "2026-10-21", "2026-09-18"] },
+  "L12": { contains: ["326", "342"], noTransactions: true },
+  "L13": { contains: ["150", "12", "8"], noProjects: true },
+  "L16": { contains: ["October 2026", "47,000", "2026-10-31"], noTransactions: true },
+  "L18": { contains: ["70,000", "gross"], noProjects: true },
+  "L19": { contains: ["1,361", "1,420", "registered"], noProjects: true },
+  "Q05": { contains: ["viewing", "this evening"], singleSentence: true },
   "AI-002": { contains: ["450,000", "441,176", "waterfront", "Change the location first"] },
   "AI-008": { contains: ["accessible route", "step-free"], forbids: ["verify current availability"] },
   "AI-012": { contains: ["Emaar", "under AED 2,000,000", "active resale", "sale recorded"] },

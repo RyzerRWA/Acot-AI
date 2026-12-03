@@ -39,6 +39,11 @@ REQUIREMENTS = {
         "a specific building and unit, dated confirmation of its status, and an accepted viewing slot if a viewing is requested",
         "A completed unit can still be occupied. Project completion and previous transactions cannot establish vacant possession.",
     ),
+    "current_rent": EvidenceRequirement(
+        "current rent",
+        "recent dated rental listings or registered leases for comparable units in the project",
+        "Recorded sales cannot tell you what a unit rents for. A listing shows the asking rent, while a registered lease shows the rent agreed.",
+    ),
     "accessibility_route": EvidenceRequirement(
         "an exact accessible route",
         "the building entrance, destination entrance and a current step-free route between them, including verified lifts, crossings and pavement access",
@@ -52,12 +57,16 @@ REQUIREMENTS = {
 }
 
 
-def evidence_limitation(metric: str, *, scope: str = "", timing: str = "") -> str | None:
+def evidence_limitation(metric: str, *, scope: str = "", timing: str = "", one_sentence=False) -> str | None:
     """Return the requirements for the selected measure, without producing a proxy result."""
     requirement = REQUIREMENTS.get(metric)
     if requirement is None:
         return None
     where = f" in **{scope}**" if scope else ""
+    if one_sentence and metric == "unit_availability":
+        when = f" for **{timing}**" if timing else ""
+        return (f"Recorded sales don’t confirm viewing availability{where}{when}, "
+                "so you would need dated confirmation for the unit and an agreed viewing time.")
     when = f" Your stated timing is **{timing}**." if timing else ""
     return (
         f"I can’t verify {requirement.measure}{where} from the available records.{when} "
