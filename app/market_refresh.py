@@ -113,9 +113,12 @@ def _run(trigger: str, run_id: int, lock: psycopg.Connection):
         added = {j: _count(j) - before[j] for j in JOBS}
         if unfinished:
             status = "partial"  # the request allowance or Prop-AI's rate limit stopped it; the next run carries on
-        for view in VIEWS:  # the figures people see are built from the rows just loaded
+        for view in VIEWS:
             with _get_pool().connection() as c:
-                c.execute(f"refresh materialized view public.{view}")
+                # These populated views have unique indexes in migrations 015/016.
+                # Keep the previous snapshot readable while PostgreSQL builds the new one.
+                c.execute("set local lock_timeout = '10s'")
+                c.execute(f"refresh materialized view concurrently public.{view}")
         try:
             log.info("market refresh saved %s new embeddings", _backfill_embeddings())
         except Exception:  # synced market data is usable; retry missing vectors during the next refresh

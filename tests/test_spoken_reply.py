@@ -144,7 +144,7 @@ def test_failed_spoken_reply_ends_cleanly():
 def _collect(mode, monkeypatch, llm):
     prepared = prepared_with(rag_chain=FakeRagChain(llm))
 
-    async def fake_prepare(question, components):
+    async def fake_prepare(question, components, *, semantic_decision=None, input_question=None):
         return prepared
 
     monkeypatch.setattr(run, "_prepare_acot_turn", fake_prepare)
@@ -188,7 +188,7 @@ def test_voice_mode_still_answers_when_spoken_reply_fails(monkeypatch):
         rag_chain=FakeRagChain(FakeLLM(fail=True)),
     )
 
-    async def fake_prepare(question, components):
+    async def fake_prepare(question, components, *, semantic_decision=None, input_question=None):
         return prepared
 
     monkeypatch.setattr(run, "_prepare_acot_turn", fake_prepare)

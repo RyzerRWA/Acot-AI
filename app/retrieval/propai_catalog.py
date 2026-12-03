@@ -18,7 +18,7 @@ import re
 import time
 from datetime import date, datetime
 
-from app.database.postgres import CLEAN_SALE, fetch
+from app.database.postgres import CLEAN_SALE, DUBAI_TODAY_SQL, fetch
 from app.listings.tools import ALIASES
 from app.retrieval.place_lock import (
     asked_keys,
@@ -546,6 +546,14 @@ _CATALOG_LABELS = {
     "dubai silicon oasis": ("SILICON OASIS", "master"),
     "al jaddaf": ("AL JADAF", "area"),
 }
+
+# Scoped aliases shared by exact catalogue and comparison consumers. Dubai
+# South here denotes the residential comparison cohort, not the whole district.
+_AREA_ALIASES = {
+    "jlt": "Jumeirah Lakes Towers",
+    "jumeirah lake towers": "Jumeirah Lakes Towers",
+    "dubai south": "Dubai South Residential District",
+}
 # This historic registration label covers a sales cohort. It must not widen the current project catalog.
 _REGISTERED_SALE_MASTERS = {"dubai production city": "INTERNATIONAL MEDIA PRODUCTION ZONE"}
 
@@ -652,7 +660,7 @@ def exact_catalog_area(text: str) -> tuple[str, str] | None:
     """Resolve a complete area name against PropAI's area and master-project labels."""
     name = " ".join(text.split()).strip(" .?!")
     aliases = _static_dubai_names()
-    canonical = aliases.get(name.lower(), name)
+    canonical = canonical_area_name(name, aliases=aliases)
     if len(canonical) < 3 or canonical.lower() in _WHOLE_MARKET:
         return None
     norm = _compact_place(canonical).upper()
@@ -839,7 +847,8 @@ def _browse_sale_filters(filters: dict) -> list[str]:
     kinds = {str(t).strip().lower().rstrip("s") for t in (filters.get("property_types") or [])}
     clauses = []
     if "villa" in kinds:
-        clauses.append("(property_type_en = 'Villa' or property_sub_type_en = 'Villa')")
+        clauses.append("(property_sub_type_en = 'Villa' or "
+                       "(property_type_en = 'Villa' and nullif(btrim(property_sub_type_en), '') is null))")
     if "townhouse" in kinds:
         clauses.append("property_sub_type_en ilike '%%townhouse%%'")
     if not clauses:
@@ -1309,15 +1318,26 @@ def _sale_date_window(months=None, year=None, month=None):
             parts.append("extract(month from instance_date) = %s")
             params.append(int(month))
     elif months is not None:
-        parts.append("instance_date >= current_date - (%s * interval '1 month')")
+        parts.append(f"instance_date >= {DUBAI_TODAY_SQL} - (%s * interval '1 month')")
         params.append(max(1, min(int(months), 1200)))
     return parts, params
 
 
-def _cohort_sales_scope(scope: dict, place) -> tuple[list, list]:
+def _cohort_sales_scope(scope: dict, place, *, catalog_place_level=None) -> tuple[list, list]:
     """Reuse the exact dated cohort filters when listing its records."""
     parts, params = [], []
-    if place:
+    registered_master = _REGISTERED_SALE_MASTERS.get(str(place or "").strip().casefold())
+    if registered_master:
+        parts.append("upper(btrim(master_project_prop_ai)) = %s")
+        params.append(registered_master)
+    elif place and catalog_place_level == "master":
+        clause, values = sales_place_sql(_expanded([place]))
+        parts.append(clause)
+        params.extend(values)
+    elif place and catalog_place_level == "area":
+        parts.append("upper(btrim(area_name_prop_ai)) = any(%s::text[])")
+        params.append(asked_keys(_expanded([place])))
+    elif place and str(place).casefold() != "dubai":
         parts.append("(upper(area_name_prop_ai) = upper(%s) or upper(master_project_prop_ai) = upper(%s))")
         params.extend([place, place])
     if scope.get("date_from"):
@@ -1331,6 +1351,9 @@ def _cohort_sales_scope(scope: dict, place) -> tuple[list, list]:
     if scope.get("status") in {"Existing", "Off-Plan"}:
         parts.append("development_status = %s")
         params.append(scope["status"])
+    if scope.get("repeat_sales") is True:
+        # Existing repeat-sale evidence fields, not a developer/status proxy.
+        parts.extend(("num_times_sold >= 2", "last_sale_date < instance_date"))
     parts.append("price_per_sqft > 0" if scope.get("metric") == "psf" else "sale_price > 0")
     return parts, params
 
@@ -1349,6 +1372,10 @@ def latest_sales(
     project_key: str | None = None,
     max_price: int | None = None,
     exclusive_max_price: bool = False,
+    property_type: str | None = None,
+    count_only: bool = False,
+    statistic: str | None = None,
+    include_record_identity: bool = False,
 ) -> dict:
     """Newest recorded sales, optionally limited to one Dubai area or project name."""
     cap = max(1, min(int(limit or 8), 15))
@@ -1356,8 +1383,9 @@ def latest_sales(
     parts = [
         CLEAN_SALE,
         "instance_date is not null",
-        "coalesce(project_name_prop_ai, '') <> ''",
     ]
+    if not (catalog_place_level or project_key or property_type or count_only or statistic or str(place or "").casefold() == "dubai"):
+        parts.append("coalesce(project_name_prop_ai, '') <> ''")
     params: list = []
     text = str(place or "").strip()
     if text.casefold() == "dubai":
@@ -1373,8 +1401,12 @@ def latest_sales(
     if project_key:
         parts.append("location_key_project = %s")
         params.append(project_key)
+        if sales_scope:
+            extra_parts, extra_params = _cohort_sales_scope(sales_scope, None)
+            parts.extend(extra_parts)
+            params.extend(extra_params)
     elif sales_scope:
-        extra_parts, extra_params = _cohort_sales_scope(sales_scope, text)
+        extra_parts, extra_params = _cohort_sales_scope(sales_scope, text, catalog_place_level=catalog_place_level)
         parts.extend(extra_parts)
         params.extend(extra_params)
     elif registered_master:
@@ -1413,6 +1445,12 @@ def latest_sales(
     if type(max_price) is int and max_price > 0:
         parts.append("sale_price < %s" if exclusive_max_price else "sale_price <= %s")
         params.append(max_price)
+    if property_type in {"villa", "townhouse"}:
+        parts.extend(_browse_sale_filters({"property_types": [property_type]}))
+    elif property_type == "apartment":
+        parts.append("property_sub_type_en = 'Flat'")
+    elif property_type is not None:
+        raise ValueError("Unsupported transaction property type")
     if year is not None and month is not None:
         parts.append("extract(year from instance_date) = %s")
         parts.append("extract(month from instance_date) = %s")
@@ -1424,6 +1462,23 @@ def latest_sales(
         window_parts, window_params = _sale_date_window(months)
         parts.extend(window_parts)
         params.extend(window_params)
+    if count_only or statistic:
+        measures = {
+            "median": "percentile_cont(0.5) within group (order by sale_price)",
+            "mean": "avg(sale_price)",
+            "highest": "max(sale_price)",
+            "cheapest": "min(sale_price)",
+        }
+        measure = f", {measures[statistic]} as value" if statistic else ""
+        rows = fetch(
+            "select count(*)::bigint as n, min(instance_date)::date as first_sale, "
+            "max(instance_date)::date as last_sale" + measure + " from propai_sales where " + " and ".join(parts),
+            tuple(params),
+        )
+        row = rows[0] if rows else {}
+        return {"count": int(row.get("n") or 0), "first_sale": row.get("first_sale"),
+                "last_sale": row.get("last_sale"), **({"value": row.get("value")} if statistic else {})}
+    identity = ", transaction_id::text as transaction_id, development_status" if include_record_identity else ""
     rows = fetch(
         f"""
         select project_name_prop_ai as project,
@@ -1431,7 +1486,7 @@ def latest_sales(
                sale_price::bigint as price,
                bedrooms,
                procedure_area_sqft as size_sqft,
-               property_type_en as property_type
+               property_type_en as property_type{identity}
         from propai_sales
         where {' and '.join(parts)}
         order by instance_date desc nulls last, transaction_id desc nulls last,
@@ -1460,6 +1515,7 @@ def latest_sales(
             "bedrooms": bedrooms,
             "size_sqft": size_sqft,
             "property_type": row.get("property_type"),
+            **({"transaction_id": row.get("transaction_id"), "development_status": row.get("development_status")} if include_record_identity else {}),
         })
     return {"count": len(sales), "sales": sales}
 
@@ -2572,7 +2628,13 @@ def _static_dubai_names() -> dict[str, str]:
         names[proper.lower()] = proper
         names[f"arabian ranches {number}"] = proper
         names[f"arabian ranches-{number}"] = proper
-    return names
+    return {**names, **_AREA_ALIASES}
+
+
+def canonical_area_name(label: str, *, aliases=None) -> str:
+    """Expand verified spellings without changing a supplied project or numbered phase."""
+    name = " ".join(label.split()).strip(" .?!")
+    return (aliases if aliases is not None else _static_dubai_names()).get(name.casefold(), name)
 
 
 def is_outside_dubai(place) -> bool:

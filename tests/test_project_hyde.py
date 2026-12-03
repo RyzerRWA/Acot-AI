@@ -1,4 +1,5 @@
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -49,20 +50,33 @@ def test_strong_original_search_skips_text_generation():
     assert evidence == [("Listed amenity", "A fully equipped gym")]
 
 
-def test_named_project_chat_uses_hypothesis_only_to_find_real_evidence(monkeypatch):
+@pytest.mark.parametrize("direct", [False, True])
+def test_named_project_chat_uses_hypothesis_only_to_find_real_evidence(monkeypatch, direct):
     monkeypatch.setattr(catalog, "project_mention_candidates", lambda _: [PROJECT])
     monkeypatch.setattr(catalog, "place_named", lambda _: None)
     monkeypatch.setattr("app.listings.tools.latest_sale_date", lambda: None)
     calls = []
+    planning_calls = []
 
     def sheet(key):
         assert key == "verified-project-key"
         return {"amenities": ["A fully equipped gym", "A reading room"]}
 
     monkeypatch.setattr(catalog, "project_fact_sheet", sheet)
-    embedder = Embedder()
+    embedder = Embedder(direct=direct)
 
     class Model:
+        async def generate_structured(self, prompt, schema):
+            assert "Resolve the latest ACOT message" in prompt
+            planning_calls.append(prompt)
+            return json.dumps({
+                "route": "delegate", "requested_action": "project_detail",
+                "subject": "named_project", "project": "Example Tower",
+                "information_source": "market", "task_relation": "new",
+                "evidence_sources": ["catalog", "documents"],
+                "secondary_actions": [], "actions": [], "constraints": [],
+            })
+
         async def generate(self, prompt, **kwargs):
             calls.append(prompt)
             assert "hypothetical" in prompt and "Example Tower" not in prompt
@@ -75,8 +89,9 @@ def test_named_project_chat_uses_hypothesis_only_to_find_real_evidence(monkeypat
     out = asyncio.run(run.ask_acot("Is there somewhere to work out at Example Tower?", components))
     assert "A fully equipped gym" in out["answer"]
     assert "infinity pool" not in out["answer"] and "reading room" not in out["answer"]
-    assert embedder.drafts == ["Hypothetical gym and private infinity pool."]
-    assert len(calls) == 1
+    assert len(planning_calls) == 1
+    assert embedder.drafts == ([] if direct else ["Hypothetical gym and private infinity pool."])
+    assert len(calls) == (0 if direct else 1)
 
 
 def test_empty_real_passages_do_not_generate_a_hypothetical_document():

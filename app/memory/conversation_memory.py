@@ -103,6 +103,7 @@ class ConversationMemory:
         self.pending_place_choice: Optional[str] = None
         self.pending_project_choice: Optional[Dict[str, Any]] = None
         self.buyer_brief: Optional[Dict[str, Any]] = None
+        self.buyer_context: Dict[str, Any] = {}
         self.finance_scenario: Optional[Dict[str, Any]] = None
 
         # Active task slots (place, beds, action…) — not sentence patterns.
@@ -1825,6 +1826,11 @@ Rules:
             if intent_attempt := retrieval_result.get("_intent_attempt"):
                 turn["intent_attempt"] = intent_attempt
 
+        # An implicit "chart that" must not reuse an unrelated older analysis.
+        if (self.dialogue_state.get("action") == "area_comparison"
+                and not (retrieval_result or {}).get("_analytical_result")):
+            self.set_dialogue_state({"action": "general"})
+
         self.turns.append(turn)
 
         # ---------------------------------------------------------
@@ -1861,6 +1867,7 @@ Rules:
         self.pending_place_choice = None
         self.pending_project_choice = None
         self.buyer_brief = None
+        self.buyer_context = {}
         self.finance_scenario = None
         from app.memory.dialogue_state import empty_dialogue_state
 

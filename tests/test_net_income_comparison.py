@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 import pytest
 
@@ -24,12 +25,30 @@ def row(rent, matches=2):
             "latest_rent": None, "matched_projects": matches, "rent": rent, "charge_entries": 0}
 
 
-def test_budgeted_net_income_uses_matched_records_and_no_model(monkeypatch, area_names):
+@pytest.mark.parametrize("pre_resolved", [True, False])
+def test_budgeted_net_income_uses_matched_records_and_no_model(monkeypatch, area_names, pre_resolved):
+    # The financial executor is model-free. A raw message may use one semantic
+    # planning call; an already-resolved request must use none.
+    decision = {
+        "route": "delegate", "requested_action": "area_comparison",
+        "requested_metric": "net_income", "information_source": "market",
+        "subject": "area", "task_relation": "new", "beds": 0,
+        "budget_aed": 900000, "home_type": "apartment",
+        "entities": [{"kind": "area", "role": "target", "name": name}
+                     for name in ("Arjan", "JVC")],
+        "constraints": [], "secondary_actions": [], "actions": [],
+    }
+    planning_calls = []
     def wrong(*args, **kwargs):
-        pytest.fail("Net-income comparison must bypass area averages and model calls")
+        pytest.fail("Net-income execution must bypass area averages and answer-generation model calls")
 
     class Client:
         generate = wrong
+
+        async def generate_structured(self, prompt, schema):
+            assert "Resolve the latest ACOT message" in prompt
+            planning_calls.append(prompt)
+            return json.dumps(decision)
 
     calls = []
 
@@ -41,7 +60,10 @@ def test_budgeted_net_income_uses_matched_records_and_no_model(monkeypatch, area
     monkeypatch.setattr(run, "build_area_comparison", wrong)
     components = dict.fromkeys(("hybrid_retriever", "context_builder", "investment_analyzer", "rag_chain"))
     components["conversation_memory"] = ConversationMemory(Client())
-    result = asyncio.run(run._prepare_acot_turn(QUESTION, components))
+    result = asyncio.run(run._prepare_acot_turn(
+        QUESTION, components, semantic_decision=decision if pre_resolved else None,
+    ))
+    assert len(planning_calls) == (0 if pre_resolved else 1)
 
     assert calls == [("Arjan", 0, 850_000, 950_000), ("Jumeirah Village Circle", 0, 850_000, 950_000)]
     assert result["question_type"] == "general"  # API also skips the paid analysis pass.
@@ -70,3 +92,34 @@ def test_regular_area_comparison_does_not_enter_net_income_path(monkeypatch):
 
     monkeypatch.setattr(comparison, "parse_area_comparison", wrong)
     assert comparison.answer_net_income_comparison("Compare Arjan and JVC for families") is None
+
+
+@pytest.mark.parametrize("lookup_fails", [False, True])
+def test_resolved_net_income_does_not_fall_back_to_area_averages(monkeypatch, area_names, lookup_fails):
+    def wrong(*args, **kwargs):
+        pytest.fail("An incomplete or unavailable net-income cohort must not use area averages")
+
+    def missing(*args, **kwargs):
+        if lookup_fails:
+            raise RuntimeError("Test lookup failure")
+        return None
+
+    monkeypatch.setattr(run, "build_area_comparison", wrong)
+    monkeypatch.setattr(comparison, "answer_net_income_comparison", missing)
+    decision = {
+        "route": "delegate", "requested_action": "area_comparison", "requested_metric": "net_income",
+        "information_source": "market", "entities": [
+            {"kind": "area", "role": "target", "name": "Arjan"},
+            {"kind": "area", "role": "target", "name": "JVC"},
+        ],
+    }
+    turn = asyncio.run(run._execute_plan_action(
+        QUESTION, {"conversation_memory": None}, decision,
+    ))
+    assert turn["advice_kind"] == "net_income_comparison"
+    assert turn["use_fast"]
+    if lookup_fails:
+        assert turn["timing_ms"]["evidence_lookup_error"] is True
+        assert "couldn’t load" in turn["fast_answer"]
+    else:
+        assert "Area-wide averages cannot" in turn["fast_answer"]

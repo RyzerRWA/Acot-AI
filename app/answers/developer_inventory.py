@@ -6,6 +6,7 @@ import re
 
 from app.answers.intent_route import parse_bedrooms, parse_budget_aed
 from app.answers.query_rewrite import is_absolute_budget_edit
+from app.retrieval.evidence_capture import record_evidence
 from app.retrieval import propai_catalog
 
 
@@ -17,7 +18,8 @@ _PRICE_CAP = re.compile(
     r"(\d+(?:,\d{3})*(?:\.\d+)?\s*(?:million|thousand|[mk]\b)?)", re.I,
 )
 _PLACE = re.compile(
-    r"\b(?:in|within)\s+([A-Za-z][\w .&'()\u2019-]*?)(?=\s+(?:under|below|up to|at most|"
+    r"\b(?:in|within)\s+(?!separate\s+(?:groups?|lists?|sections?|tables?)\b)"
+    r"([A-Za-z][\w .&'()\u2019-]*?)(?=\s+(?:under|below|up to|at most|"
     r"separat\w*|split|and\s+date)\b|[;,?!]|$)", re.I,
 )
 _HOME_TYPES = {"apartment": r"(?:apartments?|flats?)", "villa": r"villas?", "townhouse": r"townhouses?"}
@@ -110,6 +112,11 @@ def answer_developer_inventory(question: str, memory=None) -> str | None:
     project_rows = [row for row in rows if row["kind"] == "developer"]
     sale_rows = [row for row in rows if row["kind"] == "recorded"]
     checked = date.today().isoformat()
+    record_evidence("developer_inventory", {
+        "developers": developers, "bedrooms": bedrooms, "budget_aed": budget,
+        "inclusive": inclusive, "place": place, "home_type": home_type,
+        "checked_on": checked, "active_listings_checked": False, "resale_window_months": 12, "rows": rows,
+    })
     scope = f"in {place[0] if place else 'Dubai'}"
     developer_label = " and ".join(name.title() if name.isupper() else name for name in developers)
     unit = ("Studio" if bedrooms == 0 else f"{bedrooms}-bedroom") + f" {home_type or 'home'}s"
@@ -121,7 +128,8 @@ def answer_developer_inventory(question: str, memory=None) -> str | None:
     else:
         lines += [f"I found no matching dated layout prices in projects marked on sale as of {checked}."]
 
-    lines += ["", "### Active resale inventory", f"I couldn’t verify any active listings matching these filters as of {checked}."]
+    lines += ["", "### Active resale inventory",
+              "I couldn’t verify any active listings for these filters. Completed sales can only provide price context."]
     if sale_rows:
         lines += ["", "**Recent completed resales for price context** (last 12 months)"]
         lines += [_result_line(row, developer_price=False) for row in sale_rows]
