@@ -7,8 +7,24 @@ PUBLIC_ANSWER_STYLE = (
     "Lead with the answer, figures, dates, and material limitations. Skip narration about "
     "where you pulled the information from. Use plain terms such as recorded sales, "
     "registered rental contracts, or project details. Omit internal system and provider names. "
-    "Keep relevant links to public references when needed for the answer."
+    "Start with a direct, short paragraph. Use bullets for distinct findings, bold for the key numbers or "
+    "conclusions, and a compact table when several comparable figures are easier to scan side by side. "
+    "Explain what the evidence changes for the buyer when it matters. Keep simple answers brief and follow "
+    "explicit length instructions. Use plain professional English that works for Indian and international readers, "
+    "or the user's requested language. Keep relevant public links when needed."
 )
+
+
+_ONE_SENTENCE = re.compile(
+    r"(?:(?:in|with|use|give|reply|answer|tell me|keep it to)\s+(?:just\s+)?(?:one|a single|1)[ -]sentence"
+    r"|\b(?:one|single|1)[ -]sentence\s+(?:only|please|pls|answer|reply|is enough)"
+    r"|एक(?: ही)? वाक्य में|\bek (?:hi )?(?:sentence|vaakya) (?:mein|me)\b)",
+    re.I,
+)
+
+
+def wants_one_sentence(question):
+    return bool(_ONE_SENTENCE.search(question or ""))
 
 _VENDOR = r"prop[\s_\-‐‑–—]{0,3}ai"
 _STORAGE = r"data[\s_\-‐‑–—]{0,3}(?:bases?|sets?)"

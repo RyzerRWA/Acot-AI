@@ -231,8 +231,11 @@ def test_roi_adds_price_growth_to_yield(monkeypatch):
     import app.retrieval.propai_live as live
 
     monkeypatch.setattr(area, "official_area", lambda name: "AREA")
-    monkeypatch.setattr(area, "market_signals", lambda official: {"price_psf": 1500, "price_psf_change_pct": 2.9, "sales_12m": 100})
-    monkeypatch.setattr(live, "area_returns", lambda official: {"rental_yield_pct": 6.7, "growth_3y_pct": 9.3, "growth_years": (2023, 2026)})
+    monkeypatch.setattr(area, "market_signals", lambda official: {
+        "price_psf": 1500, "price_psf_change_pct": 2.9, "sales_12m": 100,
+        "gross_yield_pct": 6.7, "growth_3y_pct": 9.3, "growth_years": (2023, 2026),
+    })
+    monkeypatch.setattr(live, "area_returns", lambda _: (_ for _ in ()).throw(AssertionError("external market call")))
     roi = run._area_market_turn("what is the ROI of jvc", {"place": "JVC", "kind": "roi"})["fast_answer"]
     yld = run._area_market_turn("rental yield in jvc", {"place": "JVC", "kind": "yield"})["fast_answer"]
     assert "**16.0% a year**" in roi
@@ -264,25 +267,46 @@ def test_propai_failure_reuses_last_good_figure(monkeypatch, tmp_path):
     assert live.area_returns("Unknown Area") is None
 
 
-def test_area_profile_mixes_web_text_with_our_figures(monkeypatch):
-    """"Tell me about JVC": web profile + our key figures + sources; no web -> the investment view."""
+def test_area_profile_combines_web_context_and_recorded_market_figures(monkeypatch):
     import run
     import app.answers.area_comparison as area
-    import app.retrieval.propai_live as live
+    from app.memory.conversation_memory import ConversationMemory
+    from app.retrieval import propai_catalog
     import app.retrieval.web_context as web
 
     monkeypatch.setattr(area, "official_area", lambda name: "AREA")
-    monkeypatch.setattr(area, "market_signals", lambda official: {"price_psf": 1492, "price_psf_change_pct": 2.9, "sales_12m": 11108})
-    monkeypatch.setattr(live, "area_returns", lambda official: {"rental_yield_pct": 6.7, "growth_3y_pct": 9.3})
-    monkeypatch.setattr(web, "area_profile", lambda place, key=None: {
-        "text": "- **Transport:** No metro station.", "sources": [["Area Guide", "https://example.com/jvc"]]})
-    text = run._area_market_turn("tell me about jvc", {"place": "JVC", "kind": "profile"})["fast_answer"]
-    assert "No metro station" in text and "AED 1,492 per sq ft" in text and "6.7%" in text
-    assert "example.com" not in text  # sources are not printed (the UI showed raw markdown links)
+    monkeypatch.setattr(area, "market_signals", lambda official: {"price_psf": 1492, "sales_12m": 11108})
+    monkeypatch.setattr(propai_catalog, "exact_catalog_area", lambda name: ("Jumeirah Village Circle", "master"))
+    monkeypatch.setattr(web, "area_profile", lambda place: {
+        "text": "- **Transport** Bus services serve the area.",
+        "sources": [["Transport guide", "https://example.com/transport"]],
+    })
+    result = run._catalog_area_turn("Give me an overview of Jumeirah Village Circle", ConversationMemory(None))
+    answer = result["fast_answer"]
+    assert "Bus services serve the area" in answer and "AED 1,492 per sq ft" in answer
+    assert not result["structured_summary"]["projects"]
+    monkeypatch.setattr(web, "area_profile", lambda *_: None)
+    fallback = run._catalog_area_turn("Give me an overview of Jumeirah Village Circle", ConversationMemory(None))
+    assert "AED 1,492 per sq ft" in fallback["fast_answer"]
+    assert "Bus services" not in fallback["fast_answer"]
 
-    monkeypatch.setattr(web, "area_profile", lambda place, key=None: None)
-    text = run._area_market_turn("tell me about jvc", {"place": "JVC", "kind": "profile"})["fast_answer"]
-    assert "as an investment" in text
+
+def test_area_metrics_use_recorded_sales_and_rental_contracts(monkeypatch):
+    import app.answers.area_comparison as area
+
+    def records(sql, params):
+        assert "public.propai_sales" in sql and "public.propai_rents" in sql
+        assert "development_status = 'Existing'" in sql and params == ("AREA", "AREA")
+        return [{
+            "sales": 100, "prev_sales": 80, "psf": 1331, "prev_psf": 1200,
+            "median_price": 1000000, "median_rent": 75000,
+            "current_flat_psf": 1331, "old_flat_psf": 1000, "current_year": 2026,
+        }]
+
+    monkeypatch.setattr(area, "fetch", records)
+    results = area.market_signals("AREA")
+    assert results["gross_yield_pct"] == 7.5
+    assert results["growth_3y_pct"] == 10.0 and results["growth_years"] == (2023, 2026)
 
 
 def test_web_profile_parse_moves_citations_to_sources():
@@ -302,37 +326,26 @@ def test_web_profile_parse_moves_citations_to_sources():
     assert plain["text"] == "Try Pitfire Pizza at Circle Mall."
 
 
-def test_area_profile_puts_the_asked_facet_first(monkeypatch):
+def test_local_amenity_uses_the_web_with_an_honest_fallback(monkeypatch):
     import run
-    import app.answers.area_comparison as area
-    import app.retrieval.propai_live as live
-    import app.retrieval.web_context as web
+    from app.answers import turn_resolve
+    from app.memory.conversation_memory import ConversationMemory
+    from app.retrieval import web_context
 
-    monkeypatch.setattr(area, "official_area", lambda name: "AREA")
-    monkeypatch.setattr(area, "market_signals", lambda official: {"sales_12m": 100})
-    monkeypatch.setattr(live, "area_returns", lambda official: None)
-    monkeypatch.setattr(web, "area_profile", lambda place, key=None: {"sources": [], "text":
-        "- **What it's like:** Suburban.\n- **Getting around:** No metro station.\n- **Schools:** JSS."})
-    text = run._area_market_turn("is there a metro in jvc?", {"place": "JVC", "kind": "profile"})["fast_answer"]
-    assert text.index("No metro station") < text.index("Suburban")
+    async def resolve(*args, **kwargs):
+        return {"action": "local_amenity", "place": "JVC"}
 
+    def web_result(question, place):
+        assert "restaurant" in question and place == "JVC"
+        return {"text": "The mall directory lists several restaurants.", "sources": [["Mall directory", "https://example.com"]]}
 
-def test_guidance_is_answered_from_the_web(monkeypatch):
-    """"Best restaurant near JVC?" was refused ("our data doesn't cover restaurants"); the web answers it."""
-    import run
-    import app.retrieval.web_context as web
-
-    seen = {}
-
-    def fake(question, place=None):
-        seen["place"] = place
-        return {"text": "Popular picks include Circle Mall restaurants.", "sources": [["Guide", "https://example.com"]]}
-
-    monkeypatch.setattr(web, "web_answer", fake)
-    out = run._web_answer_turn("best restaurant near JVC?", {"action": "guidance", "place": "JVC"})["fast_answer"]
-    assert "Circle Mall" in out and "example.com" not in out and seen["place"] == "JVC"
-    monkeypatch.setattr(web, "web_answer", lambda question, place=None: None)
-    assert run._web_answer_turn("golden visa rules", {"action": "guidance"}) is None  # agent fallback
+    monkeypatch.setattr(turn_resolve, "resolve_turn", resolve)
+    monkeypatch.setattr(web_context, "web_answer", web_result)
+    out = asyncio.run(run._understood_turn("Best restaurant near JVC?", ConversationMemory(None)))
+    assert "mall directory" in out["fast_answer"]
+    monkeypatch.setattr(web_context, "web_answer", lambda *a, **kw: None)
+    out = asyncio.run(run._understood_turn("Best restaurant near JVC?", ConversationMemory(None)))
+    assert "couldn't verify" in out["fast_answer"] and "JVC" in out["fast_answer"]
 
 
 def test_pdf_sources_show_the_site_not_pdf_text():

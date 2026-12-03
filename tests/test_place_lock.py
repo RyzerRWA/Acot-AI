@@ -96,8 +96,13 @@ def test_explicit_area_switch_replaces_jvc_with_exact_catalog_scope(monkeypatch,
     filters = {"communities": [place], "catalog_place_level": "master"}
     if keeps_filters:
         filters.update(bedrooms=1, max_price=2_000_000)
-    assert calls == [(filters, None)]
-    assert result["structured_summary"]["projects"][0]["community"] == place
+    if question.startswith("Tell me about"):
+        assert calls == []
+        assert result["retrieval_result"]["community_name"] == place
+        assert place in result["fast_answer"] and "Jumeirah Village Circle" not in result["fast_answer"]
+    else:
+        assert calls == [(filters, None)]
+        assert result["structured_summary"]["projects"][0]["community"] == place
     assert memory.get_dialogue_state()["place"] == place
     assert not memory.active_candidates and not memory.last_sale_projects
     assert memory.active_entities["project"] is None and memory.pending_place_choice is None

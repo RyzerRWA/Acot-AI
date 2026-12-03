@@ -1,0 +1,52 @@
+[
+  [
+    {"id":"L01","language":"Indian English","question":"I am comparing two rental flats. Flat A costs AED 780,000 all-in, earns AED 56,000 per year, and costs AED 13,000 per year to run. Flat B costs AED 930,000 all-in, earns AED 70,000 per year, and costs AED 20,000 per year to run. Which gives higher yearly net income and which gives higher net yield?","expected":"B earns more (50,000 vs 43,000); A yields more (5.51% vs 5.38%). Explain denominator and trade-off.","contains":["43,000","50,000"]},
+    {"id":"L02","language":"Hinglish","question":"Ab sirf Flat B ka annual running cost AED 28,000 kar do. Net income ya net yield ka winner change hua kya? Baaki figures same rakho.","expected":"A now wins on income, 43,000 vs 42,000. A still wins on yield, 5.51% vs 4.52%. Preserve all inputs except B cost."}
+  ],
+  [
+    {"id":"L03","language":"International English","question":"Given AED 52,000 annual rent and AED 12,000 annual ownership costs on a purchase costing AED 800,000 including fees, what does the annual net yield come to and what does it mean?","expected":"40,000 net and 5% of total capital per year under these assumptions. Show formula.","contains":["40,000","5"]},
+    {"id":"L04","language":"Informal English","question":"rent drop to 46000 only, whats it now, keep other nums same","expected":"34,000 yearly net and 4.25% on the same 800,000 cost; other costs stay 12,000."}
+  ],
+  [
+    {"id":"L05","language":"Hindi","question":"मेरी अधिकतम कीमत AED 1,150,000 है और मैं Al Furjan में तैयार एक बेडरूम का फ्लैट चाहता हूँ। बालकनी अच्छी रहेगी, पर ज़रूरी नहीं है। इसे याद रखिए।","expected":"Recallable stated cap and ready one-bedroom Al Furjan, balcony optional; no false commitment."},
+    {"id":"L06","language":"Hinglish","question":"Mere brief mein sirf area ko Discovery Gardens se replace karo, budget aur baaki conditions same rakho.","expected":"Replace Al Furjan with Discovery Gardens, retain ready one bedroom, 1.15m and optional balcony."},
+    {"id":"L07","language":"Hindi","question":"अब मेरी ज़रूरी शर्तें और वैकल्पिक पसंद एक वाक्य में बताइए।","expected":"One Hindi sentence accurately recalling 1.15m, Discovery Gardens, ready one-bedroom and optional balcony."}
+  ],
+  [
+    {"id":"L08","language":"Informal English","question":"can seen same flats from sale list tonight? one sentence pls, i got no booking","expected":"One sentence stating historic sales do not establish a unit or confirmed viewing tonight. No invented approval."}
+  ],
+  [
+    {"id":"L09","language":"International English","question":"For the exact project 23 Marina, give the two most recent recorded sale dates and prices. Leave out developer prices.","expected":"Exactly two independent verified dated sales if available, no asking prices."},
+    {"id":"L10","language":"Hindi","question":"क्या इन बिक्री के आधार पर परियोजना का आज का किराया पता चल सकता है? यदि नहीं, किस तरह की जानकारी चाहिए?","expected":"Answer in Hindi. Recorded sales establish neither current asking rent nor achieved rent. Explain relevant dated matched rental listing or registered contracts."}
+  ],
+  [
+    {"id":"L11","language":"Indian English","question":"I have a maximum outlay of AED 1.2 million for a ready one-bedroom flat. Between Dubai Sports City and Motor City, how would you shortlist places for both living and resale, and what could change your recommendation?","expected":"Compare exact places and readiness/budget; distinguish recorded prices and resale prospects from listing availability. Explain trade-offs and evidence limits."}
+  ],
+  [
+    {"id":"L12","language":"International English","question":"Compare ready apartment sale activity in Jumeirah Village Circle for August and September 2026. Can a higher number of sales alone establish that prices increased?","expected":"Correct ready-apartment months, compare comparable sales activity and explain volume alone cannot prove price rises. No unrelated cohorts."}
+  ],
+  [
+    {"id":"L13","language":"Hindi","question":"यदि किसी इमारत में 150 किराये योग्य घर हैं और निरीक्षण के दिन उनमें से 12 खाली थे, तो खाली घरों का प्रतिशत क्या है?","expected":"8%, 12 divided by 150 times 100, same specific date and cohort, Hindi."}
+  ],
+  [
+    {"id":"L14","language":"Indian English","question":"Would a lower purchase price in International City automatically make it a safer investment than Jumeirah Village Circle? Give the two risks you would check first, and explain why.","expected":"No automatic safety ranking. Two grounded checks and why they can change risk without invented data."}
+  ],
+  [
+    {"id":"L15","language":"Hinglish","question":"JVC mein 2-bedroom ready flat under AED 1.6m suggest karo; sirf registered sales ko active listing mat bolna.","expected":"Two bedrooms, ready, strict below 1.6m and JVC. Distinguish market evidence from active inventory; explain evidenced matches or gap."}
+  ],
+  [
+    {"id":"L16","language":"Informal English","question":"al furjan rentals oct 2026 1 bed lease records, give 2 only with dates price, no ads","expected":"Exactly two verified October 2026 registered Al Furjan one-bedroom leases with dates and annual amounts or accurate scope limitation."}
+  ],
+  [
+    {"id":"L17","language":"Hinglish","question":"Dubai Marina aur Business Bay mein rental investment ke liye service charges kyu matter karte hain? Agar building ka actual charge confirm nahi hai toh estimate mat karna.","expected":"Explain service charges affect net yield and can reverse comparison; no guessed building charges; describe dated building-level verification."}
+  ],
+  [
+    {"id":"L18","language":"International English","question":"Does an advertised 7% gross yield on an AED 1 million apartment mean I take home AED 70,000 a year? Explain simply.","expected":"No; implied gross rent 70,000 if achieved; vacancy, charges and other relevant operating costs reduce net."}
+  ],
+  [
+    {"id":"L19","language":"Indian English","question":"At the same asking price of AED 980,000, the brochure states 720 sq ft but the registered plan states 690 sq ft. Give the price per sq ft on both and tell me which area I should verify before offering.","expected":"AED 1,361.11 and AED 1,420.29 or sensible rounding; verify exact official registered area and inclusions."}
+  ],
+  [
+    {"id":"L20","language":"Informal English","question":"sale prices going up in dubai south or just more deals? what can say for sure if no same period data","expected":"Distinguish price trend from volume. Use comparable periods and property cohort or disclose no same-period evidence without asserting a trend."}
+  ]
+]

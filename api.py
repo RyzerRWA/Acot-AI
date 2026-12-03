@@ -7,6 +7,7 @@ import threading
 import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
+from uuid import uuid4
 
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -120,7 +121,7 @@ app.add_middleware(
 
 class AskRequest(BaseModel):
     question: str = Field(..., min_length=1)
-    session_id: str = Field(default="default", min_length=1)
+    session_id: str = Field(default_factory=lambda: str(uuid4()), min_length=1)
     # Optional, from the app: what is known about the user, for personalised answers. For example
     # {"budget_max_aed": 1500000, "goal": "invest", "preferred_areas": ["JVC"], "family_size": 4}.
     profile: dict | None = None
@@ -574,6 +575,8 @@ async def ask_endpoint(request: AskRequest):
         response["tokens_used"] = chat_tokens
         response.setdefault("meta", {})["tokens_used"] = chat_tokens
         print(f"ACOT timing_ms: {timing}")
+        logger.info("chat completed mode=request type=%s tokens=%d latency_ms=%d evidence_error=%s",
+                    response.get("question_type"), chat_tokens, timing["total"], bool(timing.get("evidence_lookup_error")))
 
         # ----------------------------------------------------
         # Return complete ACOT response
@@ -640,6 +643,7 @@ async def ask_stream_endpoint(request: AskRequest):
             return
 
         chat_tokens = 0
+        answer_started = time.perf_counter()
         try:
             use_request_collector(request.session_id)
             reset_tokens()
@@ -690,6 +694,10 @@ async def ask_stream_endpoint(request: AskRequest):
                             response=data,
                             ai_analysis_engine=components["ai_analysis_engine"],
                         )
+                    timing = (data.get("meta") or {}).get("timing_ms") or {}
+                    logger.info("chat completed mode=stream type=%s tokens=%d latency_ms=%d evidence_error=%s",
+                                question_type, chat_tokens, round((time.perf_counter() - answer_started) * 1000),
+                                bool(timing.get("evidence_lookup_error")))
                     data = _slim_stream_response(data)
                     yield _sse_data({
                         "type": "done",

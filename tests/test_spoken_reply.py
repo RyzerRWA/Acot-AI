@@ -82,7 +82,8 @@ def test_prompt_matches_language_and_name_rules():
     assert '"Good question"' in english and 'Do not open with "Sure"' in english
     assert "cut off or unfinished" in english  # "Hello. So, uh," must not get a "no listings" reply
     assert "add ONE closely related fact" in english  # "What is the property type of X?": answer + one useful fact
-    assert "never add details that are not in them" in english
+    assert "never add details that are not in them" in english.lower()
+    assert "Every project name, price and number you say must appear in the on-screen answer." in english
     assert "answer only the last thing they asked" in english
 
     # Arabic input still gets an English spoken reply.
@@ -112,24 +113,29 @@ def test_fast_project_browse_speaks_without_a_model_call():
     )
     prepared["structured_summary"]["project_total"] = 24
     prepared["structured_summary"]["catalog_place"] = "Jumeirah Village Circle"
+    prepared["structured_summary"]["projects"] = [
+        {"name": "Binghatti Corner", "price": 750_000},
+        {"name": "Belgravia Heights", "starting_price_aed": 950_000},
+    ]
 
     async def scenario():
         reply = start_spoken_reply(
             llm,
             "Show me projects in Jumeirah Village Circle",
             prepared,
+            answer=prepared["fast_answer"],
         )
         return "".join([t async for t in reply.rest()]), llm.prompts
 
     text, prompts = asyncio.run(scenario())
-    assert "24 projects" in text
-    assert "Jumeirah Village Circle" in text
-    assert "Binghatti Corner" in text
+    assert text == "Here are 2 projects in JVC: Binghatti Corner, Belgravia Heights."
+    assert "24 projects" not in text
+    assert "Recent sale prices start around" not in text
     assert prompts == []
-    assert "24 projects" in template_spoken_reply(
+    assert template_spoken_reply(
         "Show me projects in Jumeirah Village Circle",
         prepared,
-    )
+    ) == "Here are 2 projects in JVC: Binghatti Corner, Belgravia Heights."
 
 
 def test_failed_spoken_reply_ends_cleanly():
@@ -179,8 +185,8 @@ def test_text_mode_has_no_speech_and_no_extra_model_call(monkeypatch):
     assert llm.prompts == []
 
 
-def test_voice_mode_still_answers_when_spoken_reply_fails(monkeypatch):
-    # Non-fast turns still use the spoken LLM; a failure must not block chat.
+def test_voice_mode_falls_back_to_answer_when_spoken_reply_fails(monkeypatch):
+    # Non-fast turns still use the spoken LLM; a failure falls back to the screen answer.
     prepared = prepared_with(
         use_fast=False,
         fast_answer=None,
@@ -205,7 +211,9 @@ def test_voice_mode_still_answers_when_spoken_reply_fails(monkeypatch):
         return [e async for e in run.stream_acot("Show me projects in JVC", {}, mode="voice")]
 
     events = asyncio.run(scenario())
-    assert dict(events)["speech_done"]["ok"] is False
+    speech = "".join(data["text"] for name, data in events if name == "speech")
+    assert speech == "Here are 2 projects in JVC."
+    assert dict(events)["speech_done"]["ok"] is True
     assert "done" in dict(events)
 
 
@@ -309,3 +317,125 @@ def test_area_sales_tool_is_offered_for_every_kind_of_question():
     from app.listings.prompt import tools_for
     for question in ("which area has the most sales?", "cheapest rentals in JVC", "off-plan projects to buy"):
         assert "area_sales" in {t["function"]["name"] for t in tools_for(question)}
+
+
+def test_spoken_prompt_facts_contain_only_stubbed_answer():
+    llm = FakeLLM(pieces=("Project A and Project B are in JVC.",))
+    prepared = prepared_with(
+        use_fast=False,
+        fast_answer=None,
+        context="Raw context mentioning Project C at AED 500,000.",
+        structured_summary={
+            "projects": [
+                {"name": "Project A", "price": 800_000},
+                {"name": "Project B", "price": 900_000},
+                {"name": "Project C", "price": 500_000},
+            ],
+            "listings": [],
+        },
+    )
+    stubbed_answer = "Project A starts at AED 800,000 and Project B starts at AED 900,000."
+
+    async def scenario():
+        reply = start_spoken_reply(llm, "Show me projects", prepared, answer=stubbed_answer)
+        return "".join([t async for t in reply.rest()])
+
+    asyncio.run(scenario())
+    assert len(llm.prompts) == 1
+    facts_section = llm.prompts[0].split("Facts:\n", 1)[1].split("\n\nWhat you say", 1)[0]
+    assert "Project A" in facts_section
+    assert "Project B" in facts_section
+    assert "Project C" not in facts_section
+    assert "500,000" not in facts_section
+
+
+def test_template_spoken_reply_does_not_invent_price_and_caps_long_fast_answers():
+    prepared = prepared_with(
+        structured_summary={
+            "projects": [{"name": "Project A", "price": 650_000}],
+            "project_total": 99,
+        },
+        fast_answer=(
+            "## Projects in JVC\n"
+            "- **Project A** is ready for handover. "
+            "| Unit | Size |\n|---|---|\n| 1BR | 700 sqft |\n"
+            + ("It offers modern amenities and easy access to main roads. " * 6)
+        ),
+    )
+    spoken = template_spoken_reply("Show me projects", prepared)
+    assert spoken is not None
+    assert "Recent sale prices start around" not in spoken
+    assert "99" not in spoken
+    assert "650" not in spoken
+    assert "| Unit |" not in spoken
+    assert spoken.endswith("The full details are on your screen.")
+
+
+def test_spoken_reply_timeout_yields_complete_deterministic_fallback(monkeypatch):
+    from app.answers import spoken as spoken_mod
+
+    class SlowLLM:
+        async def stream(self, prompt, max_output_tokens=None):
+            await asyncio.sleep(0.3)
+            yield "Too late."
+
+    monkeypatch.setattr(spoken_mod, "SPOKEN_TIMEOUT_S", 0.02)
+    prepared = prepared_with(use_fast=False, fast_answer=None)
+    answer = (
+        "## Overview\n"
+        "**Project A** is in JVC starting at AED 850,000. "
+        "Handover is expected in Q4 2027.\n\n"
+        "| Type | Price |\n|---|---|\n| 1BR | AED 850,000 |\n\n"
+        "See full brochure details below."
+    )
+
+    async def scenario():
+        reply = SpokenReply(
+            spoken_mod.stream_spoken_reply(SlowLLM(), "Tell me about Project A", prepared, answer=answer),
+            timeout=0.02,
+            fallback=spoken_mod.deterministic_spoken_reply(answer),
+        )
+        text = "".join([t async for t in reply.rest()])
+        return text, reply.ok
+
+    text, ok = asyncio.run(scenario())
+    assert ok is True
+    assert "Project A is in JVC starting at AED 850,000." in text
+    assert "| Type |" not in text
+    assert text.endswith((".", "!", "?"))
+
+
+def test_stream_acot_starts_speech_after_final_answer_with_suffix_and_coverage(monkeypatch):
+    llm = FakeLLM(pieces=("Alpha Tower includes Private Parking.",))
+    prepared = prepared_with(
+        use_fast=False,
+        fast_answer=None,
+        context="Context",
+        companion_suffix="Additional note for you.",
+        requirements=[{"kind": "missing", "text": "Coverage note."}],
+        rag_chain=FakeRagChain(llm),
+    )
+
+    async def fake_prepare(question, components):
+        return prepared
+
+    async def stream_answer(**kwargs):
+        yield "Alpha Tower includes PR (Private Parking)."
+
+    prepared["rag_chain"].stream_answer = stream_answer
+    monkeypatch.setattr(run, "_prepare_acot_turn", fake_prepare)
+    monkeypatch.setattr(run, "_stream_sources", lambda p: [])
+    monkeypatch.setattr(run, "_followup_questions", lambda p: [])
+    monkeypatch.setattr(run, "_with_requirement_coverage", lambda p, a: f"{a} Verified coverage.")
+    monkeypatch.setattr(run, "_finalize_acot_turn", lambda p, a, s: {"answer": a})
+
+    async def scenario():
+        return [e async for e in run.stream_acot("Tell me about Alpha Tower", {}, mode="voice")]
+
+    events = asyncio.run(scenario())
+    names = [name for name, _ in events]
+    assert names.index("delta") < names.index("speech")
+    assert len(llm.prompts) == 1
+    assert "Additional note for you." in llm.prompts[0]
+    assert "Verified coverage." in llm.prompts[0]
+    assert "PR (" not in llm.prompts[0]

@@ -13,7 +13,13 @@ ACTIONS = frozenset({
     "project_count",
     "sales_count",
     "sales_list",
+    "developer_inventory",
+    "availability",
+    "affordability",
+    "rental_evidence",
+    "market_cohort",
     "recommend",
+    "predict",
     "agents",
     "clarify",
     "general",
@@ -54,6 +60,11 @@ def empty_dialogue_state() -> dict[str, Any]:
         "catalog_place_level": None,
         "beds": None,
         "budget_aed": None,
+        "strict_budget": False,
+        "inventory": None,
+        "availability": None,
+        "affordability": None,
+        "cohort": None,
         "month": None,
         "year": None,
         "ready_only": False,
@@ -110,6 +121,10 @@ def normalize_dialogue_state(raw: dict[str, Any] | None) -> dict[str, Any]:
         base["catalog_place_level"] = level
     base["beds"] = _clean_int(raw.get("beds"))
     base["budget_aed"] = _clean_int(raw.get("budget_aed"))
+    base["strict_budget"] = bool(raw.get("strict_budget"))
+    for key in ("inventory", "availability", "affordability", "cohort"):
+        if isinstance(raw.get(key), dict):
+            base[key] = dict(raw[key])
     base["month"] = _clean_int(raw.get("month"))
     base["year"] = _clean_int(raw.get("year"))
     base["ready_only"] = bool(raw.get("ready_only"))
@@ -170,7 +185,7 @@ def patch_dialogue_state(
             continue
         if value is None and key not in {
             "ready_only", "prefer_cheaper", "exclude_names", "offset", "limit",
-            "last_result", "focus", "sales_scope", "sales_window",
+            "last_result", "focus", "sales_scope", "sales_window", "inventory", "availability", "affordability", "cohort",
         }:
             # Explicit clear only when caller passes empty string for text slots.
             continue
@@ -202,10 +217,10 @@ def patch_dialogue_state(
         if key == "last_result":
             state["last_result"] = dict(value) if isinstance(value, dict) else None
             continue
-        if key in {"sales_scope", "sales_window"}:
+        if key in {"sales_scope", "sales_window", "inventory", "availability", "affordability", "cohort"}:
             state[key] = dict(value) if isinstance(value, dict) else None
             continue
-        if key in {"ready_only", "prefer_cheaper"}:
+        if key in {"ready_only", "prefer_cheaper", "strict_budget"}:
             state[key] = bool(value)
             continue
         if key == "offset":

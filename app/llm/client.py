@@ -504,6 +504,7 @@ class OpenAIClient:
         max_output_tokens=None,
         *,
         response_format=None,
+        model_override=None,
     ):
 
         if not prompt:
@@ -511,7 +512,7 @@ class OpenAIClient:
                 "Prompt cannot be empty."
             )
 
-        model = self.model
+        model = model_override or self.model
 
         cache_key = self._cache_key(
             prompt + (json.dumps(response_format, sort_keys=True) if response_format else ""),
@@ -628,11 +629,11 @@ class OpenAIClient:
             f"Last error: {last_error}"
         ) from last_error
 
-    async def generate_structured(self, prompt: str, schema: dict) -> str:
+    async def generate_structured(self, prompt: str, schema: dict, *, model_override=None) -> str:
         return await self.generate(prompt, max_output_tokens=1200, response_format={
             "type": "json_schema",
             "json_schema": {"name": "acot_route", "strict": True, "schema": schema},
-        })
+        }, model_override=model_override)
 
     # =========================================================
     # STREAM

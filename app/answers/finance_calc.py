@@ -8,6 +8,7 @@ import json
 import math
 import operator
 import re
+from decimal import Decimal
 
 _OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
         ast.Pow: operator.pow, ast.USub: operator.neg, ast.UAdd: operator.pos}
@@ -25,6 +26,538 @@ def pv(rate, n, payment):
 
 def fv(rate, n, value):
     return value * (1 + rate) ** n
+
+
+_MONEY = r"(?:AED\s*)?(\d[\d,]*(?:\.\d+)?)(?:\s*(million|thousand|m|k)\b)?(?![\w%]|[.,]\d)"
+_PERCENT = r"(\d+(?:\.\d+)?)\s*%"
+_SCALE = {"m": 1_000_000, "million": 1_000_000, "k": 1_000, "thousand": 1_000}
+
+
+def _amount(match, group=1):
+    number = Decimal(match[group].replace(",", ""))
+    return number * _SCALE.get((match[group + 1] or "").lower(), 1)
+
+
+def _aed(value):
+    return f"AED {value:,.2f}".removesuffix(".00")
+
+
+def _operand_value(field, basis):
+    if field == "rate_pct":
+        match = re.search(_PERCENT, basis)
+        return Decimal(match[1]) if match else None
+    if field == "years":
+        match = re.search(r"\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+years?\b", basis, re.I)
+        if not match:
+            return None
+        duration = match[1].casefold()
+        words = "one two three four five six seven eight nine ten".split()
+        return Decimal(int(duration) if duration.isdecimal() else words.index(duration) + 1)
+    if re.search(r"\b(?:nothing|zero|no (?:rent|net income|fees))\b", basis, re.I):
+        return Decimal(0)
+    values = {_amount(match) for match in re.finditer(_MONEY, basis, re.I)}
+    return next(iter(values)) if len(values) == 1 else None
+
+
+def verify_buyer_calculation(question, decision):
+    """Calculate from source-checked operands and reject incomplete or incompatible inputs."""
+    calculation = decision.get("calculation")
+    if calculation == "equal_exit_cost" and not re.search(r"\b(?:equal|same|identical)\s+exit", question, re.I):
+        return None
+    if calculation == "cash_vs_financed" and not re.search(r"\binterest[- ]only\b", question, re.I):
+        return None
+    required = {
+        "equal_exit_cost": ("ready_price", "alternative_price", "ready_income", "alternative_income", "years"),
+        "cash_vs_financed": ("purchase_price", "acquisition_fees", "principal", "annual_noi", "rate_pct"),
+    }.get(decision.get("calculation"))
+    if required is None:
+        return None
+    observed = {}
+    for operand in decision.get("operands") or []:
+        field, basis, value = (operand.get(key) for key in ("field", "basis", "value"))
+        if field not in required or field in observed or not basis or basis.casefold() not in question.casefold():
+            continue
+        parsed = _operand_value(field, basis)
+        if parsed is not None and type(value) in {int, float} and math.isfinite(value) and parsed == Decimal(str(value)):
+            observed[field] = parsed
+    if set(observed) != set(required):
+        independently_parsed = _direct_buyer_operands(question, decision["calculation"])
+        if independently_parsed is None:
+            return "I couldn’t verify all the inputs for that comparison. Please confirm the purchase prices, annual cash flows and any financing terms."
+        observed = dict(zip(required, independently_parsed))
+    a, b, c, d, e = (observed[key] for key in required)
+    if decision["calculation"] == "equal_exit_cost":
+        if min(a, b, e) <= 0:
+            return "Please confirm the positive purchase prices and comparison period."
+        ready, alternative = a - c * e, b - d * e
+        difference = alternative - ready
+        comparison = ("Both options have the same net cost." if not difference else
+                      f"The {'ready' if difference > 0 else 'alternative'} option is ahead by **{_aed(abs(difference))}**.")
+        return (f"Over {int(e)} years at equal exit prices, the ready option’s net cost is **{_aed(ready)}** "
+                f"and the alternative’s is **{_aed(alternative)}**, after the stated net income. {comparison}")
+
+    purchase, fees, loan, noi, rate = a, b, c, d, e
+    cash, equity = purchase + fees, purchase + fees - loan
+    if min(purchase, loan, cash, equity) <= 0 or fees < 0 or rate < 0:
+        return "Please confirm the purchase price, acquisition fees, loan amount and interest rate."
+    interest = loan * rate / 100
+    cash_yield, financed_yield = noi / cash, (noi - interest) / equity
+    crossover = (noi - cash_yield * equity) / loan
+    return (
+        f"Using the same fees for both options, the **all-cash yield is {cash_yield:.2%}**, "
+        f"the **financed cash-on-cash yield is {financed_yield:.2%}**, and the "
+        f"**break-even borrowing rate is {crossover:.2%}**.\n\n"
+        f"- Cash invested without a loan is {_aed(cash)}.\n"
+        f"- Cash invested with the loan is {_aed(equity)} and annual interest is {_aed(interest)}.\n"
+        "- Acquisition fees are part of the cash invested. Annual interest affects the financed cash flow."
+    )
+
+
+def _one_amount(text, pattern):
+    values = {_amount(match) for match in re.finditer(pattern, text, re.I)}
+    return next(iter(values)) if len(values) == 1 else None
+
+
+def _direct_buyer_operands(question, calculation):
+    """Use only unambiguous money amounts attached to distinct roles in a complete request."""
+    if calculation == "equal_exit_cost":
+        if not re.search(r"\b(?:equal|same|identical)\s+exit prices?\b", question, re.I):
+            return None
+        groups = re.split(r"\boff[- ]plan\b|\b(?:or|versus)\s+(?:an?\s+)?(?:alternative|second option)\b", question,
+                          maxsplit=1, flags=re.I)
+        if len(groups) != 2 or not re.search(r"\bready\b", groups[0], re.I):
+            return None
+        ready, alternative = groups
+        price = r"\b(?:costs?|for|priced at)\s+" + _MONEY
+        income = r"\b(?:earns?|nets?|returns?|income (?:of|is))\s+" + _MONEY
+        values = (_one_amount(ready, price), _one_amount(alternative, price), _one_amount(ready, income),
+                  Decimal(0) if re.search(r"\b(?:earns? nothing|no (?:rent|income))\b", alternative, re.I) else _one_amount(alternative, income),
+                  _operand_value("years", alternative))
+    else:
+        if not re.search(r"\binterest[- ]only\b", question, re.I):
+            return None
+        loan = _one_amount(question, r"\b(?:loan\s+of|borrow)\s+" + _MONEY)
+        if loan is None:
+            loan = _one_amount(question, _MONEY + r"\s+(?:interest[- ]only\b|loan\b)")
+        values = (
+            _one_amount(question, r"\b(?:purchase price(?:\s+is)?|buy for|pay)\s+" + _MONEY),
+            _one_amount(question, r"\b(?:acquisition fees|purchase fees|fees)\s+(?:are\s+)?" + _MONEY),
+            loan,
+            _one_amount(question, r"\b(?:noi|net operating income)\s+(?:is\s+)?" + _MONEY),
+            _operand_value("rate_pct", question) if len(re.findall(_PERCENT, question)) == 1 else None,
+        )
+    return values if all(value is not None for value in values) else None
+
+
+_DEPOSIT_EDIT = re.compile(
+    r"\b(?:increase|raise|lower|reduce|cut|change|set|make|adjust)\b[^.?!]{0,25}"
+    r"\b(?:deposit|down[ -]payment)\s+(?:to\s+)?" + _PERCENT,
+    re.I,
+)
+
+
+def _purchase_cash(question, recent_questions):
+    edit = _DEPOSIT_EDIT.search(question)
+    original = question
+    previous_edits = []
+    if edit:
+        for prior in recent_questions:
+            previous_edit = _DEPOSIT_EDIT.search(prior)
+            if not previous_edit:
+                original = prior
+                break
+            previous_edits.append(previous_edit[1])
+    purchase = re.search(_MONEY + r"\s+(?:purchase|property)\b", original, re.I)
+    other = re.search(_MONEY + r"\s+(?:in\s+)?other\s+(?:closing\s+)?fees\b", original, re.I)
+    fees = re.search(
+        _PERCENT + r"\s+(?:down payment|deposit),\s*" + _PERCENT + r"\s+(?:transfer|DLD)(?:\s+fee)?"
+        r",\s*" + _PERCENT + r"\s+brokerage\s+(?:plus|\+)\s*" + _PERCENT + r"\s+VAT\s+on\s+(?:the\s+)?brokerage\b",
+        original, re.I,
+    )
+    if not (purchase and other and fees):
+        return None
+    price = _amount(purchase)
+    deposit_rate, transfer_rate, brokerage_rate, vat_rate = (Decimal(raw) / 100 for raw in fees.groups())
+    change_note = ""
+    if edit:
+        previous_rate = Decimal(previous_edits[0]) / 100 if previous_edits else deposit_rate
+        deposit_rate = Decimal(edit[1]) / 100
+        if not 0 <= deposit_rate <= 1:
+            return None
+        change = price * (deposit_rate - previous_rate)
+        if change:
+            change_note = f" That is {_aed(abs(change))} {'more' if change > 0 else 'less'} than before."
+    deposit, transfer, brokerage = (price * rate for rate in (deposit_rate, transfer_rate, brokerage_rate))
+    vat, other_fees = brokerage * vat_rate, _amount(other)
+    breakdown = [
+        ("Deposit", deposit), ("Transfer fee", transfer), ("Brokerage", brokerage),
+        ("VAT on brokerage", vat), ("Other fees", other_fees),
+    ]
+    total = sum(value for _, value in breakdown)
+    return f"**Cash required at closing: {_aed(total)}.**{change_note}\n\n" + "\n".join(
+        f"- {label}: {_aed(value)}" for label, value in breakdown
+    ) + "\n\nThis uses the fees and deposit you specified."
+
+
+_LOAN = re.compile(
+    r"\b(?:borrow(?:ing)?|loan\s+of|mortgage\s+of)\s+" + _MONEY + r"\s+at\s+" + _PERCENT
+    + r"\s+(?:for|over)\s+(\d{1,2})\s+years?\b", re.I,
+)
+_RATE_EDIT = re.compile(
+    r"(?:how (?:does|would) (?:it|the (?:monthly )?payment) change (?:at|with)|"
+    r"what (?:if|about))\s+" + _PERCENT
+    + r"[.?! ]+(?:keep|use)\s+(?:the\s+)?(?:same\s+)?(?:loan\s+)?(?:amount|principal)\s+and\s+(?:the\s+)?term[.?! ]*",
+    re.I,
+)
+_OFFPLAN_PAYMENTS = re.compile(
+    r"\boff[- ]plan\s+([^,?.]+?)\s+costs\s+" + _MONEY
+    + r"\s*,\s*half\s+now\s+and\s+half\s+at\s+handover"
+    r"(?:\s+in\s+([a-z\d]+\s+(?:months?|years?)))?\b", re.I,
+)
+_PORTFOLIO = re.compile(
+    r"\b(one|\d+)\s+" + _MONEY + r"\s+(?:units?|flats?|apartments?|homes?)\s+nets?\s+" + _MONEY
+    + r"(?:\s+(?:annually|per year))?,?\s+or\s+(two|three|four|five|\d+)\s+" + _MONEY + r"\s+(?:units?|flats?|apartments?|homes?)\s+net\s+" + _MONEY
+    + r"\s+each\b.*?\b(?:closing costs?|acquisition fees?)\s+(?:are|of)\s+" + _PERCENT + r"\s+(?:plus|\+)\s*"
+    + _MONEY + r"\s+per\s+unit\b", re.I,
+)
+_VACANCY_COST = re.compile(
+    r"\b(?:one|1)\s+vacant\s+unit\s+(?:and|with)\s+" + _MONEY
+    + r"\s+(?:(?:in|of)\s+)?(?:unavoidable|fixed|carrying|ongoing)\s+costs\b", re.I,
+)
+_VACANCY_COST_EDIT = re.compile(
+    r"\b(?:add|include|allow for)\s+" + _MONEY
+    + r"\s*(?:(?:in|of)\s+)?(?:unavoidable|fixed|carrying|ongoing)\s+costs?\s+(?:on|for)\s+the\s+vacant\s+unit\b",
+    re.I,
+)
+_AREA_PRICE = re.compile(
+    r"\bbrochure\s+(?:says|lists|shows)\s+([\d,]+(?:\.\d+)?)\s*sq\.?\s*ft\b"
+    r".*?\blisting\s+(?:says|lists|shows)\s+([\d,]+(?:\.\d+)?)(?:\s*sq\.?\s*ft)?(?=[ ,.;?!])"
+    r".*?\bat\s+" + _MONEY, re.I,
+)
+_AREA_PRICE_REQUEST = re.compile(
+    r"\b(?:price[\s-]+per[\s-]+(?:square[\s-]+)?(?:foot|sq\.?\s*ft)|price/sq\.?\s*ft|psf)\b", re.I,
+)
+
+
+def _amortization(question, prior_question):
+    edit = _RATE_EDIT.fullmatch(question.strip())
+    original = prior_question if edit else question
+    if not re.search(r"\bmonthly\b", original, re.I) or re.search(r"interest[- ]only", original, re.I):
+        return None
+    loan = _LOAN.search(original)
+    if not loan:
+        return None
+    principal = _amount(loan)
+    annual_rate, years = float(loan[3]), int(loan[4])
+    new_rate = float(edit[1]) if edit else annual_rate
+    if not (0 < years <= 50 and 0 <= new_rate <= 100 and 0 <= annual_rate <= 100 and principal > 0):
+        return None
+    payment = pmt(new_rate / 1200, years * 12, float(principal))
+    result = (
+        f"At **{new_rate:g}%** over **{years} years**, a **{_aed(principal)}** loan has a "
+        f"monthly principal-and-interest payment of **{_aed(payment)}**."
+    )
+    if edit:
+        previous = pmt(annual_rate / 1200, years * 12, float(principal))
+        change = payment - previous
+        if abs(change) >= 0.005:
+            direction = "more" if change > 0 else "less"
+            result += f" That is **{_aed(abs(change))} {direction} per month** than at {annual_rate:g}%."
+    return result + " This assumes a constant interest rate and excludes other fees."
+
+
+def _ready_vs_offplan(question):
+    ready = re.search(
+        r"\bready\s+([^,?.]+?)\s+costs\s+" + _MONEY + r"\s*,\s*rent\s+" + _MONEY
+        + r"\s*,\s*(?:annual\s+)?(?:operating\s+)?costs\s+" + _MONEY
+        + r"\s*,\s*mortgage\s+interest[- ]only\s+" + _MONEY + r"\s+at\s+" + _PERCENT,
+        question, re.I,
+    )
+    offplan = _OFFPLAN_PAYMENTS.search(question)
+    if not (ready and offplan):
+        return None
+    price, rent, costs, loan = (_amount(ready, index) for index in (2, 4, 6, 8))
+    if not 0 < loan <= price:
+        return None
+    interest = loan * Decimal(ready[10]) / 100
+    equity = price - loan
+    net_income = rent - costs
+    offplan_price = _amount(offplan, 2)
+    installment = offplan_price / 2
+    timing = f", scheduled in {offplan[4]}" if offplan[4] else ""
+    return (
+        f"- **Ready in {ready[1]}:** {_aed(equity)} equity upfront before fees. Assuming the rent and costs "
+        f"are annual, {_aed(rent)} rent minus {_aed(costs)} operating costs gives {_aed(net_income)} "
+        f"before financing. After {_aed(interest)} annual interest, cash flow is **{_aed(net_income - interest)} "
+        f"per year**. The {_aed(loan)} principal is still owed.\n"
+        f"- **Off-plan in {offplan[1]}:** **{_aed(installment)} now** and **{_aed(installment)} at handover**"
+        f"{timing}, for **{_aed(offplan_price)} total** before fees. The upfront payment is "
+        f"{_aed(abs(installment - equity))} {'higher' if installment >= equity else 'lower'} than the ready equity.\n\n"
+        "A handover delay can postpone rental income and tie up your initial payment for longer. "
+        "Check the contract's handover trigger and delay remedies, and keep the second instalment available."
+    )
+
+
+def _delay_cash(question, prior):
+    if not re.search(r"\bhandover\b.{0,35}\b(?:slip\w*|delay\w*)\b", question, re.I):
+        return None
+    if not re.search(r"\b(?:bank|lender|financing|mortgage)\b.{0,40}\b(?:not|hasn['’]t|unconfirmed|uncertain)\b", question, re.I):
+        return None
+    offplan = _OFFPLAN_PAYMENTS.search(prior)
+    if offplan:
+        place, total, due_rate = offplan[1], _amount(offplan, 2), Decimal("0.5")
+    else:
+        schedule = re.search(
+            r"\b([a-z][a-z -]*?)\s+launch costs\s+" + _MONEY + r",\s*" +
+            _PERCENT + r"\s+now and\s+" + _PERCENT + r"\s+at handover\b", prior, re.I,
+        )
+        if not schedule or Decimal(schedule[4]) + Decimal(schedule[5]) != 100:
+            return None
+        place = re.sub(r"^(?:a|an|the)\s+", "", schedule[1], flags=re.I)
+        total, due_rate = _amount(schedule, 2), Decimal(schedule[5]) / 100
+    balance = total * due_rate
+    return (
+        f"Keep **{_aed(balance)}** available for the {place} handover payment, plus any purchase fees "
+        f"and contingency, if you have already paid the first {_aed(total - balance)}. If the first instalment is still "
+        f"unpaid, the full **{_aed(total)}** purchase amount remains to be funded.\n\n"
+        "Budget for no rent during the delay and do not count on a loan until it is formally committed. "
+        "Check whether the signed payment schedule ties the balance to actual handover or to a calendar date."
+    )
+
+
+def _portfolio_yield(question, prior):
+    stress = _VACANCY_COST.search(question) or _VACANCY_COST_EDIT.search(question)
+    terms = _PORTFOLIO.search(prior if stress else question)
+    if not terms or not re.search(r"\b(?:yield|yields|return|vacant|vacancy|empty)\b", question, re.I):
+        return None
+    counts = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
+    first, second = (int(s) if s.isdecimal() else counts[s.lower()] for s in (terms[1], terms[6]))
+    if first < 1 or second < 2:
+        return None
+    closing_rate, per_unit_fee = Decimal(terms[11]) / 100, _amount(terms, 12)
+    one_cost = first * (_amount(terms, 2) * (1 + closing_rate) + per_unit_fee)
+    many_cost = second * (_amount(terms, 7) * (1 + closing_rate) + per_unit_fee)
+    if min(one_cost, many_cost) <= 0:
+        return None
+    one_income, per_unit_income = first * _amount(terms, 4), _amount(terms, 9)
+    remaining_income = (second - 1) * per_unit_income
+    if stress:
+        vacant_costs = _amount(stress)
+        stressed_income = remaining_income - vacant_costs
+        return (
+            f"With one unit vacant, the other {second - 1} contribute {_aed(remaining_income)} a year. "
+            f"After {_aed(vacant_costs)} in unavoidable costs on the vacant unit, annual net income is "
+            f"**{_aed(stressed_income)}**, or **{stressed_income / many_cost:.2%}** on the "
+            f"{_aed(many_cost)} all-in purchase cost."
+        )
+    return (
+        f"- **{first} unit option:** {_aed(one_income)} annual net income on {_aed(one_cost)} all-in, "
+        f"for **{one_income / one_cost:.2%}**.\n"
+        f"- **{second} unit option:** {_aed(second * per_unit_income)} annual net income on {_aed(many_cost)} "
+        f"all-in, for **{second * per_unit_income / many_cost:.2%}**.\n\n"
+        f"With one vacant unit, the occupied units produce {_aed(remaining_income)} a year "
+        f"(**{remaining_income / many_cost:.2%}**) before subtracting the vacant unit's ongoing costs. "
+        f"Final annual net income is {_aed(remaining_income)} less those costs. "
+        "I need the vacant unit's annual service charges and other continuing owner expenses to calculate the exact downside yield."
+    )
+
+
+def _area_price_check(question, prior):
+    if not _AREA_PRICE_REQUEST.search(question):
+        return None
+    terms = _AREA_PRICE.search(question)
+    if not terms and re.search(r"\b(?:both|each|same offer|negotiat\w*|titl(?:e|ed) (?:plan|area))\b", question, re.I):
+        terms = _AREA_PRICE.search(prior)
+    if not terms:
+        return None
+    brochure, listing = (Decimal(s.replace(",", "")) for s in terms.groups()[:2])
+    price = _amount(terms, 3)
+    if min(brochure, listing, price) <= 0:
+        return None
+    answer = (
+        f"At {_aed(price)}, **{brochure:,} sq ft** from the brochure gives **{_aed(price / brochure)} per sq ft** "
+        f"and **{listing:,} sq ft** from the listing gives **{_aed(price / listing)} per sq ft**.\n\n"
+        "Quote both figures with their sources in the negotiation. Make any offer conditional on verifying the "
+        "registered area and which parts of the unit it includes."
+    )
+    rent = re.search(r"\b(?:projected|annual)\s+rent\s+(?:is\s+)?" + _MONEY, question, re.I)
+    if rent:
+        answer += f" With {_aed(_amount(rent))} in annual rent, gross yield is {_amount(rent) / price:.2%} under either area."
+    return answer
+
+
+def _visa_cash_check(question):
+    if not re.search(r"\b(?:visa|residen(?:ce|cy))\b", question, re.I):
+        return None
+    cash_buy = re.search(r"\bbuy\s+for\s+" + _MONEY + r"\s+(?:in\s+)?cash\b", question, re.I)
+    total = re.search(r"\b(?:have|with)\s+" + _MONEY + r"\s+total cash\b", question, re.I)
+    reserve = re.search(r"\b(?:keep|need)\s+(?:my\s+)?" + _MONEY + r"\s+(?:in reserve|reserve|liquid)\b", question, re.I)
+    if not reserve or not (cash_buy or total):
+        return None
+    liquid = _amount(reserve)
+    price = _amount(cash_buy) if cash_buy else _amount(total) - liquid
+    if not 0 < price < 2_000_000:
+        return None
+    stage = (f"At a purchase price of {_aed(price)}, keep your {_aed(liquid)} cash reserve separate."
+             if cash_buy else f"Keeping {_aed(liquid)} liquid leaves **{_aed(price)} before purchase fees**, "
+             "so the cash purchase price must be lower once fees are included.")
+    return (
+        f"{stage}\n\n"
+        "- **Golden Visa:** This purchase on its own falls below the AED 2 million qualifying property value."
+        " Check any other qualifying holdings and your ownership documents with DLD."
+        " [DLD investor Golden Visa](https://dubailand.gov.ae/en/eservices/request-for-golden-visa-investor/)\n"
+        "- **Taskeen:** DLD lists a separate two-year residence permit. Its published criteria allow an individual "
+        "owner to apply regardless of property value and list an AED 400,000 minimum share for a joint owner. "
+        "Confirm the current requirements and your title documents with DLD."
+        " [DLD Investor Residence Application](https://dubailand.gov.ae/en/eservices/request-for-investor-visa/)\n"
+        "- **Rent:** Check the unit’s annual rent, expected vacancy, approved service charges and other owner costs. "
+        "Compare annual net income with total acquisition cost, keeping the cash reserve available."
+    )
+
+
+_NET_YIELD_COST = re.compile(r"\b(?:costs?|purchase price(?: is| of)?)\s+" + _MONEY + r"\s+(?:plus|\+)\s+" + _MONEY + r"\s+fees\b", re.I)
+_RENT_INPUT = re.compile(r"\b(?:gross (?:annual|yearly) )?(?:rent|rental income)(?: at full occupancy)? (?:is|of)\s+" + _MONEY, re.I)
+_EXPENSE_INPUT = re.compile(r"\b(?:service charges?|operating costs?|annual expenses?) (?:are|is|of)\s+" + _MONEY, re.I)
+_DEBT_INPUT = re.compile(r"\b(?:annual )?debt service (?:is |of )?(?:(?:drops?|rises?|changes?) to )?" + _MONEY, re.I)
+_VACANT_MONTHS = re.compile(r"\b(one|two|three|\d+)\s+(?:vacant months?|months? (?:of vacancy|vacant))\b", re.I)
+_NOI_BASIS = re.compile(r"\b(?:purchase price|total cost)(?: of| is)?\s+" + _MONEY, re.I)
+_TARGET_NOI = re.compile(r"\b(?:same|that) purchase price\b.*?\b(?:noi|net operating income)\b.*?" + _PERCENT, re.I | re.S)
+
+
+def _return_scenario(question, prior, memory):
+    scenario = getattr(memory, "finance_scenario", None) or {}
+    rent, costs, debt = (_RENT_INPUT.search(question), _EXPENSE_INPUT.search(question), _DEBT_INPUT.search(question))
+    purchase = _NET_YIELD_COST.search(question)
+    occupancy = bool(re.search(r"\b(?:break even|break-even|required occupancy)\b", question, re.I))
+    vacancy = _VACANT_MONTHS.search(question)
+    if (purchase and rent and costs and re.search(r"\bnet yield\b", question, re.I)
+            and re.search(r"\b(?:annual|yearly|per year)\b", question, re.I)
+            and re.search(r"\b(?:ignoring other expenses|only expenses?|no other (?:costs|expenses))\b", question, re.I)
+            and not re.search(r"\b(?:monthly|per month)\b", question, re.I)):
+        total_cost = _amount(purchase) + _amount(purchase, 3)
+        if total_cost <= 0:
+            return None
+        scenario = {"kind": "net_yield", "cost": total_cost, "rent": _amount(rent), "expenses": _amount(costs)}
+        answer = _net_yield_result(scenario, 0)
+    elif vacancy and scenario.get("kind") == "net_yield" and re.search(r"\b(?:same|updated|keep|recalculate)\b", question, re.I):
+        quantity = vacancy[1].lower()
+        months = int(quantity) if quantity.isdecimal() else {"one": 1, "two": 2, "three": 3}[quantity]
+        if not 0 <= months <= 12:
+            return "Choose a vacancy between zero and twelve months for an annual yield calculation."
+        answer = _net_yield_result(scenario, months)
+    elif rent and costs and debt and occupancy and _amount(rent) > 0:
+        scenario = {"kind": "occupancy", "rent": _amount(rent), "expenses": _amount(costs), "debt": _amount(debt)}
+        answer = _occupancy_result(scenario)
+    elif debt and scenario.get("kind") == "occupancy" and re.search(r"\b(?:same|instead|keep|recalculate)\b", question, re.I):
+        scenario = {**scenario, "debt": _amount(debt)}
+        answer = _occupancy_result(scenario)
+    elif target := _TARGET_NOI.search(question):
+        price = scenario.get("purchase_price")
+        if price is None and (basis := _NOI_BASIS.search(prior)):
+            price = _amount(basis)
+        if price is None or not 0 < Decimal(target[1]) <= 100:
+            return None
+        rate = Decimal(target[1]) / 100
+        answer = f"To reach **{rate:.2%}**, the required annual NOI is **{_aed(price * rate)}** ({_aed(price)} × {rate:.2%})."
+    else:
+        if (basis := _NOI_BASIS.search(question)) and re.search(r"\b(?:NOI|net operating income)\b", question, re.I):
+            if hasattr(memory, "finance_scenario"):
+                memory.finance_scenario = {"purchase_price": _amount(basis)}
+        return None
+    if hasattr(memory, "finance_scenario"):
+        memory.finance_scenario = scenario
+    return answer
+
+
+def _net_yield_result(scenario, months):
+    rent = scenario["rent"] * (12 - months) / 12
+    income = rent - scenario["expenses"]
+    basis = scenario["cost"]
+    vacancy = f" with {months} vacant {'month' if months == 1 else 'months'}" if months else ""
+    return (
+        f"Annual net yield{vacancy} is **{income / basis:.2%}**.\n\n"
+        f"- Rent collected: {_aed(rent)}\n- Annual expenses: {_aed(scenario['expenses'])}\n"
+        f"- Annual net income: {_aed(income)}\n- Total purchase cost: {_aed(basis)}"
+    )
+
+
+def _occupancy_result(scenario):
+    amount_needed = scenario["expenses"] + scenario["debt"]
+    ratio = amount_needed / scenario["rent"]
+    net = scenario["rent"] - amount_needed
+    return f"Break-even occupancy is **{ratio:.2%}**. At full occupancy, annual cash flow is **{_aed(net)}**."
+
+
+def _nominal_scenario(question):
+    if re.search(r"\bservice charges?\b", question, re.I) and re.search(r"\bmaximum\b", question, re.I):
+        size = re.search(r"\b(\d[\d,]*(?:\.\d+)?)\s*(?:sq\.?\s*ft|square feet)\b", question, re.I)
+        fee = re.search(r"\b(?:afford|budget(?: is| of)?)\s+" + _MONEY + r"\s+(?:a|per) year\b", question, re.I)
+        if size and fee and (area := Decimal(size[1].replace(",", ""))) > 0:
+            annual = _amount(fee)
+            return (
+                f"Your maximum is **{_aed(annual / area)} per sq ft per year** "
+                f"({_aed(annual)} ÷ {area:,} sq ft). Check the approved rate for the building and budget year in "
+                "the Dubai Land Department Service Charge Index. Apply it to the unit’s titled chargeable area."
+            )
+    if (re.search(r"\b(?:eur|euros?)\b", question, re.I) and re.search(r"\bAED\s+(?:income|rent)\b", question, re.I)
+            and re.search(r"\b(?:increase|rises?|higher)\b.*\b(?:lower|falls?|decrease)\b", question, re.I | re.S)):
+        return (
+            "Your rent can rise in AED and still buy fewer euros if the euro strengthens. "
+            "For illustration, AED 100,000 at 4 AED per euro converts to EUR 25,000. "
+            "After a 10% rent increase, AED 110,000 at 4.8 AED per euro converts to about EUR 22,917. "
+            "Use the exchange rate on the date you convert the rent and include conversion fees."
+        )
+    guarantee = re.search(
+        r"\bpromises?\s+" + _PERCENT + r"\s+of\s+" + _MONEY
+        + r"\s+(?:yearly|per year|annually)\s+for\s+(one|two|three|four|five|\d+)\s+years?\b",
+        question, re.I,
+    )
+    premium = re.search(_MONEY + r"\s+(?:more|premium)\b", question, re.I)
+    if guarantee and premium:
+        raw_years = guarantee[4].lower()
+        years = int(raw_years) if raw_years.isdecimal() else {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}[raw_years]
+        from_promise = _amount(guarantee, 2) * Decimal(guarantee[1]) / 100
+        receipts, extra = from_promise * years, _amount(premium)
+        return (
+            f"If paid as promised, receipts are **{_aed(receipts)}** over {years} years "
+            f"({_aed(from_promise)} annually). Compared with the {_aed(extra)} price premium, the nominal difference "
+            f"is **{_aed(receipts - extra)}** before costs and time value. Check the signed guarantee, "
+            "who must pay, the payer’s ability to pay, and the conditions that could void it."
+        )
+    ready = re.search(r"\bready\s+\w+\s+costs\s+" + _MONEY + r"\s+and earns\s+" + _MONEY + r"\s+net each year", question, re.I)
+    offplan = re.search(_MONEY + r"\s+off[- ]plan\s+\w+\s+earns nothing for\s+(three|\d+)\s+years", question, re.I)
+    if ready and offplan and re.search(r"\bexit prices are equal\b", question, re.I):
+        years = 3 if offplan[3].casefold() == "three" else int(offplan[3])
+        ready_basis = _amount(ready) - _amount(ready, 3) * years
+        offplan_basis = _amount(offplan)
+        advantage = offplan_basis - ready_basis
+        return (
+            f"After {years} years of rent, the ready home's net cost is **{_aed(ready_basis)}**. "
+            f"The off-plan home's net cost is **{_aed(offplan_basis)}**. "
+            f"The {'ready' if advantage >= 0 else 'off-plan'} option is ahead by **{_aed(abs(advantage))}** "
+            "with equal exit prices, before financing and fees."
+        )
+    return None
+
+
+def verified_finance_answer(question, memory):
+    """Calculate supported buyer-supplied scenarios before the language model."""
+    if re.search(r"\b(?:break[- ]even|crossover)\b", question, re.I) and _direct_buyer_operands(question, "cash_vs_financed"):
+        return verify_buyer_calculation(question, {"calculation": "cash_vs_financed"})
+    recent_questions = [
+        turn["user_question"] for turn in reversed(getattr(memory, "turns", None) or [])
+        if turn.get("user_question") and turn["user_question"] != question
+    ]
+    last_question = getattr(memory, "last_user_question", None)
+    if last_question and last_question != question and (not recent_questions or recent_questions[0] != last_question):
+        recent_questions.insert(0, last_question)
+    prior = recent_questions[0] if recent_questions else ""
+    return (
+        _return_scenario(question, prior, memory) or _nominal_scenario(question)
+        or _amortization(question, prior) or _purchase_cash(question, recent_questions) or _ready_vs_offplan(question)
+        or _delay_cash(question, prior) or _portfolio_yield(question, prior) or _area_price_check(question, prior)
+        or _visa_cash_check(question)
+    )
 
 
 def npv(rate, flows):
@@ -82,6 +615,14 @@ Cash-on-cash = (NOI - annual interest or debt service) / (cash put in). Cash put
 (1m price with a 750k loan and 50k fees = 300k), or deposit + closing costs when those are given instead. Break-even
 borrowing rate = the interest rate at which the levered cash-on-cash equals the all-cash yield, unless the buyer
 defines it differently. IRR cash flows: money paid out is negative, received is positive, one entry per year.
+When the answer needs only calculations and comparative conclusions from buyer-provided inputs, also return
+"comparisons" as an array. Each entry has "metric"
+(a short English label), "unit" ("AED" or "%"), "prefer" ("higher" or "lower"), and "options". Each option has
+"label" (copy its exact name from a buyer message), "current" (the full arithmetic expression) and "previous"
+(the expression using the original inputs, or null when no earlier ranking was requested).
+When the buyer asks whether a changed assumption affects winners, supply both previous and current expressions
+for every option and metric. Retain unchanged inputs. Give expressions built from the supplied operands,
+not computed totals or predicted winners. Omit comparisons for cases that require outside evidence.
 Return {{"calcs": []}} if nothing needs computing.
 
 Earlier turns:
@@ -99,6 +640,85 @@ def _format(value) -> str:
         return "undefined"
     text = f"{value:,.2f}" if abs(value) >= 100 else f"{value:,.4f}"
     return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def comparison_result(plan_text, buyer_text, *, one_sentence=False):
+    """Render rankings from evaluated operands, including ties and comparison edits."""
+    match = re.search(r"\{[\s\S]*\}", plan_text or "")
+    try:
+        comparisons = json.loads(match[0]).get("comparisons") if match else None
+    except (ValueError, AttributeError):
+        return None
+    if not isinstance(comparisons, list) or not 1 <= len(comparisons) <= 4:
+        return None
+    inputs = {_amount(match) for match in re.finditer(_MONEY, buyer_text.replace(",", ""), re.I)}
+    summaries, rows = [], []
+    edited = None
+    seen_metrics = set()
+    for comparison in comparisons:
+        if not isinstance(comparison, dict):
+            return None
+        metric, unit, prefer, options = (comparison.get(key) for key in ("metric", "unit", "prefer", "options"))
+        if (not isinstance(metric, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9 /-]{1,38}", metric)
+                or metric.casefold() in seen_metrics or unit not in ("AED", "%") or prefer not in ("higher", "lower")
+                or not isinstance(options, list) or not 2 <= len(options) <= 4):
+            return None
+        seen_metrics.add(metric.casefold())
+        current, previous = {}, {}
+        for option in options:
+            if not isinstance(option, dict):
+                return None
+            label = option.get("label")
+            if (not isinstance(label, str) or not re.fullmatch(r"[\w .'-]{1,40}", label)
+                    or label.casefold() in {key.casefold() for key in current}
+                    or not re.search(rf"(?<!\w){re.escape(label)}(?!\w)", buyer_text, re.I)):
+                return None
+            for field, values in (("current", current), ("previous", previous)):
+                expr = option.get(field)
+                if expr is None and field == "previous":
+                    continue
+                if not isinstance(expr, str) or not re.fullmatch(r"[\d. +*/()-]{1,100}", expr) or "**" in expr or "//" in expr:
+                    return None
+                operands = {Decimal(n) for n in re.findall(r"\d+(?:\.\d+)?", expr)}
+                if not operands & inputs or operands - inputs - {Decimal(n) for n in (0, 1, 12, 100)}:
+                    return None
+                try:
+                    value = evaluate(expr)
+                except (ValueError, ArithmeticError, SyntaxError):
+                    return None
+                if not isinstance(value, (int, float)) or not math.isfinite(value):
+                    return None
+                values[label] = (value, expr)
+        if previous and previous.keys() != current.keys():
+            return None
+        if edited is not None and edited != bool(previous):
+            return None
+        edited = bool(previous)
+        choose = max if prefer == "higher" else min
+
+        def winners(values):
+            best = choose(result[0] for result in values.values())
+            return [label for label, (value, _) in values.items() if math.isclose(value, best, rel_tol=1e-10, abs_tol=1e-10)]
+
+        current_winners = winners(current)
+        outcome = (f"{' and '.join(current_winners)} tie" if len(current_winners) > 1
+                   else f"{current_winners[0]} leads")
+        if edited:
+            outcome += " (unchanged)" if current_winners == winners(previous) else f" (previously {' and '.join(winners(previous))})"
+        display_metric = metric[0].upper() + metric[1:]
+        summaries.append(f"**{display_metric}** — {outcome}")
+        for label, (value, expr) in current.items():
+            result = f"{value:,.2f}%" if unit == "%" else f"AED {value:,.2f}".removesuffix(".00")
+            readable = re.sub(r"\d+(?:\.\d+)?", lambda number: f"{Decimal(number[0]):,f}", expr)
+            operators = {"+": "+", "-": "−", "*": "×", "/": "÷"}
+            readable = re.sub(r"\s*([+*/-])\s*", lambda operator: f" {operators[operator[1]]} ", readable)
+            rows.append((display_metric, label, readable, result))
+    lead = ", and ".join(summaries) + "."
+    if one_sentence:
+        return lead
+    table = ["| Measure | Option | Calculation | Result |", "|---|---|---|---:|",
+             *[f"| {metric} | {label} | {expr} | {result} |" for metric, label, expr, result in rows]]
+    return lead + "\n\n" + "\n".join(table)
 
 
 def results_block(plan_text: str | None) -> str | None:

@@ -25,8 +25,8 @@ _PROMPT = (
     "Search the web and write a short profile of {place}, Dubai, for someone deciding whether to live or invest "
     "there. Cover: what it is like to live in, who it suits, transport and metro access, schools and amenities "
     "nearby, and the main downsides. 4-6 short bullet points starting with a bold label, under 130 words. "
-    "Do not quote any prices, rents, yields, sales numbers or growth figures. If {place} is not a real Dubai "
-    "community, reply only: UNKNOWN"
+    "Do not quote any prices, rents, yields, sales numbers or growth figures. Support the local facts with relevant "
+    "web citations. If you cannot verify the community, reply only: UNKNOWN"
 )
 
 
@@ -83,18 +83,20 @@ _ANSWER_PROMPT = (
     "You are ACOT, a Dubai real estate assistant. Search the web and answer this question{near}: {question}\n"
     "Answer first in one direct sentence, then up to 5 short bullets with real names and specifics. Under 140 "
     "words. For rules, fees, visas and laws prefer official sources (Dubai Land Department, u.ae, ICP, RTA, "
-    "KHDA) and note that rules can change. Do not quote property prices, rents, yields or sales numbers. "
-    "If the question is not about Dubai or living or owning property there, reply only: UNKNOWN"
+    "KHDA) and note that rules can change. Name journey planners and verification services only if an official "
+    "source confirms the service name and that it covers the requested task. Do not supply property prices, rents, yields, sales figures, project "
+    "specifications or unit availability. Support your answer with relevant web citations. "
+    "If the remaining question is outside Dubai or you cannot verify it, reply only: UNKNOWN"
 )
 
 
 def _search(key: str, prompt: str, ttl: float) -> dict | None:
-    """One cached web-search answer; the last good one is reused if the search fails."""
+    """Use a recent cited answer, or refresh it with an official Responses web search."""
     if not OPENAI_API_KEY or urlsplit(OPENAI_BASE_URL).hostname != "api.openai.com":
         return None  # web search is an OpenAI Responses tool; other gateways do not offer it
     hit = _CACHE.get(key)
     if hit and time.time() - hit[0] < ttl:
-        return hit[1]
+        return hit[1] if hit[1] and hit[1].get("sources") else None
     try:
         client = OpenAI(base_url=OPENAI_BASE_URL, api_key=OPENAI_API_KEY, timeout=45, max_retries=1)
         response = client.responses.create(
@@ -105,9 +107,11 @@ def _search(key: str, prompt: str, ttl: float) -> dict | None:
             input=prompt,
         )
         result = _parse(response)
+        if result and not result["sources"]:
+            result = None
     except Exception as exc:
         print(f"Web search failed for {key}: {exc}")
-        return hit[1] if hit else None
+        return None
     _CACHE[key] = [time.time(), result]
     _save()
     return result
@@ -126,5 +130,5 @@ def web_answer(question: str, place: str | None = None) -> dict | None:
     if not text:
         return None
     near = f" (the user is asking about {place}, Dubai)" if place and str(place).lower() != "dubai" else ""
-    key = f"Q:{' '.join(text.split())}|{str(place or '').upper()}"
+    key = f"Q2:{' '.join(text.split())}|{str(place or '').upper()}"
     return _search(key, _ANSWER_PROMPT.format(question=question, near=near), 86400)

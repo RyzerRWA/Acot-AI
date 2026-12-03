@@ -75,3 +75,26 @@ def test_developer_and_resale_readers_apply_identical_filters(monkeypatch, inclu
 
 def test_ordinary_project_browse_keeps_its_existing_route():
     assert answer_developer_inventory("Show me Emaar-only 2-beds under 2m") is None
+
+
+def test_inventory_budget_edit_preserves_evidence_and_filters_results(monkeypatch):
+    memory = ConversationMemory(None)
+    monkeypatch.setattr(catalog, "developers_in_question", lambda text: ["EMAAR"] if "emaar" in text.lower() else [])
+    calls = []
+
+    def evidence(developers, beds, budget, **filters):
+        calls.append((developers, beds, budget, filters["inclusive"]))
+        return [
+            {"name": "Too expensive", "price": 1_600_000, "date": "2026-11-20", "kind": "developer"},
+            {"name": "At ceiling", "price": 1_500_000, "date": "2026-11-24", "kind": "recorded"},
+            {"name": "Within budget", "price": 1_400_000, "date": "2026-11-25", "kind": "recorded"},
+        ]
+
+    monkeypatch.setattr(catalog, "developer_inventory_evidence", evidence)
+    initial = "Only Emaar. Find two-bedroom homes below AED 1.75m. Separate current developer offers from active resale listings and date each kind."
+    first = answer_developer_inventory(initial, memory)
+    revised = answer_developer_inventory("Lower my maximum to AED 1.5m. Keep Emaar and the bedrooms.", memory)
+    assert "Too expensive" in first
+    assert "Too expensive" not in revised and "At ceiling" not in revised
+    assert "Within budget" in revised and "### Active resale inventory" in revised
+    assert calls == [(["EMAAR"], 2, 1_750_000, False), (["EMAAR"], 2, 1_500_000, False)]

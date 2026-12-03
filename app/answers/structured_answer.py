@@ -1461,7 +1461,9 @@ def _listing_answer(listings, structured_summary, question=None):
 
     total = structured_summary.get("listing_total")
     count = len(listings)
-    noun = "rental listing" if count == 1 else "rental listings"
+    registered = all(row.get("source") == "propai_rents" or row.get("contract_start") for row in listings)
+    singular = "registered rental contract" if registered else "rental listing"
+    noun = singular if count == 1 else singular + "s"
     communities = _unique_field(listings, "community")
     named_place = str(structured_summary.get("catalog_place") or "").strip()
     if len(communities) == 1:
@@ -1485,19 +1487,19 @@ def _listing_answer(listings, structured_summary, question=None):
         title = listings[0].get("title") or "This listing"
         intro = (
             f"ACOT data does not include a payment plan for "
-            f"{title}{place}. It is a rental listing. "
+            f"{title}{place}. It is a {singular}. "
             "Here is what is on record:"
         )
     elif count == 1 and not showing_sample:
         title = listings[0].get("title") or "This listing"
         intro = (
-            f"{title} is a rental listing{place}. "
+            f"{title} is a {singular}{place}. "
             "Here is what is on record:"
         )
     elif wants_payment_plan:
         intro = (
             f"ACOT data does not include payment plans for these "
-            f"rental listings{place}. Here is what is on record:"
+            f"{singular}s{place}. Here is what is on record:"
         )
     elif showing_sample:
         intro = (
@@ -1529,6 +1531,8 @@ def _listing_answer(listings, structured_summary, question=None):
         rent_text = _listing_rent_phrase(listing, monthly=monthly)
         if rent_text:
             details.append(f"{rent_text}.")
+        if registered and listing.get("contract_start"):
+            details.append(f"Contract started {listing['contract_start']}.")
         bedroom_text = _listing_bedroom_phrase(listing)
         if bedroom_text:
             details.append(f"{bedroom_text}.")
@@ -1544,6 +1548,8 @@ def _listing_answer(listings, structured_summary, question=None):
             sentence = f"{sentence} {' '.join(details)}"
         lines.append(sentence)
 
+    if registered:
+        lines += ["", "These are recorded rents. Current unit availability is unverified."]
     return "\n".join(lines)
 
 
@@ -2061,7 +2067,7 @@ def _build_fast_structured_answer(
             community = str(project.get("community") or "").strip()
             if community and len(projects) == 1:
                 details.append(f"In {community}.")
-            if len(projects) == 1:
+            if len(projects) == 1 and not project.get("sale_evidence_scoped"):
                 try:
                     from app.retrieval.propai_catalog import latest_sale_record
 
@@ -2108,7 +2114,8 @@ def _build_fast_structured_answer(
             lines += [s for _, s in grouped]
         if structured_summary.get("constraint_note"):
             lines += ["", structured_summary["constraint_note"]]
-        elif structured_summary.get("split_launches") and structured_summary.get("applied_filters"):
+        elif (structured_summary.get("applied_filters") and not structured_summary.get("budget_miss")
+              and (structured_summary.get("split_launches") or structured_summary.get("show_applied_price"))):
             lines += ["", "**Filters applied:** " + ", ".join(structured_summary["applied_filters"]) + "."]
 
         if communities:
