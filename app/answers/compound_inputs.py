@@ -55,11 +55,14 @@ def supplied_scenario(text):
                     f"**{_aed(income / rate)} before purchase fees** would give a {rate:.2%} net yield."
                     if income > 0 else f"No positive purchase price gives a positive {rate:.2%} yield at this level of income."
                 )
-                return 'target_net_yield_price', (
+                answer = (
                     f"A single net yield needs the actual purchase price. {price}\n\n"
-                    f"Assuming annual figures, net operating income is {_aed(rent)} − {_aed(costs)} = {_aed(income)}. "
-                    f"Net yield is that income divided by the purchase price. The target price divides it by {rate:.2%}."
+                    f"- **Annual NOI:** Assuming annual figures, {_aed(rent)} rent − {_aed(costs)} expenses = {_aed(income)}."
                 )
+                if income > 0:
+                    answer += (f"\n- **Target price:** {_aed(income)} ÷ {rate:.2%} = {_aed(income / rate)} before purchase fees."
+                               "\n- **What it means:** With the same positive NOI, a higher purchase price gives a lower net yield.")
+                return 'target_net_yield_price', answer
     # NOI for a single property, with a complete stated expense scenario.
     # All rates are attached to explicit roles; do not guess missing expenses.
     if _matches(text, r'\b(?:noi|net operating income|net yields?)\b') and not _matches(text, r'\b(?:portfolio|option [ab]|mortgage|financed|monthly|per month)\b'):
@@ -76,14 +79,19 @@ def supplied_scenario(text):
             vac=Decimal(vacancy[0][1] or vacancy[0][2])/100
             mgmt=Decimal(management[0][1])/100
             if 0<=vac<=1 and 0<=mgmt<=1:
+                from app.answers.finance_calc import explain_noi
+                from app.answers.public_language import wants_one_sentence
+
                 collected=rent*(1-vac); management_fee=collected*mgmt
                 noi=collected-management_fee-service-maintenance
-                return 'noi_yields',(f'**NOI: {_aed(noi)}. Net yield on price: {noi/price:.2%}; including acquisition fees: {noi/(price+fees):.2%}.**\n\n'
-                    f'- Collected annual rent after {vac:.2%} vacancy: {_aed(collected)}.\n'
-                    f'- Management at {mgmt:.2%} of collected rent: {_aed(management_fee)}.\n'
-                    f'- Service charges: {_aed(service)}; maintenance: {_aed(maintenance)}.\n'
-                    f'- Purchase price: {_aed(price)}; total acquisition cost: {_aed(price+fees)}.\n\n'
-                    'Assuming the supplied rent and operating costs are annual, and no other costs apply. Financing is excluded from property NOI.')
+                costs = management_fee + service + maintenance
+                details = (
+                    f'**Annual rent after vacancy:** {_aed(rent)} × (1 − {vac:.2%}) = {_aed(collected)} collected.',
+                    f'**Annual operating costs:** {mgmt:.2%} of collected rent = {_aed(management_fee)} for management. '
+                    f'Add {_aed(service)} service charges and {_aed(maintenance)} maintenance for a total of {_aed(costs)}.',
+                )
+                return 'noi_yields', explain_noi(collected, costs, price, noi, fees=fees, breakdown=details,
+                                                  one_sentence=wants_one_sentence(text), aed=_aed)
     # A hypothetical single purchase, not a comparison of two investments.
     if _matches(text, _GROSS) and not _matches(text, r'\b(?:portfolio|mortgage|financed|second property|option [ab]|monthly rent|per month)\b'):
         price = _unique(text, r'\b(?:purchase price|price|costs?|priced at)\s*(?:is\s+|of\s+|at\s+|:\s*)?' + _money('price'), 'price')
@@ -92,7 +100,9 @@ def supplied_scenario(text):
         if price and rent is not None and rent >= 0 and annual:
             if _matches(text, r'\bnet yield\b') and not _matches(text, r'\b(?:needs?|missing|require[sd]?|information|explain)\b'):
                 return None  # do not substitute a definition for a requested net calculation
-            answer = f'**Gross annual yield: {rent / price:.2%}.**\n\n{_aed(rent)} annual rent ÷ {_aed(price)} purchase price × 100.'
+            answer = (f'**Gross annual yield: {rent / price:.2%}.**\n\n'
+                      f'- **Calculation:** {_aed(rent)} annual rent ÷ {_aed(price)} purchase price × 100 = **{rent / price:.2%}**.\n'
+                      '- **What it means:** This shows annual rent relative to what you paid, before vacancy and operating expenses.')
             if _matches(text, r'\bnet yield\b'):
                 answer += ('\n\nFor net yield, deduct vacancy and unpaid rent, service charges, management, maintenance, insurance and other annual owner operating costs from rent. '
                            'Divide the resulting NOI by purchase price, or total acquisition cost if fees are included. '

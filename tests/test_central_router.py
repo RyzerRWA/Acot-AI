@@ -9,6 +9,34 @@ from app.retrieval import propai_catalog as catalog
 from run import _prepare_acot_turn
 
 
+def test_explicit_brief_uses_one_store_for_creation_edits_and_screening(monkeypatch):
+    from app.answers import buyer_brief
+
+    memory = ConversationMemory(None)
+    components = dict.fromkeys(("hybrid_retriever", "context_builder", "investment_analyzer", "rag_chain"))
+    components["conversation_memory"] = memory
+    monkeypatch.setattr(buyer_brief, "_named_areas", lambda _: ["Al Furjan", "Arjan"])
+
+    def turn(question, action, route, **slots):
+        plan = {"route": route, "requested_action": action, "information_source": "conversation", **slots}
+        return asyncio.run(_prepare_acot_turn(question, components, semantic_decision=plan))["fast_answer"]
+
+    saved = turn("Save two-bedroom apartments in Al Furjan or Arjan up to AED 1.3m as our buyer brief.",
+                 "brief_create", "brief_new", beds=2, home_type="apartment", budget_op="set",
+                 budget_aed=1_300_000, areas_add=["Al Furjan", "Arjan"],
+                 buyer_context_action="update", buyer_updates=[
+                     {"field": "budget_aed", "operation": "set", "value": 1_300_000, "quote": "AED 1.3m"},
+                 ])
+    assert "Al Furjan or Arjan" in saved and memory.buyer_brief["budget"] == 1_300_000
+    assert not getattr(memory, "buyer_context", None)
+    updated = turn("Add AED 100k to the cap and keep ready homes only.", "brief_update", "brief_edit",
+                   budget_op="increase", budget_aed=100_000, ready=True)
+    assert "AED 1,400,000" in updated and memory.buyer_brief["areas"] == ["Al Furjan", "Arjan"]
+    checked = turn("Does an off-plan studio fit this brief?", "brief_check", "brief_check", beds=0, ready=False)
+    assert "2-bedroom" in checked and "ready-only" in checked
+    assert memory.buyer_brief["beds"] == 2 and memory.buyer_brief["ready"] is True
+
+
 def test_semantic_brief_applies_a_relative_edit_before_rendering(monkeypatch):
     from app.answers import buyer_brief
 

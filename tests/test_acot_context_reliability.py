@@ -50,6 +50,20 @@ def test_record_age_does_not_replace_the_record_with_a_calendar_answer():
     assert result["requested_action"] == "calendar_date"
 
 
+def test_guarantee_verification_does_not_discard_computable_exit_value():
+    question = ("A brochure claims 12% annual appreciation on AED 900k for four years. "
+                "What is the implied exit value and is the guarantee credible?")
+    claim = {"requested_action": "market_evidence", "route": "market_evidence",
+             "requested_metric": "source_verification", "quote": "is the guarantee credible"}
+    decision = {"requested_action": "calculate", "route": "delegate",
+                "requested_metric": "exit_value", "actions": [claim]}
+    assert router.single_action_decision(decision, [claim], question=question)["requested_action"] == "calculate"
+    independent = {**claim, "quote": "verify the published sale record", "place": "Business Bay"}
+    assert router.single_action_decision(
+        {**decision, "actions": [independent]}, [independent], question=question,
+    )["requested_action"] == "market_evidence"
+
+
 def test_chart_keeps_existing_duplicate_list_elimination():
     quote = "chart those sales"
     decision = {"requested_action": "sales_list", "actions": [
@@ -57,6 +71,63 @@ def test_chart_keeps_existing_duplicate_list_elimination():
         {"requested_action": "chart", "quote": quote, "route": "delegate", "task_relation": "continue"},
     ]}
     assert router.single_action_decision(decision, router.requested_actions(quote, decision))["requested_action"] == "chart"
+
+
+def test_shown_comparison_and_dependent_recommendation_use_one_action():
+    first = {"requested_action": "project_comparison", "subject": "shown_projects",
+             "quote": "Put my options side by side", "route": "delegate"}
+    second = {"requested_action": "recommend", "subject": "shown_projects",
+              "quote": "which would you pick", "route": "delegate"}
+    decision = {"requested_action": "recommend", "subject": "shown_projects", "actions": [first, second]}
+    merged = router.coalesce_shown_comparison(decision, [first, second])
+    assert merged["requested_action"] == "project_comparison"
+    assert merged["subject"] == "shown_projects" and merged["actions"] == []
+    assert "quote" not in merged and len(decision["actions"]) == 2
+
+
+@pytest.mark.parametrize("different_scope", [
+    {"subject": "area", "place": "Business Bay"},
+    {"requested_metric": "net_yield"},
+    {"beds": 0},
+    {"ready": False},
+    {"constraints": [{"field": "budget_aed", "operation": "lt", "value": "1000000"}]},
+    {"qualifiers": ["lowest ongoing costs"]},
+    {"requested_action": "sales_list"},
+])
+def test_shown_comparison_preserves_independent_requests(different_scope):
+    compare = {"requested_action": "project_comparison", "subject": "shown_projects"}
+    other = {"requested_action": "recommend", "subject": "shown_projects", **different_scope}
+    assert router.coalesce_shown_comparison({}, [compare, other]) is None
+
+
+def test_current_shown_comparison_can_reference_the_intervening_sales_turn(monkeypatch):
+    import run
+    from app.answers import recommend
+
+    cards = [{"name": "First Tower"}, {"name": "Second Tower"}]
+    memory = SimpleNamespace(active_candidates=cards, get_dialogue_state=lambda: {"action": "sales_list"})
+    calls = []
+
+    def rank(rows, **options):
+        calls.append(rows)
+        return {"ranked": [], "winner": rows[0]}
+
+    monkeypatch.setattr(recommend, "rank_projects", rank)
+    monkeypatch.setattr(recommend, "format_compare_table", lambda rows, ranked: "Compared both displayed options.")
+    compare = "After those transactions, how do the original options stack up"
+    pick = "Which would you choose"
+    question = f"{compare}? {pick}?"
+    shown = {"subject": "shown_projects", "route": "delegate"}
+    plan = {**shown, "requested_action": "project_comparison", "actions": [
+        {**shown, "requested_action": "project_comparison", "quote": compare},
+        {**shown, "requested_action": "recommend", "quote": pick},
+    ]}
+    components = {"conversation_memory": memory, "hybrid_retriever": None, "context_builder": None,
+                  "investment_analyzer": None, "rag_chain": None}
+    result = asyncio.run(run._prepare_acot_turn(question, components, semantic_decision=plan))
+    assert result["question_type"] == "comparison"
+    assert result["structured_summary"]["projects"] == cards
+    assert calls == [cards]
 
 
 @pytest.mark.parametrize("relation", ["continue", "switch"])

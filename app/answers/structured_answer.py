@@ -1987,17 +1987,20 @@ def _build_fast_structured_answer(
                 where = f" in {named_place}"
             from app.answers.intent_route import parse_bedrooms, wants_more_results
 
-            beds = parse_bedrooms(question)
+            page = structured_summary.get("search_page")
+            beds = [page["bedrooms"]] if page and page.get("bedrooms") is not None else (
+                [] if page else parse_bedrooms(question)
+            )
             bed_bit = ""
             if beds:
                 if beds[0] == 0:
                     bed_bit = " that include studio units"
                 else:
                     bed_bit = f" that include {beds[0]}-bedroom units"
-            more = " more" if wants_more_results(question) else ""
+            more = " more" if (page.get("more") if page else wants_more_results(question)) else ""
             ready_bit = (
                 " ready"
-                if re.search(r"\b(?:ready(?:\s+only)?|only\s+ready)\b", q, re.I)
+                if (page.get("ready_only") if page else re.search(r"\b(?:ready(?:\s+only)?|only\s+ready)\b", q, re.I))
                 else ""
             )
             from app.answers.explain_contract import build_browse_narrative
@@ -2130,11 +2133,15 @@ def _build_fast_structured_answer(
             for record in communities:
                 lines.append(f"- {record.get('name') or 'Unknown community'}")
 
-        if projects:
-            lines.append("")
-            lines.append(
-                "Let me know if you need more details on any of these projects!"
-            )
+        results_page = browsing or len(projects) > 1 or (isinstance(project_total, int) and project_total > len(projects))
+        if results_page and not structured_summary.get("split_launches") and not structured_summary.get("budget_miss"):
+            notes = []
+            if any(_handover_is_upcoming(project.get("handover_time")) for project in projects):
+                notes.append("**Move-in timing:** Use the handover dates to decide which projects fit your timeline. Check completed stock first if you need to move soon.")
+            if any(project.get("price_kind") == "recent_sale" and project.get("price") for project in projects):
+                notes.append("**Budget:** Recorded sale medians give you a price benchmark. Compare the bedroom type you want and confirm the current asking price before using it to plan a purchase.")
+            if notes:
+                lines.extend(["", *(f"- {note}" for note in notes)])
 
         return "\n".join(lines)
 

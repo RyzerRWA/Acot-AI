@@ -23,12 +23,105 @@ def setup(monkeypatch, run):
     from app.answers import area_comparison
     async def no_comparison(*args, **kwargs): return None
     monkeypatch.setattr(run,'_contextual_analysis_turn',no_comparison)
-    monkeypatch.setattr(run,'_reset_market_references',lambda *args:None)
     monkeypatch.setattr(run,'_outside_dubai_market_reply',lambda *args:None)
     monkeypatch.setattr(area_comparison,'areas_in',lambda q:[])
     monkeypatch.setattr(propai_catalog,'exact_catalog_area',lambda p:(p,'area'))
     monkeypatch.setattr(run,'record_evidence',lambda *args,**kw:None)
     return propai_catalog
+
+
+def test_dependent_comparison_uses_exact_search_rows_and_keeps_its_cursor(monkeypatch):
+    import run
+    from app.memory.conversation_memory import ConversationMemory
+
+    memory = ConversationMemory(None)
+    memory.active_candidates = [{"name": "Stale result", "id": "old", "entity_type": "project"}]
+    rows = [
+        {"name": "Cove Court", "id": "cove", "price": 1_300_000, "price_kind": "recent_sale", "sales_count": 4},
+        {"name": "Garden View", "id": "garden", "price": 1_200_000, "price_kind": "recent_sale", "sales_count": 5},
+        {"name": "Lake Court", "id": "lake", "price": 990_000, "price_kind": "recent_sale", "sales_count": 7},
+    ]
+    q1 = "Find completed two-bedroom flats in Arjan below AED 1.5 million"
+    scope = {"action": "search", "place": "Arjan", "beds": 2, "search_property_type": "apartment",
+             "ready_only": True, "budget_aed": 1_500_000, "search_budget_operator": "lt",
+             "exclude_names": [row["name"] for row in rows]}
+    calls = []
+
+    async def browse(question, components, item, **kwargs):
+        calls.append((question, item["requested_action"]))
+        assert item["requested_action"] == "search"
+        memory.set_dialogue_state(scope)
+        memory.project_browse = {"scope": memory.get_dialogue_state(), "pages": [rows]}
+        return run._fast_answer(question, "Here are three matching projects.", projects=rows, question_type="search")
+
+    monkeypatch.setattr(run, "_execute_plan_action", browse)
+    search = dict(decision("search"), quote=q1)
+    for attribute, expected in (("price", "AED 990,000"), ("size", "can’t identify which project offers the most space")):
+        q2 = "Compare the second and third results on " + ("recorded price" if attribute == "price" else "floor area")
+        comparison = dict(decision("project_comparison"), quote=q2, subject="shown_projects", depends_on=1,
+                          attribute=attribute, result_positions=[2, 3], beds=2, home_type="apartment")
+        full = f"{q1}. {q2}."
+        result = asyncio.run(run._execute_compound_plan(full, {"conversation_memory": memory},
+                                                       [search, comparison], original_question=full))
+        assert [row["id"] for row in result["structured_summary"]["projects"]] == ["cove", "garden", "lake"]
+        assert expected in result["fast_answer"]
+        assert "Stale result" not in result["fast_answer"]
+        assert result["question_type"] == "search"
+        assert memory.project_browse["pages"] == [rows]
+        assert memory.get_dialogue_state()["exclude_names"] == scope["exclude_names"]
+        if attribute == "price":
+            assert "Garden View" in result["fast_answer"] and "Cove Court" not in result["fast_answer"]
+        else:
+            assert result["requested_action_coverage"][-1]["status"] == "unverified"
+    assert calls == [(q1, "search"), (q1, "search")]
+
+
+def test_dependency_does_not_reuse_assets_after_empty_or_out_of_budget_search(monkeypatch):
+    import run
+    from app.memory.conversation_memory import ConversationMemory
+
+    memory = ConversationMemory(None)
+    memory.active_candidates = [{"name": "Old project", "id": "old", "entity_type": "project"}]
+    q1, q2 = "Find completed flats below my cap", "Compare the matches by price"
+    full = f"{q1}. {q2}."
+    actions = [dict(decision("search"), quote=q1),
+               dict(decision("project_comparison"), quote=q2, subject="shown_projects", depends_on=1, attribute="price")]
+    for rows in ([], [{"name": "Over budget", "id": "outside"}]):
+        async def browse(question, *_args, **_kwargs):
+            result = run._fast_answer(question, "No projects met the cap.", projects=rows, question_type="search")
+            result["structured_summary"]["budget_miss"] = bool(rows)
+            return result
+
+        monkeypatch.setattr(run, "_execute_plan_action", browse)
+        result = asyncio.run(run._execute_compound_plan(full, {"conversation_memory": memory}, actions, original_question=full))
+        assert "No projects met the cap" in result["fast_answer"]
+        assert "no verified matches" in result["fast_answer"]
+        assert "Old project" not in result["fast_answer"]
+
+
+def test_dependent_comparison_keeps_search_results_when_period_is_unsupported(monkeypatch):
+    import run
+    from app.memory.conversation_memory import ConversationMemory
+
+    memory = ConversationMemory(None)
+    rows = [{"name": name, "id": name} for name in ("Cove House", "Park House")]
+    q1, q2 = "Find two projects in Al Furjan", "Compare their recorded prices from March 2025"
+    full = f"{q1}. {q2}."
+    actions = [dict(decision("search"), quote=q1),
+               dict(decision("project_comparison"), quote=q2, subject="shown_projects", depends_on=1,
+                    attribute="price", year=2025, month=3)]
+    calls = []
+
+    async def browse(question, *_args, **_kwargs):
+        calls.append(question)
+        return run._fast_answer(question, "Two search matches.", projects=rows, question_type="search")
+
+    monkeypatch.setattr(run, "_execute_plan_action", browse)
+    result = asyncio.run(run._execute_compound_plan(full, {"conversation_memory": memory}, actions, original_question=full))
+    assert calls == [q1]
+    assert result["structured_summary"]["projects"] == rows
+    assert "doesn’t include comparison evidence for the requested dates" in result["fast_answer"]
+    assert result["requested_action_coverage"][-1]["status"] == "unverified"
 
 
 def test_exact_dates_reach_count_and_median_with_location_and_bed_edits(monkeypatch):

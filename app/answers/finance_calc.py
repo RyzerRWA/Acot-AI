@@ -50,6 +50,31 @@ def _aed(value):
     return f"AED {value:,.2f}".removesuffix(".00")
 
 
+def explain_noi(rent, costs, price, noi, *, fees=None, breakdown=(), one_sentence=False, aed=_aed):
+    """Explain a verified annual income and its separate yield bases."""
+    lead = f"**Annual NOI: {aed(noi)}. Net yield on purchase price: {noi / price:.2%}.**"
+    if one_sentence:
+        result = (f"**Annual NOI is {aed(noi)}** ({aed(rent)} collected rent − {aed(costs)} operating costs), "
+                  f"giving **{noi / price:.2%}** on the {aed(price)} purchase price")
+        if fees is not None:
+            total = price + fees
+            result += f" and **{noi / total:.2%}** on the {aed(total)} total acquisition cost"
+        return result + "."
+
+    steps = [*breakdown,
+             f"**Net operating income (NOI):** {aed(rent)} collected rent − {aed(costs)} annual operating costs = **{aed(noi)}**.",
+             f"**Net yield on purchase price:** {aed(noi)} ÷ {aed(price)} × 100 = **{noi / price:.2%}**."]
+    if fees is not None:
+        total = price + fees
+        steps.append(f"**Net yield on total acquisition cost of {aed(total)}:** "
+                     f"Add {aed(fees)} in acquisition fees to the purchase price, then divide {aed(noi)} by {aed(total)} × 100 = **{noi / total:.2%}**.")
+    else:
+        steps.append("**Including fees:** To calculate yield on the total amount invested, add the acquisition fees to the purchase price.")
+    steps.append("**What it means:** NOI is the property's annual operating result before borrowing costs. "
+                 "This assumes the stated expenses cover all operating costs. Use yield on total acquisition cost to compare purchases when fees are known.")
+    return lead + "\n\n" + "\n".join(f"- {step}" for step in steps)
+
+
 def _operand_value(field, basis):
     if field == "area_sqft":
         match = re.fullmatch(r"(\d[\d,]*(?:\.\d+)?)\s*(?:chargeable\s+)?(?:sq\.?\s*ft\.?|square feet)", basis.strip(), re.I)
@@ -463,6 +488,8 @@ _TARGET_NOI = re.compile(r"\b(?:same|that) purchase price\b.*?\b(?:noi|net opera
 
 
 def _return_scenario(question, prior, memory):
+    from app.answers.public_language import wants_one_sentence
+
     scenario = getattr(memory, "finance_scenario", None) or {}
     rent, costs, debt = (_RENT_INPUT.search(question), _EXPENSE_INPUT.search(question), _DEBT_INPUT.search(question))
     purchase = _NET_YIELD_COST.search(question)
@@ -476,19 +503,19 @@ def _return_scenario(question, prior, memory):
         if total_cost <= 0:
             return None
         scenario = {"kind": "net_yield", "cost": total_cost, "rent": _amount(rent), "expenses": _amount(costs)}
-        answer = _net_yield_result(scenario, 0)
+        answer = _net_yield_result(scenario, 0, one_sentence=wants_one_sentence(question))
     elif vacancy and scenario.get("kind") == "net_yield" and re.search(r"\b(?:same|updated|keep|recalculate)\b", question, re.I):
         quantity = vacancy[1].lower()
         months = int(quantity) if quantity.isdecimal() else {"one": 1, "two": 2, "three": 3}[quantity]
         if not 0 <= months <= 12:
             return "Choose a vacancy between zero and twelve months for an annual yield calculation."
-        answer = _net_yield_result(scenario, months)
+        answer = _net_yield_result(scenario, months, one_sentence=wants_one_sentence(question))
     elif rent and costs and debt and occupancy and _amount(rent) > 0:
         scenario = {"kind": "occupancy", "rent": _amount(rent), "expenses": _amount(costs), "debt": _amount(debt)}
-        answer = _occupancy_result(scenario)
+        answer = _occupancy_result(scenario, one_sentence=wants_one_sentence(question))
     elif debt and scenario.get("kind") == "occupancy" and re.search(r"\b(?:same|instead|keep|recalculate)\b", question, re.I):
         scenario = {**scenario, "debt": _amount(debt)}
-        answer = _occupancy_result(scenario)
+        answer = _occupancy_result(scenario, one_sentence=wants_one_sentence(question))
     elif target := _TARGET_NOI.search(question):
         price = scenario.get("purchase_price")
         if price is None and (basis := _NOI_BASIS.search(prior)):
@@ -507,23 +534,33 @@ def _return_scenario(question, prior, memory):
     return answer
 
 
-def _net_yield_result(scenario, months):
+def _net_yield_result(scenario, months, *, one_sentence=False):
     rent = scenario["rent"] * (12 - months) / 12
     income = rent - scenario["expenses"]
     basis = scenario["cost"]
     vacancy = f" with {months} vacant {'month' if months == 1 else 'months'}" if months else ""
+    if one_sentence:
+        return f"Annual net yield{vacancy} is **{income / basis:.2%}**, using {_aed(income)} annual NOI divided by {_aed(basis)} total acquisition cost."
     return (
         f"Annual net yield{vacancy} is **{income / basis:.2%}**.\n\n"
-        f"- Rent collected: {_aed(rent)}\n- Annual expenses: {_aed(scenario['expenses'])}\n"
-        f"- Annual net income: {_aed(income)}\n- Total purchase cost: {_aed(basis)}"
+        f"- **Rent collected:** {_aed(rent)} from the stated annual rent of {_aed(scenario['rent'])}, assuming {12 - months} paid months.\n"
+        f"- **Annual NOI:** {_aed(rent)} − {_aed(scenario['expenses'])} operating expenses = **{_aed(income)}**.\n"
+        f"- **Net yield:** {_aed(income)} ÷ {_aed(basis)} total acquisition cost × 100 = **{income / basis:.2%}**.\n"
+        "- **What it means:** The percentage measures annual operating income against what you put into the purchase, before mortgage payments or resale gains."
     )
 
 
-def _occupancy_result(scenario):
+def _occupancy_result(scenario, *, one_sentence=False):
     amount_needed = scenario["expenses"] + scenario["debt"]
     ratio = amount_needed / scenario["rent"]
     net = scenario["rent"] - amount_needed
-    return f"Break-even occupancy is **{ratio:.2%}**. At full occupancy, annual cash flow is **{_aed(net)}**."
+    if one_sentence:
+        return f"Break-even occupancy is **{ratio:.2%}** and annual cash flow at full occupancy is **{_aed(net)}**."
+    return (f"Break-even occupancy is **{ratio:.2%}**. At full occupancy, annual cash flow is **{_aed(net)}**.\n\n"
+            f"- **Annual costs to cover:** {_aed(scenario['expenses'])} operating expenses + {_aed(scenario['debt'])} debt service = {_aed(amount_needed)}.\n"
+            f"- **Break-even:** {_aed(amount_needed)} ÷ {_aed(scenario['rent'])} rent at full occupancy × 100 = **{ratio:.2%}**.\n"
+            + ("- **What it means:** Full occupancy would still leave a cash shortfall at the stated rent." if ratio > 1 else
+               "- **What it means:** Below this occupancy, the collected rent falls short of the stated expenses and debt payments."))
 
 
 def _service_charge_cap(annual, area):

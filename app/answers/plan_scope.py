@@ -38,6 +38,19 @@ def date_scope(question, decision, previous, *, carry):
     explicit=explicit_date_range(question)
     from_edit,to_edit=edits.get('from_date'),edits.get('to_date')
     old=(previous.get('sales_scope') or {}) if carry else {}
+    year, month = decision.get('year'), decision.get('month')
+    if not explicit and from_edit and to_edit and type(year) is int and type(month) is int:
+        first = date(year, month, 1)
+        last = date(year, month, monthrange(year, month)[1])
+        if (from_edit.get('value') == first.isoformat()
+                and to_edit.get('value') == (last + timedelta(days=1)).isoformat()):
+            return None  # The explicit month supersedes synthesized SQL bounds.
+    if not explicit and old.get('date_from') and old.get('date_to'):
+        old_last = (date.fromisoformat(old['date_to']) - timedelta(days=1)).isoformat()
+        if (not any(key in edits for key in ('month', 'year', 'months'))
+                and from_edit and to_edit and from_edit['value'] == old['date_from']
+                and to_edit['value'] in {old_last, old['date_to']}):
+            return {key: old[key] for key in ('date_from', 'date_to')}
     # Stored SQL end is exclusive. An unchanged user period must not be
     # reinterpreted as an inclusive planner date (which adds another day).
     text = question or ''
@@ -85,10 +98,156 @@ def carry_task_scope(decision, state):
     return decision.get('task_relation')=='continue' and (action==prior or action in _SALES and prior in _SALES)
 
 
-def normalize_scope_slots(decision):
+def shown_comparison_keeps_scope(decision, state):
+    """A displayed set already embodies the filters used to produce it."""
+    metric = decision.get("requested_metric")
+    if (metric and metric not in CARD_SALES_METRICS) or any(decision.get(key) for key in ("metric", "attribute")):
+        return False
+    return requested_scope_is_unchanged(decision, state)
+
+
+CARD_SALES_METRICS = {"sale_statistics", "sales_statistics", "recorded_sales", "recorded_sale_price",
+                      "sale_price", "median_sale_price", "sale_count", "sales_activity", "recent_sales_activity"}
+SALE_METRIC_IDS = ("recorded_sale_price", "median_sale_price", "mean_sale_price", "sale_count")
+PROJECT_RECORD_METRICS = (*SALE_METRIC_IDS, "latest_sale_date", "median_annual_rent", "rental_contract_count", "latest_lease_date")
+SALE_ORDERS = ("newest", "price_asc", "price_desc")
+SALE_AGGREGATES = {"median_sale_price": "median", "mean_sale_price": "mean"}
+_SALE_METRIC_ALIASES = {"recorded_sale_median": "median_sale_price", "count": "sale_count",
+                        "recorded_sales_count": "sale_count", "transaction_count": "sale_count",
+                        "sales_activity": "sale_count", "recent_sales_activity": "sale_count",
+                        "sale_price": "recorded_sale_price"}
+
+
+def normalize_card_sales_metric(metric, metrics=()):
+    if metrics:
+        parts = set(metrics)
+        if parts == {"sale_count", "median_sale_price"} or parts == {"sale_count", "recorded_sale_price"}:
+            return "sale_statistics"
+        return next(iter(parts)) if len(parts) == 1 else None
+    if not isinstance(metric, str):
+        return metric
+    names = re.split(r"(?:_and_|\s+and\s+|\s*[+,]\s*)", metric.casefold().strip())
+    parts = {_SALE_METRIC_ALIASES.get(name, name) for name in names}
+    if parts in ({"sale_count", "median_sale_price"}, {"sale_count", "recorded_sale_price"}):
+        return "sale_statistics"
+    return _SALE_METRIC_ALIASES.get(names[0], metric) if len(names) == 1 else metric
+
+
+def normalize_sale_operation(decision):
+    """An extrema aggregate can select one result; a batch is a paginatable list."""
+    action, stat, limit = (decision.get(key) for key in ("requested_action", "stat", "record_limit"))
+    if action in {"sales_list", "sales_stat"} and stat in {"cheapest", "highest"} and type(limit) is int and limit > 1:
+        return {**decision, "requested_action": "sales_list", "stat": None}
+    metrics = decision.get("requested_metrics") or ()
+    if (action in {"sales_count", "sales_stat"} and isinstance(metrics, (list, tuple)) and metrics
+            and all(isinstance(metric, str) and (metric in SALE_AGGREGATES or metric == "sale_count") for metric in metrics)):
+        measures = [metric for metric in metrics if metric in SALE_AGGREGATES]
+        if measures:
+            return {**decision, "requested_action": "sales_stat", "requested_metric": measures[0], "stat": SALE_AGGREGATES[measures[0]]}
+    if action == "sales_count" and stat:
+        return {**decision, "stat": None}
+    return decision
+
+
+def same_sale_page_scope(page, state):
+    if not page:
+        return False
+    scope = state.get("sales_scope") or {}
+    window = {} if state.get("year") or scope.get("date_from") or scope.get("date_to") else state.get("sales_window") or {}
+    fields = {"place": "place", "bedrooms": "beds", "year": "year", "month": "month",
+              "property_type": "sale_property_type", "max_price": "budget_aed", "project_key": "sale_project_key"}
+    return (all(page.get(key) == state.get(slot) for key, slot in fields.items())
+            and (not page.get("catalog_place_level") or page.get("catalog_place_level") == state.get("catalog_place_level"))
+            and (page.get("sales_scope") or {}) == scope and (page.get("window") or {}) == window
+            and bool(page.get("exclusive_max_price")) == bool(state.get("strict_budget")))
+
+
+def project_page_reference(question):
+    ordinals = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5}
+    ordinal = re.search(r"\b(first|second|third|fourth|fifth|\d{1,2}(?:st|nd|rd|th))\s+(?:[\w-]+[ \t]+){0,3}(?:list|page|batch)\b", question, re.I)
+    if ordinal:
+        token = ordinal[1].lower()
+        return ordinals[token] if token in ordinals else int(token[:-2])
+    numbered = re.search(r"\b(?:list|page|batch)\s+(\d{1,2})\b", question, re.I)
+    return int(numbered[1]) if numbered else None
+
+
+def select_displayed_candidates(rows, names, excluded):
+    """Select verified card IDs or unique display labels within the shown set."""
+    def matching(name):
+        value = name.strip().casefold()
+        return [row for row in rows if value in {
+            str(row.get(field) or "").strip().casefold() for field in ("name", "id", "key")
+        }]
+
+    included, omitted = [matching(name) for name in names], [matching(name) for name in excluded]
+    if any(len(matches) != 1 for matches in (*included, *omitted)):
+        return []
+    return [row for row in rows if (not included or any(row is matches[0] for matches in included))
+            and not any(row is matches[0] for matches in omitted)]
+
+
+def requested_scope_is_unchanged(decision, state):
+    """Distinguish copied filter values from actual changes to a saved result set."""
+    sale = state.get("action") in _SALES
+    if sale and decision.get("sale_order"):
+        order = (state.get("displayed_sales") or {}).get("order") or state.get("sale_order") or "newest"
+        if decision["sale_order"] != order:
+            return False
+    window = state.get("sales_window") or {}
+    sold_scope = state.get("sales_scope") or {}
+    end = sold_scope.get("date_to")
+    if end:
+        end = (date.fromisoformat(end) - timedelta(days=1)).isoformat()
+    saved = {
+        "area": state.get("place"), "bedrooms": state.get("beds"),
+        "project": state.get("place") if sale and state.get("sale_project_key") else None,
+        "budget_aed": state.get("budget_aed"),
+        "property_type": state.get("sale_property_type" if sale else "search_property_type"),
+        "developer": state.get("search_developers") or None,
+        "ready": sold_scope.get("status") == "Existing" if sale else bool(state.get("ready_only")),
+        "month": state.get("month"), "year": state.get("year"), "months": window.get("months"),
+        "from_date": sold_scope.get("date_from"), "to_date": end,
+    }
+    cap_operator = ("lt" if state.get("strict_budget") else "lte") if sale else state.get("search_budget_operator")
+    for item in decision.get("constraints") or []:
+        field, operation = item.get("field"), item.get("operation")
+        if operation == "keep" or (field == "record_limit" and operation == "set"):
+            continue
+        if operation == "clear" and saved.get(field) is None and field in saved:
+            continue
+        if field not in saved or operation not in {"set", "lt", "lte"}:
+            return False
+        if operation != "set" and (field != "budget_aed" or operation != cap_operator):
+            return False
+        value = item.get("value")
+        if field == "developer":
+            from app.retrieval.propai_catalog import developers_in_question
+
+            developers = state.get("search_developers") or []
+            if not value or not developers:
+                return False
+            requested = {group.casefold() for group in developers_in_question(f"projects by {value}")}
+            if not requested:
+                requested = {str(value).strip().casefold()}
+            if requested != {group.casefold() for group in developers}:
+                return False
+            continue
+        previous = saved[field]
+        if field == "area" and value and previous:
+            from app.retrieval.propai_catalog import known_dubai_label
+
+            value, previous = (known_dubai_label(name) or name for name in (value, previous))
+        if (value is None or previous is None
+                or str(value).strip().casefold() != str(previous).strip().casefold()):
+            return False
+    return True
+
+
+def normalize_scope_slots(decision, *, project_comparison=False):
     """Copy typed set/clear edits to the scalar adapter, never infer a preference is a cap."""
     result=dict(decision)
-    if result.get('requested_action') not in _SALES | {'search'}:
+    if not project_comparison and result.get('requested_action') not in _SALES | {'search'}:
         return result
     for item in decision.get('constraints') or []:
         field, op, value=item.get('field'),item.get('operation'),item.get('value')
@@ -100,11 +259,30 @@ def normalize_scope_slots(decision):
                 if slot=='ready':
                     if str(value).lower() not in {'true','false'}: raise ValueError('Invalid readiness flag')
                     result[slot]=str(value).lower()=='true'
-                elif slot=='home_type': result[slot]=str(value).lower()
+                elif slot=='home_type':
+                    home_type = str(value).strip().casefold()
+                    if home_type in {'studio', 'studio apartment', 'studio flat'}:
+                        result['beds'] = 0
+                        home_type = 'apartment'
+                    result[slot] = home_type
                 elif slot=='place':
                     if not isinstance(value,str) or not value.strip(): raise ValueError('Missing place')
                     result[slot]=value.strip()
                 else:
+                    if slot == "beds" and isinstance(value, str) and not value.strip().isdecimal():
+                        from app.answers.intent_route import parse_bedrooms
+
+                        parsed = parse_bedrooms(value)
+                        if len(parsed) == 1:
+                            value = parsed[0]
+                    if slot == 'month':
+                        if match := re.fullmatch(r'(\d{4})-(0[1-9]|1[0-2])', str(value)):
+                            year = int(match[1])
+                            if not 1900 <= year <= 9998 or result.get('year') not in {None, year}:
+                                raise ValueError('Conflicting calendar year')
+                            result['year'], value = year, match[2]
+                        elif isinstance(value, str):
+                            value = _MONTHS.get(value.strip().casefold(), value)
                     n=Decimal(str(value));
                     if not n.is_finite() or n!=n.to_integral_value(): raise ValueError('Invalid integer filter')
                     if slot=='beds' and not 0<=n<=20: raise ValueError('Invalid bedroom count')

@@ -939,6 +939,12 @@ def goal_for_route(route: dict[str, Any] | None) -> str | None:
     """Map a recommend route kind onto dialogue_state.goal (Phase 3/4)."""
     if not isinstance(route, dict) or route.get("intent") != "recommend":
         return None
+    from app.answers.buyer_context import residence_goal
+
+    if explicit := residence_goal(route.get("purpose")):
+        return explicit
+    if route.get("goal") == "family":
+        return "family"
     kind = route.get("kind")
     if kind == "family_areas":
         return "family"

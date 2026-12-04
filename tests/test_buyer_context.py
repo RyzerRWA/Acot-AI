@@ -42,11 +42,96 @@ def test_relative_budget_edit():
     assert error is None and after['budget_aed']['value']==2550000
 
 
-def test_reject_unsupported_amount_and_atomic_merge():
+def test_reject_unsupported_field_without_discarding_valid_edits():
     before=initial()
     after,error=apply_updates(before,'Budget 2.6m. Change to two bedrooms.',[
         edit('budget_aed',2600000,'2.6m'),edit('bedrooms',3,'two bedrooms')])
-    assert error and before==after
+    assert 'bedrooms' in error
+    assert after['budget_aed']['value'] == 2600000
+    assert after['bedrooms'] == before['bedrooms']
+    assert after['possession_deadline'] == before['possession_deadline']
+
+
+def test_property_type_accepts_singular_plural_and_equivalent_labels():
+    for value, quote in (('apartment', 'apartments'), ('apartments', 'apartment'), ('apartment', 'flats')):
+        after, error = apply_updates({}, f'Find {quote}.', [edit('property_type', value, quote)])
+        assert error is None
+        assert after['property_type'] == {'value': 'apartment', 'quote': quote}
+    for quote in ('villas', 'flats or villas', 'no flats'):
+        after, error = apply_updates({}, f'Find {quote}.', [edit('property_type', 'apartment', quote)])
+        assert error and not after
+
+
+def test_duplicate_field_does_not_discard_other_confirmed_requirements():
+    after, error = apply_updates(initial(), 'Two or three bedrooms and apartments only.', [
+        edit('bedrooms', 2, 'Two'), edit('bedrooms', 3, 'three'), edit('property_type', 'apartment', 'apartments')])
+    assert 'bedrooms' in error and after['bedrooms']['value'] == 4
+    assert after['property_type']['value'] == 'apartment'
+
+
+def test_purchase_location_change_preserves_requirements_and_independent_search_does_not():
+    from app.answers.turn_resolve import contextual_market_resolution
+    from app.memory.conversation_memory import ConversationMemory
+
+    memory = ConversationMemory(None)
+    memory.set_dialogue_state({"action": "recommend", "place": "Area A", "beds": 3, "budget_aed": 2_100_000,
+                               "ready_only": True, "search_property_type": "apartment", "goal": "family"})
+    decision = {"requested_action": "search", "information_source": "market", "subject": "area", "place": "Area B"}
+    continued = contextual_market_resolution("Use Area B for the same search.", memory,
+                                             {**decision, "task_relation": "switch", "result_mode": "reuse"})
+    assert (continued["place"], continued["beds"], continued["budget_aed"], continued["home_type"],
+            continued["ready_only"], continued["goal"]) == ("Area B", 3, 2_100_000, "apartment", True, "family")
+    fresh = contextual_market_resolution("Show projects in Area B.", memory, {**decision, "task_relation": "new"})
+    assert not {"beds", "budget_aed", "home_type", "ready_only", "goal"} & fresh.keys()
+
+
+def test_budget_edit_updates_active_purchase_only_and_restarts_old_cursor():
+    from app.memory.conversation_memory import ConversationMemory
+
+    memory = ConversationMemory(None)
+    memory.buyer_context = {'budget_aed': {'value': 1_800_000, 'quote': 'AED 1.8m'}}
+    memory.set_dialogue_state({"action": "search", "place": "Area A", "beds": 2, "budget_aed": 1_800_000,
+                               "ready_only": True, "search_property_type": "apartment", "search_budget_operator": "lt",
+                               "exclude_names": ["Old page"], "offset": 3})
+    memory.project_browse = {"scope": memory.get_dialogue_state(), "pages": [[{"name": "Old page"}]]}
+    plan = {'requested_action': 'brief_update', 'buyer_context_action': 'update',
+            'buyer_updates': [edit('budget_aed', 200_000, 'AED 200k', 'increase')]}
+    _, _, error = context_action(memory, 'Increase my budget by AED 200k.', plan)
+    assert error is None
+    state = memory.get_dialogue_state()
+    assert (state["place"], state["beds"], state["ready_only"], state["search_property_type"],
+            state["budget_aed"], state["search_budget_operator"]) == ("Area A", 2, True, "apartment", 2_000_000, "lt")
+    assert state["offset"] == 0 and state["exclude_names"] == [] and memory.project_browse is None
+    from app.answers.turn_resolve import contextual_market_resolution
+
+    search = {"requested_action": "search", "subject": "area", "task_relation": "continue",
+              "budget_aed": 2_200_000, "constraints": [{"field": "budget_aed", "operation": "lte", "value": "2200000"}]}
+    resolved = contextual_market_resolution("Show the matches with that revised cap.", memory, search)
+    assert resolved["budget_aed"] == 2_000_000
+    new_cap = contextual_market_resolution("Show the matches under AED 2.2m.", memory, search)
+    assert new_cap["budget_aed"] == 2_200_000
+    memory.set_dialogue_state({"action": "rental_evidence", "place": "Area B", "budget_aed": 100_000})
+    context_action(memory, 'Increase my budget by AED 200k.', plan)
+    assert memory.get_dialogue_state()["budget_aed"] == 100_000
+
+
+def test_explicit_family_goal_precedes_inferred_legacy_goals():
+    from app.answers.intent_route import goal_for_route
+    from run import _route_from_turn_resolution
+
+    route = _route_from_turn_resolution({"place": "Area A", "budget_aed": 2_100_000,
+                                         "purpose": "owner_occupation", "home_type": "apartment"})
+    assert route["property_type"] == "apartment" and goal_for_route(route) == "family"
+    assert goal_for_route({"intent": "recommend", "kind": "filtered", "subject": "Area A"}) == "invest"
+
+
+def test_purchase_cap_cannot_be_used_as_a_rent_cap():
+    from app.answers.rental_evidence import _rental_budget
+
+    assert _rental_budget("I bought for AED 1.8m. Show recorded rents.") == (None, False)
+    assert _rental_budget("I want to buy under AED 1.8m. Show recorded rents up to AED 95k per year.") == (95_000, False)
+    assert _rental_budget("I want to buy under AED 1.8m. Show rents under AED 9k per month.") == (108_000, True)
+    assert _rental_budget("Find rentals under AED 115,000 a year.") == (115_000, True)
 
 
 def test_reject_partial_number_and_currency():
