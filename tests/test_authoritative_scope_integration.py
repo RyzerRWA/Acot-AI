@@ -55,8 +55,20 @@ def test_dependent_comparison_uses_exact_search_rows_and_keeps_its_cursor(monkey
         return run._fast_answer(question, "Here are three matching projects.", projects=rows, question_type="search")
 
     monkeypatch.setattr(run, "_execute_plan_action", browse)
+    from app.retrieval import propai_catalog
+
+    floor_calls = []
+    monkeypatch.setattr(propai_catalog, "exact_project_candidates", lambda name: [
+        {"name": name, "catalog_key": row["id"], "key": row["id"]} for row in rows if row["name"] == name
+    ])
+
+    def floor_area(**kwargs):
+        floor_calls.append(kwargs)
+        return {"value": 1200 if kwargs["project_key"] == "lake" else 1050, "count": 4}
+
+    monkeypatch.setattr(propai_catalog, "latest_sales", floor_area)
     search = dict(decision("search"), quote=q1)
-    for attribute, expected in (("price", "AED 990,000"), ("size", "can’t identify which project offers the most space")):
+    for attribute, expected in (("price", "AED 990,000"), ("size", "**Lake Court** had the largest median recorded floor area")):
         q2 = "Compare the second and third results on " + ("recorded price" if attribute == "price" else "floor area")
         comparison = dict(decision("project_comparison"), quote=q2, subject="shown_projects", depends_on=1,
                           attribute=attribute, result_positions=[2, 3], beds=2, home_type="apartment")
@@ -72,7 +84,10 @@ def test_dependent_comparison_uses_exact_search_rows_and_keeps_its_cursor(monkey
         if attribute == "price":
             assert "Garden View" in result["fast_answer"] and "Cove Court" not in result["fast_answer"]
         else:
-            assert result["requested_action_coverage"][-1]["status"] == "unverified"
+            assert result["requested_action_coverage"][-1]["status"] == "verified"
+    assert {call["project_key"] for call in floor_calls} == {"garden", "lake"}
+    assert all(call["bedrooms"] == 2 and call["max_price"] == 1_500_000 and call["exclusive_max_price"]
+               and call["sales_scope"] == {"status": "Existing"} for call in floor_calls)
     assert calls == [(q1, "search"), (q1, "search")]
 
 

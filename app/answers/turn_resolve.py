@@ -322,7 +322,13 @@ Compute the gap from that record's date and the system date. A reference to toda
 does not ask for the date as a separate deliverable.
 For independently requested deliverables, put all actions in actions, in the order requested. Give each
 action a short verbatim quote from the current request and its own scope, period, record limit and operands.
-The quote labels the action; extract its inputs from the entire current message, including clauses outside the quote.
+Put the primary action in that list too. Every action named in secondary_actions must have a quoted action in the list.
+Use the whole message to resolve shared inputs. Keep a location, time, bedroom count, or budget mentioned for one task
+on that task unless the user makes it shared. Preserve exact ordinal selections and page references for each action.
+Choose each operation from its own request: finding or showing named matches returns records, whereas asking how many
+requests a count. Never let a count, rank, or comparison requested in one clause change the operation in another clause.
+For references to displayed records in any language, mark result_mode=reuse. If the user changes the operation on
+those records, use task_relation=switch and retain relevant scope unless the buyer explicitly changes it.
 Group dependent operations when a single evidence result answers them. For a count accompanying a rental statistic,
 keep the count within the identical lease population; never route it to recorded property sales. A record date and
 its age can be answered from the same dated record; do not create an unrelated freshness query for its age.
@@ -334,6 +340,9 @@ constraints and selection. Do not use names from previous turns as the result of
 collapse the search into comparison filters. Use depends_on=null for actions with no same-turn dependency.
 For floor-area comparisons, use the existing size attribute. For the search budget, keep purchase-price
 constraints on search unless the user separately changes the evidence cohort for the comparison.
+A budget assessed against recorded sale prices is a project search with a purchase-price cap. In both the
+primary action and its quoted search step, use requested_action=search for that request. Use all_in_search
+only when the buyer explicitly makes acquisition fees part of the limit.
 For arithmetic using a buyer's own inputs, including purchase price divided by stated unit floor area, gross yield,
 conditional cash receipts and compounded exit values, use calculate with information_source=none. A floor area in
 sq ft is not a geographical community. A guarantee's credibility is a separate evidence limitation, not a reason
@@ -658,17 +667,34 @@ Conversation input:
     from app.answers.semantic_contract import normalize_subject
     from app.answers.plan_scope import normalize_sale_operation
 
-    def normalize_item(item):
+    def normalize_item(item, source):
         item = normalize_subject(normalize_sale_operation(item))
         evidence = item.get("order_evidence")
         if item.get("sale_order") in {"price_asc", "price_desc"} and (
                 not isinstance(evidence, str) or not evidence.strip() or evidence.strip().casefold() not in question.casefold()):
             item = {**item, "sale_order": None}
+        displayed_selection = item.get("result_positions") and item.get("depends_on") is None
+        if (item.get("subject") == "shown_projects" and _shown_projects(memory)
+                and (item.get("result_mode") in {None, "reuse"} or displayed_selection and item.get("result_mode") == "start")):
+            item = {**item, "result_mode": "reuse"}
+            if item.get("task_relation") == "new" and state.get("action") != item.get("requested_action"):
+                item["task_relation"] = "switch"
+        if (item.get("requested_action") in {"sales_list", "sales_count", "sales_stat", "project_comparison", "registered_rents", "rent_stat"}
+                and not any(item.get(key) is not None for key in ("months", "month", "year"))
+                and not any(edit.get("field") in {"months", "month", "year", "from_date", "to_date"}
+                            for edit in item.get("constraints") or () if isinstance(edit, dict))):
+            from app.answers.plan_scope import explicit_date_range
+            from app.retrieval.propai_catalog import _MONTH_NUMBERS, parse_sale_month_year
+
+            month, year = parse_sale_month_year(source)
+            month_mentions = [word for word in re.findall(r"\b[A-Za-z]+\b", source.casefold()) if word in _MONTH_NUMBERS]
+            if month and year and len(month_mentions) == 1 and len(re.findall(r"\b20\d{2}\b", source)) == 1 and not explicit_date_range(source):
+                item = {**item, "month": month, "year": year}
         return item
 
-    result = normalize_item(result)
+    result = normalize_item(result, question if not result.get("actions") else "")
     if isinstance(result.get("actions"), list):
-        result["actions"] = [normalize_item(item) if isinstance(item, dict) else item for item in result["actions"]]
+        result["actions"] = [normalize_item(item, item.get("quote") or "") if isinstance(item, dict) else item for item in result["actions"]]
     action = result.get("requested_action")
     if (action == "search" and result.get("task_relation") == "continue"
             and state.get("action") in {"sales_list", "sales_count", "sales_stat"}

@@ -1545,6 +1545,11 @@ def _execute_sales_from_state(question, conversation_memory, *, more: bool = Fal
         **scope_args,
         **window_args,
     )
+    record_evidence("recorded_sales_page_scope", {
+        "place": place, "bedrooms": bed, "year": year, "month": month,
+        "order": order, "offset": offset, "displayed_count": len(payload.get("sales") or []),
+        **typed_scope, **scope_args, **window_args,
+    })
     names = list(dict.fromkeys(
         str(sale.get("project") or "").strip()
         for sale in (payload.get("sales") or [])
@@ -7719,7 +7724,7 @@ async def _route_market_turn(question, components, timing_ms, ask_started, *, de
 
     # Deterministic state patches handle paging and explicit filter edits.
     # The shared resolver interprets remaining messages once, using the original question.
-    followup_turn = None if resolution else await _dialogue_followup_turn(
+    followup_turn = None if resolution or (decision and decision.get("requested_action")) else await _dialogue_followup_turn(
         question, conversation_memory, components
     )
     if followup_turn is not None:
@@ -8619,7 +8624,12 @@ def _developers_on_sales_page(question, memory, decision):
         f"- **{project['name'].title()}** — {name or 'Developer could not be verified'}"
         for project, name in zip(projects, names)
     )
-    return _fast_answer(question, text)
+    record_evidence("sales_page_developers", {"area": area, "projects": [
+        {"project": project["name"].title(), "developer": name} for project, name in zip(projects, names)
+    ]})
+    turn = _fast_answer(question, text)
+    turn["advice_kind"] = "sales_page_developers"
+    return turn
 
 
 def _recommend_from_buyer_requirements(question, memory, decision):
@@ -9592,7 +9602,57 @@ def _named_project_comparison_from_plan(question, decision):
     return turn
 
 
-def _compare_search_results(question, decision, search_result):
+async def _compare_linked_floor_area(question, projects, scope, *, value=False):
+    from app.retrieval.propai_catalog import RECENT_SALE_MONTHS, exact_project_candidates, latest_sales
+
+    beds = scope.get("beds")
+    if beds is None:
+        return _fast_answer(question, "Which bedroom count should I compare across the projects I found?")
+    style = "median_price_per_sqft" if value else "median_floor_area"
+
+    def measure(row):
+        key = row.get("location_key") or row.get("verified_sale_key")
+        if not key:
+            matches = _records_for_displayed_project(row, exact_project_candidates(row["name"]))
+            key = matches[0].get("key") if len(matches) == 1 else None
+        if not key:
+            return {}
+        return latest_sales(project_key=key, bedrooms=beds, property_type=scope.get("search_property_type"),
+                            max_price=scope.get("budget_aed"), exclusive_max_price=scope.get("search_budget_operator") == "lt",
+                            months=RECENT_SALE_MONTHS, statistic=style,
+                            sales_scope={"status": "Existing"} if scope.get("ready_only") else None)
+
+    figures = await asyncio.gather(*(asyncio.to_thread(measure, row) for row in projects))
+    comparable = [(row["name"], result["value"]) for row, result in zip(projects, figures) if result.get("value") is not None]
+    def display(amount):
+        return f"{_aed(amount)} per sq ft" if value else f"{amount:,.0f} sq ft"
+
+    label = "lowest median recorded price per sq ft" if value else "largest median recorded floor area"
+    if len(comparable) == len(projects):
+        best = (min if value else max)(amount for _, amount in comparable)
+        names = [name for name, amount in comparable if amount == best]
+        lead = f"**{' and '.join(names)}** {'shared' if len(names) > 1 else 'had'} the {label} at **{display(best)}**."
+    else:
+        lead = f"I couldn’t verify the {label} across all the projects I found. Here’s the evidence available."
+    details = []
+    for row, result in zip(projects, figures):
+        if result.get("value") is None:
+            details.append(f"- **{row['name']}:** No comparable floor-area evidence verified.")
+            continue
+        count = result["count"]
+        sales = "sale" if count == 1 else "sales"
+        details.append(f"- **{row['name']}:** {display(result['value'])} from {count} matching {sales} with floor area.")
+    budget_note = " within the search budget" if scope.get("budget_aed") else ""
+    note = (f"I used recorded {_bed_label(beds)} sales from the last {RECENT_SALE_MONTHS} months{budget_note}. "
+            "Check the floor plan for the exact unit you’re considering.")
+    turn = _fast_answer(question, "\n\n".join((lead, "\n".join(details), note)))
+    turn["action_status"] = "verified" if len(comparable) == len(projects) else "unverified"
+    record_evidence("linked_project_floor_area", {"scope": scope, "statistic": style,
+                     "projects": [{"name": row["name"], **result} for row, result in zip(projects, figures)]})
+    return turn
+
+
+async def _compare_search_results(question, decision, search_result):
     """Compare only verified rows produced by this turn's declared search."""
     from app.answers.plan_scope import (CARD_SALES_METRICS, normalize_card_sales_metric,
                                         requested_scope_is_unchanged, select_displayed_candidates)
@@ -9634,8 +9694,18 @@ def _compare_search_results(question, decision, search_result):
         return limitation("The linked search doesn’t include comparison evidence for the requested dates.")
     metric = normalize_card_sales_metric(decision.get("requested_metric"), decision.get("requested_metrics") or ())
     attribute = decision.get("attribute")
-    if attribute in {"space", "size", "floor_area"} or metric in {"space", "size", "floor_area", "median_size"}:
-        return limitation("The search results don’t include comparable recorded floor-area figures for the requested unit type, so I can’t identify which project offers the most space.")
+    size_metrics = {"space", "size", "floor_area", "median_size"}
+    value_metric = "median_sale_price_per_sqft"
+    requested_metrics = set(decision.get("requested_metrics") or ())
+    if decision.get("requested_metric"):
+        requested_metrics.add(decision["requested_metric"])
+    if ((attribute in size_metrics or requested_metrics & (size_metrics | {value_metric}))
+            and set(decision.get("evidence_sources") or ()) <= {"catalog", "sales"}):
+        if (requested_metrics - size_metrics - {value_metric}
+                or (value_metric in requested_metrics and requested_metrics & size_metrics) or decision.get("qualifiers")
+                or decision.get("stat") not in (None, "median") or decision.get("sale_order")):
+            return limitation("The linked sales don’t verify all the measures or filters requested for this comparison.")
+        return await _compare_linked_floor_area(question, projects, scope, value=value_metric in requested_metrics)
     if attribute == "price" and not metric:
         metric = "median_sale_price"
     if ((decision.get("requested_metrics") and metric is None) or (metric and metric not in CARD_SALES_METRICS)
@@ -9704,7 +9774,7 @@ async def _execute_compound_plan(question, components, actions, *, original_ques
                 prepared["structured_summary"]["data_freshness"] = dict(prior_record)
                 prepared["action_status"] = "verified"
             elif dependency is not None:
-                prepared = await asyncio.to_thread(_compare_search_results, action_question, item, search_outputs.get(dependency))
+                prepared = await _compare_search_results(action_question, item, search_outputs.get(dependency))
             elif action_index in dependency_sources:
                 from app.answers.plan_scope import explicit_date_range
                 from app.answers.sales_window import sales_window
@@ -9737,7 +9807,11 @@ async def _execute_compound_plan(question, components, actions, *, original_ques
                                      "sales_window": {"months": RECENT_SALE_MONTHS}}
                             search_outputs[action_index] = ([dict(row) for row in matches], saved)
             else:
-                prepared = await _execute_plan_action(action_question, components, item, input_question=original_question)
+                # Market executors also extract filters from input_question. Give each
+                # one only its own clause so a second bedroom/date/area does not leak in.
+                full_inputs = item["requested_action"] == "calculate"
+                prepared = await _execute_plan_action(action_question, components, item,
+                                                      input_question=original_question if full_inputs else label)
             if prepared is None:
                 # The legacy calculation/advice fallback needs the original operands too.
                 # Keep market subrequests scoped to their own label; broadening them
@@ -10135,6 +10209,11 @@ async def _prepare_acot_turn_inner(
                   if plan else ("repair_unavailable",))
         if original_action_count > 1 and plan and len(plan.get("actions") or ()) < 2:
             issues = (*issues, "repair_reduced_compound")
+        if "missing_declared_actions" in repair_reason and plan:
+            original_actions = {original_plan.get("requested_action"), *(original_plan.get("secondary_actions") or [])} - {None}
+            repaired_actions = {plan.get("requested_action"), *(item.get("requested_action") for item in requested_actions(source_question, plan))}
+            if not original_actions <= repaired_actions:
+                issues = (*issues, "repair_dropped_declared_action")
     if issues:
         logging.getLogger("acot.chat").warning("Semantic action contract rejected: %s", ", ".join(issues))
         message = ("I couldn’t reliably resolve which calculation matches your request. "
@@ -11391,12 +11470,19 @@ async def _grade_and_correct(question, components, original_context, prepared, a
     from app.answers import response_validation as validation
     from app.answers.turn_resolve import resolve_contextual_turn
 
+    if validation.is_verified_area_browse(question, prepared, answer, language):
+        prepared.setdefault("timing_ms", {})["judge_review"] = 0
+        return prepared, answer, working, {"verdict": "PASS", "resolution": "verified_catalog_page"}
+
     memory = components.get("conversation_memory")
     initial_prepared = prepared
     generate = _llm_generate_from(memory, components)
     structured = validation.judge_generator(getattr(generate, "__self__", None))
     payload = validation.evaluation_payload(question, original_context, prepared, answer, language)
+    review_started = time.perf_counter()
     first = await validation.review(payload, structured)
+    review_ms = _elapsed_ms(review_started)
+    prepared.setdefault("timing_ms", {})["judge_review"] = review_ms
     if first and first["verdict"] in validation.ACCEPTED:
         return prepared, answer, working, {"verdict": first["verdict"], "initial": first["verdict"]}
     verified = validation.verified_template_verdict(prepared, answer, payload, first)
@@ -11408,6 +11494,7 @@ async def _grade_and_correct(question, components, original_context, prepared, a
     if not first:
         return prepared, None, working, {"verdict": "UNAVAILABLE"}
 
+    repair_started = time.perf_counter()
     stage = first["stage"]
     calculation = prepared["response_judge_evidence"].get("verified_calculation")
     plan = prepared.get("response_judge_router") or {}
@@ -11443,8 +11530,12 @@ async def _grade_and_correct(question, components, original_context, prepared, a
     else:
         answer = await validation.regenerate(payload, first, generate)
     answer = public_answer_text(answer or "")
+    timing = prepared.setdefault("timing_ms", {})
+    timing.update(judge_review=review_ms, judge_repair=_elapsed_ms(repair_started))
+    rereview_started = time.perf_counter()
     second = (await validation.review(validation.evaluation_payload(question, original_context, prepared, answer, language), structured)
               if answer and len(answer) <= validation.MAX_CANDIDATE else None)
+    timing["judge_rereview"] = _elapsed_ms(rereview_started)
     status = {"verdict": second["verdict"] if second else "UNAVAILABLE", "initial": first["verdict"],
               "stage": stage, "repair_attempted": True}
     if status["verdict"] not in validation.ACCEPTED and not prepared.get("search_edit_note"):
@@ -11487,7 +11578,9 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
             from app.answers.response_validation import limitation
 
             answer = limitation(prepared, status.get("stage"), language)
+            timings = prepared.get("timing_ms") or {}
             prepared = _fast_answer(question, answer)
+            prepared["timing_ms"] = timings
             prepared["advice_kind"] = "validation_limitation"
         prepared.update(question=question, conversation_memory=memory, fast_answer=answer, use_fast=True)
         prepared["response_judge_status"] = status

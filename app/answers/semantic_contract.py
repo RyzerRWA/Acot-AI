@@ -62,6 +62,18 @@ def plan_contract_issues(question, decision, allowed_actions, allowed_routes):
     subject = normalize_subject(decision).get('subject')
     invalid_subject = subject is not None and subject not in SUBJECT_TYPES
     actions = decision.get('actions')
+    primary = decision.get('requested_action')
+    secondary = decision.get('secondary_actions') or []
+    declared = {action for action in (primary, *secondary) if isinstance(action, str) and action in allowed_actions}
+    leaves = {item.get('requested_action') for item in actions or ()
+              if isinstance(item, dict) and isinstance(item.get('requested_action'), str)} if isinstance(actions, list) else set()
+    missing = declared - leaves if secondary else set()
+    # Existing executors can answer these shared-evidence requests from the primary plan.
+    shared_count = (declared == {'sales_count', 'sales_stat'} and len(leaves) == 1 and primary in missing)
+    shared_scope_confirmation = (primary in {'search', 'project_browse', 'all_in_search'} and missing <= {primary, 'recall'}
+                                 and any(item.get('kind') == 'constraint' for item in decision.get('deliverables') or ()
+                                         if isinstance(item, dict)))
+    missing_actions = bool(missing and not (shared_count or shared_scope_confirmation))
     # Explicit independent sentence boundaries are a strong completeness signal.
     # This is not a generic sentence splitter: explanatory sentences and dependent
     # steps need not be separate operations. The planner still owns the semantics.
@@ -79,6 +91,8 @@ def plan_contract_issues(question, decision, allowed_actions, allowed_routes):
             issues.append('displayed_project_rank_without_metric')
         if independent:
             issues.append('missing_independent_actions')
+        if missing_actions:
+            issues.append('missing_declared_actions')
         return tuple(issues)
     if not isinstance(actions, list):
         return ('invalid_action_list',)
@@ -86,6 +100,8 @@ def plan_contract_issues(question, decision, allowed_actions, allowed_routes):
     issues = ['invalid_subject_type'] if invalid_subject else []
     if _invalid_metric_ids(decision):
         issues.append('invalid_metric_ids')
+    if missing_actions:
+        issues.append('missing_declared_actions')
     seen = {}
     for index, item in enumerate(actions, 1):
         if not isinstance(item, dict):
@@ -119,7 +135,7 @@ def plan_contract_issues(question, decision, allowed_actions, allowed_routes):
             key = (action, _norm(quote))
             # The existing action normalizer deduplicates action + quote.
             # Never allow that to silently erase different metrics or scopes.
-            signature = {k: item.get(k) for k in ('place','project','requested_metric','requested_metrics','metric','beds','budget_aed','ready','home_type','months','month','year','record_limit','stat','sale_order','constraints','entities','calculation','operands','information_source','task_relation','scope','evidence_sources','qualifiers','timing','attribute','include_typical','developer','subject','depends_on')}
+            signature = {k: item.get(k) for k in ('place','project','requested_metric','requested_metrics','metric','beds','budget_aed','ready','home_type','months','month','year','record_limit','result_page','result_positions','result_mode','stat','sale_order','constraints','entities','calculation','operands','information_source','task_relation','scope','evidence_sources','qualifiers','timing','attribute','include_typical','developer','subject','depends_on')}
             if key in seen and seen[key] != signature:
                 issues.append('conflicting_duplicate_subactions')
             seen[key] = signature

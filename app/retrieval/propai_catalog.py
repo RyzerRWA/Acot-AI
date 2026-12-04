@@ -1579,12 +1579,13 @@ def latest_sales(
     if count_only or statistic or statistics:
         measures = {
             "median": "percentile_cont(0.5) within group (order by sale_price)",
+            "median_floor_area": "percentile_cont(0.5) within group (order by procedure_area_sqft)",
             "median_price_per_sqft": "percentile_cont(0.5) within group (order by sale_price::numeric / nullif(procedure_area_sqft, 0))",
             "mean": "avg(sale_price)",
             "highest": "max(sale_price)",
             "cheapest": "min(sale_price)",
         }
-        if statistic == "median_price_per_sqft" or "median_price_per_sqft" in statistics:
+        if {statistic, *statistics} & {"median_price_per_sqft", "median_floor_area"}:
             parts.append("procedure_area_sqft > 0")
         measure = f", {measures[statistic]} as value" if statistic else ""
         extra = {name: measures[name] for name in dict.fromkeys(statistics)}

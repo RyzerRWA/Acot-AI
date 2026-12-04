@@ -2003,33 +2003,19 @@ def _build_fast_structured_answer(
                 if (page.get("ready_only") if page else re.search(r"\b(?:ready(?:\s+only)?|only\s+ready)\b", q, re.I))
                 else ""
             )
-            from app.answers.explain_contract import build_browse_narrative
-
-            named_for_narrative = str(structured_summary.get("catalog_place") or "").strip() or None
-            intro = build_browse_narrative(
-                place=named_for_narrative,
-                total=project_total,
-                shown=len(projects),
-                beds=beds[0] if beds else None,
-                ready_only=bool(ready_bit),
-                more=bool(more),
-            )
-            # Keep the classic count sentence for downstream asserts / scanners.
             intro = (
                 f"I found {project_total}{ready_bit} projects{where}{bed_bit}. "
-                f"Here are {len(projects)}{more} of them "
-                "(prices from recorded sales in the last 12 months when available):\n\n"
-                + "\n\n".join(intro.split("\n\n")[1:])
+                f"Here are {len(projects)}{more} of them."
             )
-            if filter_intro and project_total <= len(projects):
-                intro = filter_intro
         elif structured_summary.get("budget_miss") and filter_intro:
             intro = filter_intro
         # Browse lists: facts only — no duplicated Understood / motive block.
-        lines = [intro, ""]
+        lines = [intro.rstrip(), ""]
         grouped = []
+        compact_page = (len(projects) > 1 and not structured_summary.get("split_launches")
+                        and not structured_summary.get("budget_miss"))
 
-        for project in projects:
+        for index, project in enumerate(projects, start=1):
             name = project.get("name") or "Unknown project"
             developer = project.get("developer_name") or project.get("developer")
             developer_text = (
@@ -2064,7 +2050,10 @@ def _build_fast_structured_answer(
                     price_text or ""
                 ).lower():
                     details.append(f"Last recorded sale {sold}.")
-                elif not price_text:
+                elif not price_text and any(
+                    str(project.get(field) or "").strip().casefold() in {"ready", "secondary ready", "completed", "finished"}
+                    for field in ("project_status", "status")
+                ):
                     details.append("Ready (completed).")
 
             community = str(project.get("community") or "").strip()
@@ -2096,6 +2085,19 @@ def _build_fast_structured_answer(
                     details.append(f"{int(round(float(size))):,} sqft.")
                 except (TypeError, ValueError):
                     pass
+
+            if compact_page:
+                heading = f"{index}. **{name}**"
+                if developer_text:
+                    heading += f" · {developer_text}"
+                facts = [detail.rstrip(".") for detail in details]
+                if not bedroom_text:
+                    facts.append("Bedrooms unavailable")
+                if not price_text:
+                    facts.append("Price unavailable")
+                sentence = heading + "\n- " + " · ".join(facts)
+                grouped.append((False, sentence))
+                continue
 
             if details:
                 sentence = f"{sentence} {' '.join(details)}"
@@ -2134,7 +2136,9 @@ def _build_fast_structured_answer(
                 lines.append(f"- {record.get('name') or 'Unknown community'}")
 
         results_page = browsing or len(projects) > 1 or (isinstance(project_total, int) and project_total > len(projects))
-        if results_page and not structured_summary.get("split_launches") and not structured_summary.get("budget_miss"):
+        if compact_page and any(_recent_sale_row(project) and project.get("price") for project in projects):
+            lines.extend(["", "**Price guide:** Recorded sales help you compare prices. Confirm the asking price for the specific unit you’re considering."])
+        elif results_page and not compact_page and not structured_summary.get("split_launches") and not structured_summary.get("budget_miss"):
             notes = []
             if any(_handover_is_upcoming(project.get("handover_time")) for project in projects):
                 notes.append("**Move-in timing:** Use the handover dates to decide which projects fit your timeline. Check completed stock first if you need to move soon.")
