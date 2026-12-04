@@ -6,7 +6,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 from app.answers.intent_route import (
+    _OFFPLAN,
+    _READY_HOME,
+    _property_type_from_text,
     classify_intent,
+    extract_place,
     family_area_focus,
     merge_family_area_focus,
     goal_for_route,
@@ -15,6 +19,8 @@ from app.answers.intent_route import (
     parse_budget_aed,
     prior_anchor_question,
 )
+from app.answers.buyer_context import property_type_value
+from app.answers.query_rewrite import has_exclusive_price_cap
 from app.answers.predict import (
     fetch_areas_near_budget,
     fetch_bedroom_median,
@@ -243,6 +249,8 @@ def _remember_recommend_state(
         "month": None,
         "year": None,
         "ready_only": bool(route.get("ready_only")),
+        "search_property_type": route.get("property_type"),
+        "search_budget_operator": route.get("search_budget_operator"),
         "prefer_cheaper": bool(route.get("prefer_cheaper")),
         "exclude_names": names[:40],
         "offset": 0,
@@ -267,18 +275,21 @@ def recommend_data_turn(question: str, conversation_memory=None, route: dict | N
     kind = route.get("kind")
     if kind in {None, "shortlist"}:
         return None
+    if kind in {"filtered", "afford", "cheapest"}:
+        requirements = recommendation_requirements(question, route)
+        if requirements.get("ready_only") or requirements.get("exclusive_max_price"):
+            route = dict(route)
+            if requirements.get("ready_only"):
+                route["ready_only"] = True
+            if requirements.get("exclusive_max_price"):
+                route["search_budget_operator"] = "lt"
     if not route.get("source_question"):
         route = dict(route)
         route["source_question"] = (
             prior_anchor_question(conversation_memory, question) or question
         )
-    # Named area + "best projects" must rank in that area — never citywide open_best.
-    subject = str(route.get("subject") or "").strip()
-    if (
-        kind == "open_best"
-        and subject
-        and subject.lower() not in {"", "dubai", "on_screen"}
-    ):
+    # Explicit requirements need a verified project pool.
+    if kind == "open_best" and recommendation_requirements(question, route):
         route = dict(route)
         route["kind"] = "filtered"
         kind = "filtered"
@@ -408,14 +419,17 @@ def _cheapest_turn(question: str, route: dict | None = None, conversation_memory
                 ][:5]
         except Exception:
             areas = []
-    filters: dict[str, Any] = {}
-    if place:
-        filters["communities"] = [place]
+    filters = recommendation_requirements(question, route or {})
     try:
-        matches, closest = _search(filters, limit=8, skip_names=skip)
+        if filters:
+            matches, closest = _verified_recommendation_pool(filters, limit=8, skip_names=skip), []
+        else:
+            matches, closest = _search(filters, limit=8, skip_names=skip)
     except Exception:
         matches, closest = [], []
     projects = (matches or closest)[:5]
+    if filters and not projects:
+        return _turn(question, "I couldn’t verify any projects that meet all the requested requirements.", [])
     if (route or {}).get("more") and not areas and not projects:
         answer = (
             "Those were the main low-price matches I have from recorded sales. "
@@ -695,6 +709,17 @@ def _family_areas_turn(question: str, route: dict | None = None, conversation_me
     villa_first = bool(focus.get("want_villas") or focus.get("avoid_towers") or focus.get("kids"))
 
     def _family_area_card(name: str) -> dict | None:
+        mandatory = recommendation_requirements(question, route or {})
+        if mandatory:
+            try:
+                verified = _verified_recommendation_pool(
+                    {**mandatory, "communities": mandatory.get("communities", [name])},
+                    limit=3,
+                    skip_names=(),
+                )
+            except Exception:
+                verified = []
+            return next((row for row in verified if _usable_family_project(row)), None)
         filters: dict[str, Any] = {"communities": [name], "bedrooms": 3}
         if villa_first:
             filters["property_types"] = ["VILLA"]
@@ -843,19 +868,17 @@ def _afford_evidence_rows(rows: list[dict], budget: int | None, limit: int = 4) 
 def _afford_turn(question: str, route: dict, conversation_memory=None) -> dict:
     place = route.get("subject") or "Dubai"
     budget = int(route.get("budget_aed") or 0)
-    beds = int(route.get("bedrooms") or 1)
+    beds = int(route["bedrooms"]) if route.get("bedrooms") is not None else 1
     skip = _shown_labels(conversation_memory) if route.get("more") else set()
-    median = fetch_bedroom_median(place, beds)
+    filters = recommendation_requirements(question, {**route, "bedrooms": beds})
+    median = fetch_bedroom_median(place, beds) if not (filters.get("ready_only") or filters.get("property_type")) else None
     matches, closest = [], []
     try:
-        filters = {"communities": [place], "bedrooms": beds}
-        if budget:
-            filters["max_price"] = budget
-        matches, closest = _recommend_pool(filters, skip_names=skip)
+        matches, closest = _recommend_pool({**filters, "verify_recommendation_scope": True}, skip_names=skip)
     except Exception:
         matches, closest = [], []
     nearby = []
-    if budget and median and budget < median["median"] * 0.92:
+    if not matches and budget and median and budget < median["median"] * 0.92:
         nearby = fetch_areas_near_budget(budget)
     # Afford never promotes over-budget "closest" rows into the main list.
     shown = _afford_evidence_rows(matches, budget or None, limit=4)
@@ -888,20 +911,25 @@ def _split_turn(question: str, route: dict) -> dict:
         budget = parse_budget_aed(question)
     beds = parse_bedrooms(question) or []
     villa_beds = next((b for b in beds if isinstance(b, int) and b >= 3), 4)
+    scope = recommendation_requirements(question, route)
+
+    def candidates(property_type, bedrooms):
+        return _verified_recommendation_pool(
+            {**scope, "property_type": property_type, "property_types": [property_type], "bedrooms": bedrooms},
+            limit=8,
+            skip_names=(),
+        )
 
     # Studios / villas from propai_sales in parallel — never catalog handover-only towers.
     with ThreadPoolExecutor(max_workers=2) as pool:
-        studio_future = pool.submit(
-            lambda: fetch_studio_projects_under_budget(budget, limit=8)
-        )
-        villa_future = pool.submit(
-            lambda: fetch_villa_projects_under_budget(
-                budget,
-                limit=8,
-                property_type="villa",
-                bedrooms=villa_beds,
+        if any(scope.get(field) for field in ("communities", "ready_only", "exclusive_max_price")):
+            studio_future = pool.submit(candidates, "apartment", 0)
+            villa_future = pool.submit(candidates, "villa", villa_beds)
+        else:
+            studio_future = pool.submit(fetch_studio_projects_under_budget, budget, limit=8)
+            villa_future = pool.submit(
+                fetch_villa_projects_under_budget, budget, limit=8, property_type="villa", bedrooms=villa_beds,
             )
-        )
         studio_rows = studio_future.result() or []
         villa_rows = villa_future.result() or []
     studios = [row for row in studio_rows if _has_transaction_evidence(row)][:2]
@@ -925,6 +953,90 @@ def _num_price(row: dict) -> float | None:
     return number if number > 0 else None
 
 
+def recommendation_requirements(question, route):
+    """Use the current recommendation's supplied requirements, not its score."""
+    place = route.get("subject")
+    home_type = property_type_value(route.get("property_type")) or _property_type_from_text(question)
+    ready = route.get("ready_only") or (
+        _READY_HOME.search(question or "") and not _OFFPLAN.search(question or "")
+        and not re.search(r"\b(?:not|no preference for|either)\s+(?:a\s+)?(?:ready|completed)\b", question or "", re.I)
+    )
+    filters = {}
+    if place and place.casefold() not in {"dubai", "on_screen"}:
+        filters["communities"] = [place]
+    beds = route.get("bedrooms")
+    if beds is None and len(selections := parse_bedrooms(question)) == 1:
+        beds = selections[0]
+    if beds is not None:
+        filters["bedrooms"] = beds
+    budget = route.get("budget_aed") or parse_budget_aed(question)
+    if budget:
+        filters["max_price"] = budget
+        if route.get("search_budget_operator") == "lt" or has_exclusive_price_cap(question):
+            filters["exclusive_max_price"] = True
+    if home_type:
+        filters.update(property_type=home_type, property_types=[home_type])
+    if ready:
+        filters["ready_only"] = True
+    return filters
+
+
+def _verified_recommendation_pool(filters, *, limit, skip_names, sort="cheapest"):
+    from app.retrieval.propai_catalog import agent_projects, exact_catalog_area
+
+    query = {**filters, "verify_recommendation_scope": True, "strict_budget": True}
+    place = (filters.get("communities") or [None])[0]
+    if place:
+        scope = exact_catalog_area(place)
+        if scope is None:
+            return []
+        name, level = scope
+        query.update(communities=[name], catalog_place_level=level)
+    if filters.get("property_type") == "apartment":
+        query["verify_apartment_type"] = True
+    rows, _ = agent_projects(query, limit=limit, sort=sort, skip_names=skip_names)
+    return _eligible_recommendation_rows(rows, filters)
+
+
+def _eligible_recommendation_rows(rows, filters):
+    budget, beds = filters.get("max_price"), filters.get("bedrooms")
+    return [
+        row for row in rows
+        if row.get("sale_evidence_scoped") and row.get("price_kind") == "recent_sale"
+        and (beds is None or row.get("bedroom_min") == row.get("bedroom_max") == beds)
+        and (budget is None or (price := _num_price(row)) is not None
+             and (price < budget if filters.get("exclusive_max_price") else price <= budget))
+        and _has_transaction_evidence(row)
+    ]
+
+
+def eligible_shown_projects(question, projects, state):
+    """Recheck mandatory filters without expanding the caller's selected set."""
+    purchase = state if state.get("action") in {"search", "recommend"} else {}
+    beds = parse_bedrooms(question)
+    budget = parse_budget_aed(question)
+    route = {
+        "subject": extract_place(question) or purchase.get("place"),
+        "bedrooms": beds[0] if len(beds) == 1 else purchase.get("beds"),
+        "budget_aed": budget or purchase.get("budget_aed"),
+        "property_type": _property_type_from_text(question) or purchase.get("search_property_type"),
+        "ready_only": purchase.get("ready_only"),
+        "search_budget_operator": None if budget is not None else purchase.get("search_budget_operator"),
+    }
+    filters = recommendation_requirements(question, route)
+    if not filters:
+        return projects
+    keys = [key for row in projects if (key := row.get("key") or row.get("id"))]
+    if not keys:
+        return []
+    verified = _verified_recommendation_pool({**filters, "catalog_keys": keys}, limit=len(keys), skip_names=())
+    by_key = {row.get("key") or row.get("id"): row for row in verified}
+    return [
+        {**row, **by_key[key]} for row in projects
+        if (key := row.get("key") or row.get("id")) and key in by_key
+    ]
+
+
 def _recommend_pool(
     filters: dict,
     skip_names: set[str] | None = None,
@@ -935,6 +1047,8 @@ def _recommend_pool(
     place = communities[0] if communities else None
     skip = {str(name).strip().lower() for name in (skip_names or set()) if name}
     fetch_limit = max(int(pool_size), RECOMMEND_POOL) + len(skip)
+    if filters.get("verify_recommendation_scope"):
+        return _verified_recommendation_pool(filters, limit=fetch_limit, skip_names=skip), []
     if not place:
         if filters.get("property_type") in {"villa", "townhouse"}:
             rows = fetch_villa_projects_under_budget(
@@ -1102,22 +1216,8 @@ def _filtered_turn(question: str, route: dict, conversation_memory=None) -> dict
         if people:
             route = dict(route)
             route["household"] = people
-    filters: dict[str, Any] = {}
-    if place:
-        filters["communities"] = [place]
-    if route.get("bedrooms") is not None:
-        filters["bedrooms"] = route["bedrooms"]
-    if route.get("budget_aed"):
-        filters["max_price"] = route["budget_aed"]
-    ptype = route.get("property_type")
-    if ptype:
-        filters["property_type"] = ptype
-        if ptype == "villa":
-            filters["property_types"] = ["VILLA"]
-        elif ptype == "townhouse":
-            filters["property_types"] = ["Townhouses"]
-        elif ptype == "apartment":
-            filters["property_types"] = ["Apartments"]
+    filters = recommendation_requirements(question, route)
+    ptype = filters.get("property_type")
     if place and route.get("general_area_shortlist") and not route.get("months") and set(filters) == {"communities"}:
         from app.retrieval.evidence_capture import record_evidence
 
@@ -1138,7 +1238,11 @@ def _filtered_turn(question: str, route: dict, conversation_memory=None) -> dict
                           "benchmark. Share your budget, bedroom count, and whether you’re buying to live in or "
                           "invest, and I can narrow the shortlist. Current availability needs separate confirmation."])
             return _turn(question, "\n".join(lines), rows)
+    if filters:
+        filters["verify_recommendation_scope"] = True
     matches, closest = _recommend_pool(filters, skip_names=skip)
+    if filters.get("verify_recommendation_scope"):
+        matches = _eligible_recommendation_rows(matches, filters)
     months = route.get("months")
     exact = matches
     relaxed = None
@@ -1148,17 +1252,18 @@ def _filtered_turn(question: str, route: dict, conversation_memory=None) -> dict
         if soon:
             exact = soon
         else:
-            relaxed = "I can keep the 3-month window and widen the area if you want."
-            exact = matches
+            exact = []
     bits = []
-    if ptype:
-        bits.append(f"{ptype}s")
-    if route.get("bedrooms") is not None:
-        bits.append(f"a {route['bedrooms']}-bedroom")
+    if filters.get("ready_only"):
+        bits.append("completed")
+    if filters.get("bedrooms") is not None:
+        bits.append(_bed_request_label(filters["bedrooms"]))
+    bits.append(f"{ptype}s" if ptype else "properties")
     if place:
         bits.append(f"in {place}")
-    if route.get("budget_aed"):
-        bits.append(f"at up to AED {int(route['budget_aed']):,}")
+    if filters.get("max_price"):
+        operator = "below" if filters.get("exclusive_max_price") else "at or below"
+        bits.append(f"{operator} AED {int(filters['max_price']):,}")
     if months and not relaxed:
         bits.append("with an early handover")
     need = " ".join(bits) if bits else "this search"
@@ -1176,7 +1281,7 @@ def _filtered_turn(question: str, route: dict, conversation_memory=None) -> dict
             standalone_question=route.get("source_question") or question,
         )
     rows = exact
-    if not rows and closest:
+    if not rows and closest and not filters.get("verify_recommendation_scope"):
         if route.get("budget_aed"):
             rows = _nearest_above_budget(closest, int(route["budget_aed"]), limit=3)
             if rows:
@@ -1190,10 +1295,18 @@ def _filtered_turn(question: str, route: dict, conversation_memory=None) -> dict
                 )
         else:
             rows = closest[:3]
+    if not rows and filters.get("verify_recommendation_scope"):
+        return _turn(
+            question,
+            f"I couldn’t verify any projects with recent recorded sales for {need}.",
+            [],
+            question_type="search",
+            standalone_question=route.get("source_question") or question,
+        )
     if not rows:
         need = " ".join(bits) if bits else "this search"
         alts: list[dict] = []
-        if ptype in {"villa", "townhouse"} and route.get("budget_aed"):
+        if not filters.get("verify_recommendation_scope") and ptype in {"villa", "townhouse"} and route.get("budget_aed"):
             try:
                 alts = [
                     row for row in fetch_villa_projects_under_budget(
@@ -1288,6 +1401,8 @@ def _filtered_turn(question: str, route: dict, conversation_memory=None) -> dict
     explain = _explain_filtered_request(
         route, place, question, matched=not over_budget
     )
+    if explain and filters.get("verify_recommendation_scope"):
+        explain = explain.replace("that sit near ", "within your budget of ").replace(", not far cheaper homes", "")
     if over_budget:
         intro = explain or f"You asked for {need}"
     elif route.get("more"):

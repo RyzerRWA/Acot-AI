@@ -197,7 +197,8 @@ def test_propai_browse_says_recent_sale_not_starting_price():
     assert "Median recorded sale AED 750,146" in answer
     assert "Starting price" not in answer
     assert "Handover May 2030" in answer or "2030" in answer
-    assert "Let me know if you need more details on any of these projects!" in answer
+    assert "**Move-in timing:**" in answer
+    assert "**Budget:** Recorded sale medians give you a price benchmark" in answer
 
 
 def test_budget_miss_browse_shows_closest_above():
@@ -846,6 +847,10 @@ def test_phase3_recommend_turn_has_winner_and_why(monkeypatch):
             "name": "Alpha Towers",
             "community": "Jumeirah Village Circle",
             "price": 1_750_000,
+            "price_kind": "recent_sale",
+            "sale_evidence_scoped": True,
+            "bedroom_min": 3,
+            "bedroom_max": 3,
             "bedrooms": "3",
             "size_sqft": 1400,
             "sales_count": 12,
@@ -854,6 +859,10 @@ def test_phase3_recommend_turn_has_winner_and_why(monkeypatch):
             "name": "Beta Residences",
             "community": "Jumeirah Village Circle",
             "price": 1_820_000,
+            "price_kind": "recent_sale",
+            "sale_evidence_scoped": True,
+            "bedroom_min": 3,
+            "bedroom_max": 3,
             "bedrooms": "3",
             "size_sqft": 1500,
             "sales_count": 8,
@@ -1125,10 +1134,11 @@ def test_transaction_followup_on_listings_says_there_are_none(monkeypatch):
         },
         label="the Deyaar projects in Business Bay",
     )
-    assert "Here are the recent transaction details for the Deyaar projects in Business Bay:" in text
+    assert "Latest **3 recorded sales** for the Deyaar projects in Business Bay, newest first." in text
     assert "**Mayfair Tower**" in text
-    assert "**• Recent Transactions:**" in text
-    assert "• **2026-10-19**: AED 1,000,000, 1 bedroom, 807 sqft" in text
+    assert "Recent Transactions" not in text
+    assert "- **2026-10-19**: AED 1,000,000, 1 bedroom, 807 sqft" in text
+    assert text.index("2026-09-03") < text.index("2026-08-19")
     # Newest project activity first (Tower 2026-10-19 beats Residency 2026-09-03).
     assert text.index("Mayfair Tower") < text.index("Mayfair Residency")
     # Even if card order listed Residency first, freshest sale still leads.
@@ -1278,8 +1288,9 @@ def test_compare_all_projects_uses_every_candidate_in_a_table():
     assert "**Acot Recommend:**" in turn["fast_answer"]
 
 
-def test_compare_all_after_afford_does_not_need_preloaded_sales_counts():
+def test_compare_all_after_afford_does_not_need_preloaded_sales_counts(monkeypatch):
     """On-screen compare keeps every card in the table even before sales attach."""
+    monkeypatch.setattr("app.answers.intent_turns.eligible_shown_projects", lambda question, rows, state: rows)
     class _Memory:
         active_candidates = [
             {
@@ -1321,12 +1332,14 @@ def test_compare_all_after_afford_does_not_need_preloaded_sales_counts():
     assert _shortlist_recommend_turn(question, _Memory()) is None
 
 
-def test_compare_all_after_afford_beats_sticky_understood_resolve():
+def test_compare_all_after_afford_beats_sticky_understood_resolve(monkeypatch):
     """LLM sticky afford must not replay when cards are on screen for compare-all."""
     import asyncio
     from app.answers.intent_route import classify_intent
     from app.answers.turn_resolve import resolve_turn
     from run import _dialogue_followup_turn, _understood_turn
+
+    monkeypatch.setattr("app.answers.intent_turns.eligible_shown_projects", lambda question, rows, state: rows)
 
     class _Memory:
         active_candidates = [
@@ -1543,7 +1556,7 @@ def test_more_transactions_uses_the_next_page():
         label="THE PINNACLE",
         more=True,
     )
-    assert "Here are more recent transaction details for THE PINNACLE:" in more_text
+    assert "Next **1 recorded sale** for THE PINNACLE, newest first." in more_text
     assert "**THE PINNACLE**" in more_text
     empty_more = _format_transactions(
         ["THE PINNACLE"],
@@ -2873,6 +2886,8 @@ def test_best_project_in_marina_does_not_rerank_sticky_cards(monkeypatch):
     """'best project in Dubai Marina for family' must not use format_explain_on_screen."""
     from app.memory.conversation_memory import ConversationMemory
     from run import _shortlist_recommend_turn
+
+    monkeypatch.setattr("app.answers.intent_turns.eligible_shown_projects", lambda question, rows, state: rows)
 
     memory = ConversationMemory(llm_client=None)
     memory.set_dialogue_state({

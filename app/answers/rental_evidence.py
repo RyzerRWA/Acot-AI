@@ -21,6 +21,27 @@ _INHERIT = re.compile(r"\b(?:same|there|those|that area)\b", re.I)
 _SIGNED_SWITCH = re.compile(r"\b(?:instead|switch|tell me (?:the )?(?:actual )?rents?|how much (?:was|were) paid)\b", re.I)
 
 
+def _rental_budget(question):
+    """Only a separately identified rent cap can filter a buy-and-rent request."""
+    from app.answers.buyer_context import _amount
+    from app.answers.intent_route import _BUY
+
+    purchase = _BUY.search(question) or re.search(r"\b(?:bought|purchased|acquisition budget|sale price)\b", question, re.I)
+    if not purchase:
+        return parse_budget_aed(question), has_exclusive_price_cap(question)
+    cap = re.search(
+        r"\b(?:rent(?:al)? (?:budget|cap|ceiling)\s*(?:is|of|at|:)?|"
+        r"rent(?:s|als)?\s+(?:under|below|up to|at most|no more than))\s*"
+        r"(?:under\s+|below\s+|up to\s+)?(?P<amount>(?:AED\s*)?\d[\d,]*(?:\.\d+)?\s*(?:million|thousand|[mk])?)"
+        r"(?!\w)\s*(?P<monthly>per month|a month|monthly)?",
+        question, re.I,
+    )
+    if not cap:
+        return None, False
+    amount = _amount(cap["amount"])
+    return (amount * 12 if amount and cap["monthly"] else amount), has_exclusive_price_cap(cap[0])
+
+
 def rental_evidence_answer(question, memory, *, registered_rents=False, include_typical=False, selection=None):
     state = memory.get_dialogue_state()
     selection = selection or {}
@@ -49,7 +70,7 @@ def rental_evidence_answer(question, memory, *, registered_rents=False, include_
     bed = selection.get("beds")
     if bed is None:
         bed = beds[0] if beds else prior.get("beds")
-    budget = parse_budget_aed(question)
+    budget, exclusive_cap = _rental_budget(question)
     limit = selection.get("limit") or 5
     year, month = selection.get("year"), selection.get("month")
     date_filters = {}
@@ -67,7 +88,7 @@ def rental_evidence_answer(question, memory, *, registered_rents=False, include_
     unit = "studio " if bed == 0 else f"{bed}-bedroom " if bed is not None else ""
     availability = ""
     if current:
-        cap = f" {'under' if has_exclusive_price_cap(question) else 'up to'} AED {budget:,} per year" if budget else ""
+        cap = f" {'under' if exclusive_cap else 'up to'} AED {budget:,} per year" if budget else ""
         availability = (
             f"I couldn’t verify currently available {unit}rentals in **{place}**{cap}. "
             "A registered lease shows what was paid for a past rental. For current availability, ask for the "
@@ -78,7 +99,7 @@ def rental_evidence_answer(question, memory, *, registered_rents=False, include_
     try:
         data = propai_catalog.list_rents(
             [place], bed, bed, limit=limit, annual_max=budget,
-            exclusive_max=has_exclusive_price_cap(question), raise_on_error=True, include_median=include_typical,
+            exclusive_max=exclusive_cap, raise_on_error=True, include_median=include_typical,
             **date_filters,
         )
     except Exception:
@@ -94,7 +115,7 @@ def rental_evidence_answer(question, memory, *, registered_rents=False, include_
     lines = [availability, ""] if availability else []
     median = data.get("median_annual_rent_aed")
     if median is not None and not date_filters:
-        cap = f" {'below' if has_exclusive_price_cap(question) else 'up to'} AED {budget:,}" if budget else ""
+        cap = f" {'below' if exclusive_cap else 'up to'} AED {budget:,}" if budget else ""
         lines += [f"The median in **{place}** is **AED {median:,} per year** across "
                   f"{data['matching_listings']:,} matching registered {unit}leases{cap} since {data['coverage_start']}.", ""]
     period = f" in {date_filters['contract_from']:%B %Y}" if date_filters and month else f" in {year}" if date_filters else ""

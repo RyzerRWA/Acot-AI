@@ -178,10 +178,8 @@ def build_understood(
         )
     elif intent == "recommend" and goal_key == "family":
         if place and str(place).strip().lower() not in {"", "dubai"}:
-            lead += (
-                " I will rank projects in that community on recorded 3+ bedroom "
-                "sales activity and recent sale prices."
-            )
+            cohort = f"{bed} " if bed else ""
+            lead += f" I will rank projects in that community on recorded {cohort}sales activity and recent sale prices."
         else:
             lead += (
                 " I will rank communities on ready villa and 3+ bedroom sales activity."
@@ -219,20 +217,10 @@ def build_browse_narrative(
     count = int(total) if isinstance(total, int) and total > 0 else shown
     more_bit = " more" if more else ""
 
-    lines = [
-        (
-            f"I found {count}{ready_bit} projects{where}{bed_bit}. "
-            f"Below are {shown}{more_bit} of them, priced from recorded sales in the "
-            "last 12 months when available — present market figures, not old catalog "
-            "starting prices or decade-old handover years."
-        ),
-        (
-            "Each line quotes the recent sale level and bedroom range, plus the sale "
-            "date when recorded. Upcoming handover is shown only when it is still ahead. "
-            "Open any card for the full project view."
-        ),
-    ]
-    return "\n\n".join(lines)
+    return (
+        f"I found **{count}{ready_bit} projects**{where}{bed_bit}. "
+        f"Here are {shown}{more_bit}, with recorded sale prices from the last 12 months where available."
+    )
 
 
 def build_agents_narrative(*, place: str | None, count: int) -> str:

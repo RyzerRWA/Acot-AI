@@ -47,11 +47,39 @@ _CALC_REQUEST = re.compile(r"^(?:what\b|how much\b|calculat\w*\b|comput\w*\b|(?:
 _CARD_COMPARISON = re.compile(
     r"(?:compare (?:them|(?:(?:all|both|these|those) )?(?:the )?"
     r"(?:shown |displayed )?(?:projects|properties|options|cards)|all|both)"
-    r"|side by side(?: comparison)?)"
+    r"|side by side(?: comparison)?"
+    r"|put (?:the )?(?:options|projects|properties)(?: you (?:first )?(?:suggested|recommended|showed)"
+    r"| from (?:your|the) last list)? side by side"
+    r"|put (?:the )?(?:(?:two|three|four|five|\d+) )?(?:projects|properties|options) from (?:your|the) "
+    r"(?:first|second|third|fourth|fifth|\d+(?:st|nd|rd|th)) (?:list|page|batch) side by side"
+    r"|show (?:me )?how (?:they|these|those) (?:compare|stack up))"
 )
 _CARD_PICK = re.compile(
-    r"(?:tell me |show me )?which(?: one| option| project| property)? is (?:the )?best"
+    r"(?:tell me |show me )?which(?: one| option| project| property)? "
+    r"(?:is (?:the )?best|(?:you would|would you) (?:pick|choose|recommend)|looks strongest)"
 )
+_SELECTION = re.compile(
+    r"(?:which|what|show me|give me) (?P<quantity>\d+|one|two|three|four|five|six|seven|eight|nine|ten)"
+    r"(?: (?:ones|results|records|sales|transactions|examples|properties|projects))?"
+    r"(?: (?:that )?(?:fit|match|meet|satisfy|qualify under)(?: (?:the|those|these|my|all|same)"
+    r" (?:filters|conditions|criteria|requirements)){0,2})?"
+)
+_AVAILABILITY_PROOF = re.compile(
+    r"(?:explain )?(?:whether|can|does|do|would|if) [\w ]{0,45}"
+    r"(?:recorded|registered|previous|past|historical) (?:property )?(?:sales?|transactions?) "
+    r"(?:alone )?(?:prove\w*|confirm\w*|establish\w*|show\w*|let me arrange) "
+    r"(?:(?!\b(?:and|or|each|cite|link|date)\b)[\w ])*(?:viewings?|availab\w*|vacant possession)"
+    r"(?: (?:today|now|currently))?"
+)
+_INPUT_REQUEST = re.compile(
+    r"(?:what|which) (?:facts|figures|numbers|inputs|details|info(?:rmation)?|data|evidence) "
+    r"(?:do (?:i|we|you) need|(?:is|are) needed|would (?:i|we|you) need|should (?:i|we) (?:get|collect|check))"
+    r"(?: (?:before|to|for) (?:(?!\b(?:and|or|where|when|source|document|each)\b)[\w ]+))?"
+)
+_INPUT_CUE = re.compile(r"\b(?:to (?:estimate|calculate|work out|verify|assess)|before (?:estimating|calculating)|(?:you|we|i) (?:would )?need|inputs? (?:needed|required))\b", re.I)
+_YIELD_INPUTS = (r"\b(?:purchase|buying|acquisition) price\b|\bprice paid\b", r"\b(?:annual|yearly|monthly|expected|collected) rent\b", r"\b(?:operating (?:costs|expenses)|service charges)\b")
+_SALE_PRICE_MEASURE = re.compile(r"(?:(?:median|typical) )?(?:(?:actual|recorded|sale) )?(?:sales? )?prices?(?: (?:actually paid|paid|recorded))?")
+_SALE_VOLUME_MEASURE = re.compile(r"(?:(?:recent|total|recorded) )?(?:sales? (?:count|counts|activity|volume)|transaction (?:count|counts|volumes?)|(?:count|number) of (?:recorded )?(?:sales|transactions))")
 
 
 class Status(str, Enum):
@@ -113,8 +141,55 @@ def _numbers(resources):
             if re.search(r"AED|[,\.]|(?:k|m|million|thousand)$", match[0].strip(), re.I)}
 
 
+def _delivered_primary_requirement(kind, quote, answer, prepared, sales):
+    """Cover only a bounded restatement of evidence the selected executor actually delivered."""
+    phrase = _normalize(quote)
+    receipt = prepared.get("sale_selection") or {}
+    if kind in {"comparison", "constraint"} and (selection := _SELECTION.fullmatch(phrase)):
+        quantity = selection["quantity"]
+        amount = int(quantity) if quantity.isdecimal() else 1 + "one two three four five six seven eight nine ten".split().index(quantity)
+        unique = {row.get("transaction_id") for row in sales} - {None, ""}
+        if amount == receipt.get("limit") == len(sales) == len(unique):
+            return Status.VERIFIED, "The scoped query returned the requested number of distinct sale records."
+    if (kind in {"source", "clarification"} and prepared.get("evidence_limitation_metric") == "unit_availability"
+            and _AVAILABILITY_PROOF.fullmatch(phrase)
+            and re.search(r"\b(?:dated confirmation|confirmation dated|dated unit.level confirmation)\b", answer, re.I)):
+        return Status.DISCLOSED, "The answer explains the evidence gap and what would establish current availability."
+    if (kind == "clarification" and _INPUT_REQUEST.fullmatch(phrase)
+            and re.search(r"\bnet (?:rental )?yield\b", prepared.get("question") or "", re.I)):
+        # Look for a checklist after a guidance cue. A formula alone does not tell the buyer what to collect.
+        for match in _INPUT_CUE.finditer(answer):
+            checklist = re.split(r"\bformula\s*:|\bnet yield\s*=", answer[match.end():], maxsplit=1, flags=re.I)[0][:550]
+            if all(re.search(term, checklist, re.I) for term in _YIELD_INPUTS):
+                return Status.ADDRESSED, "The reply identifies the price, rent and operating-cost inputs."
+    return None
+
+
 def _structured_status(kind, quote, answer, prepared):
     summary = prepared.get("structured_summary") or {}
+    reasons = prepared.get("buyer_match_reasons") or []
+    if (kind == "comparison" and reasons
+            and re.fullmatch(r"(?:explain |show )?why (?:each|each project|each option) (?:is suitable|fits|matches)(?: (?:my|our|the) (?:requirements|criteria|brief))?", _normalize(quote))
+            and "**Why these match your brief**" in answer
+            and all(f"- **{name}**" in answer for name in reasons)):
+        return Status.ADDRESSED, "The shortlist explains the recorded evidence for each returned project."
+    cohort = prepared.get("project_market_comparison") or {}
+    if len(cohort.get("projects") or ()) >= 2 and cohort.get("figures"):
+        request = _normalize(quote)
+        complete = all(row.get("count", 0) > 0 for row in cohort["figures"])
+        supported = (
+            cohort.get("leases") and kind in {"comparison", "constraint"} and re.search(
+                r"\b(?:recorded rents?|registered leases?|rental contracts?|annual median|median annual rent)\b", request
+            )
+            or cohort.get("latest_sale") and kind in {"comparison", "source"} and re.search(
+                r"\b(?:most recent(?: recorded)?(?: sale)?|latest (?:recorded )?(?:sale|date))\b", request
+            )
+            or cohort.get("addresses_income") and kind in {"scenario", "comparison"} and re.search(
+                r"\b(?:rental income|change (?:the |your )?(?:ranking|conclusion))\b", request
+            )
+        )
+        if supported:
+            return (Status.VERIFIED if complete else Status.DISCLOSED), "The project-scoped comparison shows the requested figures or identifies gaps by project."
     if kind == "source" and _RECORD_SOURCE_REQUEST.fullmatch(_normalize(quote)):
         freshness = summary.get("data_freshness") or {}
         record = freshness.get("sale") or {}
@@ -127,9 +202,16 @@ def _structured_status(kind, quote, answer, prepared):
     comparison = prepared.get("shown_comparison") or {}
     if summary.get("comparison") and comparison.get("compared_count", 0) >= 2:
         request = _normalize(quote)
+        metrics = [part.removeprefix("the ") for part in re.split(
+            r"\s+and\s+", re.sub(r"^(?:based on|using|with) ", "", request).removesuffix(" for each")
+        )]
+        if (kind == "comparison" and comparison.get("recorded_sales_basis") and len(metrics) == 2
+                and any(_SALE_PRICE_MEASURE.fullmatch(part) for part in metrics)
+                and any(_SALE_VOLUME_MEASURE.fullmatch(part) for part in metrics)):
+            return Status.ADDRESSED, "The comparison reports recorded prices and sales counts or discloses missing evidence."
         if kind == "comparison" and _CARD_COMPARISON.fullmatch(request):
             return Status.VERIFIED, "The reply compares the displayed property cards side by side."
-        if kind in {"comparison", "clarification"} and comparison.get("has_recommendation") and _CARD_PICK.fullmatch(request):
+        if kind in {"comparison", "clarification", "scenario"} and comparison.get("has_recommendation") and _CARD_PICK.fullmatch(request):
             return Status.VERIFIED, "The reply identifies the leading option or a tie."
     sales = summary.get("transactions") or []
     leases = summary.get("listings") or []
@@ -186,6 +268,8 @@ def _structured_status(kind, quote, answer, prepared):
 
     if kind == "calculation" and prepared.get("verified_calculation") and re.search(r"\d", answer):
         return Status.VERIFIED, "The result came from a deterministic calculation."
+    if delivered := _delivered_primary_requirement(kind, quote, answer, prepared, sales):
+        return delivered
     if confirmed:
         return Status.VERIFIED, " ".join(confirmed)
     if kind == "constraint":
@@ -197,7 +281,7 @@ def _structured_status(kind, quote, answer, prepared):
 
 
 def _covered(kind, quote, answer):
-    if kind == "clarification" and "?" in answer:
+    if kind == "clarification" and "?" in answer and not _INPUT_REQUEST.fullmatch(_normalize(quote)):
         return True
     if kind == "scenario" and re.search(r"\b(?:downside|worst[- ]case|stress test|rent (?:falls|drops)|(?:lose|lost|loss of) (?:rent|income|car access))\b", answer, re.I):
         return True
