@@ -47,6 +47,13 @@ def record_property_rows(sql, rows=None, params=None):
         for row in rows[:25] if isinstance(row, dict)
     ]
     receipt = {"rows_returned": len(rows), "sample": sample}
+    from app.core.progress import report
+
+    names = {"propai_sales": "DLD sales", "propai_rents": "Ejari rent contracts", "propai_projects": "project catalog",
+             "propai_project_details": "project details"}
+    lookup = " ".join(sql.split()).lower().startswith("select distinct")  # name lookups, not the user's records
+    if not lookup and (shown := [names[t] for t in tables if t in names]):  # internal lookups stay quiet
+        report("fetching", f"Fetched {len(rows):,} records from " + ", ".join(shown))
     filters = [value for value in (params.values() if isinstance(params, dict) else params or ())
                if isinstance(value, (str, int, float)) and not (isinstance(value, str) and len(value) > 200)]
     if filters:
