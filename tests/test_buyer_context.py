@@ -188,7 +188,7 @@ def test_candidate_screen_passes_cap_beds_type_and_readiness():
     def browse(filters,**kw): calls.append(filters); return [],3,{}
     text=guidance(s,candidates=['Area A','Area B'],resolve=lambda x:(x,'area'),browse=browse)
     assert len(calls)==2
-    assert all(c['bedrooms']==4 and c['ready_only'] and c['property_types']==['villa'] and c['max_price']==240000000//102 for c in calls)
+    assert all(c['bedrooms']==4 and c['ready_only'] and c['property_types']==['villa'] and c['max_price']==240000000//104 for c in calls)
     assert 'not current unit availability' in text
 
 

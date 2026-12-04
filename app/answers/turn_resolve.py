@@ -165,6 +165,7 @@ def _context_schema() -> dict:
     fields.update({key: {"type": ["string", "null"]} for key in (
         "place", "clarify_ask", "timing", "numerator_basis", "denominator_basis", "recall_anchor",
         "requested_metric", "canonical_question", "project", "stat", "stat_evidence", "order_evidence", "developer", "kind", "goal", "attribute",
+        "standalone_question",
     )})
     fields.update({key: {"type": ["integer", "null"]} for key in (
         "beds", "budget_aed", "numerator", "denominator", "record_limit", "result_page", "months", "month", "year",
@@ -486,6 +487,13 @@ Emit carry-forward or edit constraints even if the corresponding typed slot alre
 Keep typed execution fields consistent with the action. For a request to list specific records the record limit
 is separate from a transaction count or price metric. A sale list needs sales evidence and no price aggregate
 unless the buyer requests one. A legally recorded purchase and a signed lease are different record types.
+Set standalone_question to the latest message rewritten in English so it can be understood without the conversation:
+replace "it", "there", "that project", "the first one", "both calculations", "the two buildings" and similar references
+with what they point to, and spell out the earlier figures, areas, projects and assumptions the message relies on
+(for example "At AED 1.3m with the brochure's 900 sq ft and the listing's 820 sq ft, ..."). A message that relies on
+anything from earlier turns, or changes an earlier assumption ("assume we now have no car"), is task_relation
+continue or review, not new. For a new, self-contained question, copy it unchanged; never carry an earlier area or
+filter into a new question.
 Set canonical_question for Hindi or mixed-language requests only, in English. Keep names, numbers, units, negation,
 uncertainty and references. Translate the current request only; do not inject prior filters into its wording.
 Clarify only when a required value or reference remains unresolved. Use route and requested_action=clarify

@@ -955,7 +955,8 @@ _UNIFIED_CATALOG_FROM = """(
                        null::numeric as agent_price_from,
                        null::int as agent_bed_min,
                        null::int as agent_bed_max,
-                       null::text as agent_handover
+                       null::text as agent_handover,
+                       is_plot
                 from propai_projects
                 union all
                 select
@@ -974,7 +975,8 @@ _UNIFIED_CATALOG_FROM = """(
                   (select min((u->>'priceFrom')::numeric) from jsonb_array_elements(coalesce(l.details->'unitTypes', '[]'::jsonb)) u where (u->>'priceFrom') ~ '^[0-9]+$') as agent_price_from,
                   (select min(case u->>'type' when 'studio' then 0 when '1br' then 1 when '2br' then 2 when '3br' then 3 when '4br' then 4 when '5br' then 5 end) from jsonb_array_elements(coalesce(l.details->'unitTypes', '[]'::jsonb)) u) as agent_bed_min,
                   (select max(case u->>'type' when 'studio' then 0 when '1br' then 1 when '2br' then 2 when '3br' then 3 when '4br' then 4 when '5br' then 5 end) from jsonb_array_elements(coalesce(l.details->'unitTypes', '[]'::jsonb)) u) as agent_bed_max,
-                  l.details->>'handover' as agent_handover
+                  l.details->>'handover' as agent_handover,
+                  false as is_plot
                 from acot.agent_listings l
                 where l.status = 'live'
                   and coalesce(l.details->>'projectName', '') <> ''
@@ -1201,6 +1203,7 @@ def agent_projects(
             and (bedrooms is None or row.get("bedroom_min") == row.get("bedroom_max") == int(bedrooms))
         ]
     if communities:
+        before = len(projects)
         projects = drop_numbered_siblings(projects, communities)
         # Soft reject only: drop rows that clearly name a *different* marketing
         # place (e.g. Dubai South on a JVC ask). Do not require the marketing
@@ -1230,7 +1233,9 @@ def agent_projects(
                     continue
                 kept.append(project)
             projects = kept
-        total = len(projects)
+        # The page is capped at fetch_limit; keep the SQL count, less only what this filter dropped.
+        # ponytail: rows past the cap aren't rival-filtered, so the total can overstate slightly.
+        total = max(len(projects), total - (before - len(projects)))
     if bedrooms is not None:
         wanted = int(bedrooms)
         projects = [
@@ -1431,6 +1436,11 @@ def _sale_date_window(months=None, year=None, month=None):
     elif months is not None:
         parts.append(f"instance_date >= {DUBAI_TODAY_SQL} - (%s * interval '1 month')")
         params.append(max(1, min(int(months), 1200)))
+    from app.retrieval.evidence_capture import record_evidence
+
+    # The window is a bound parameter, invisible in the SQL text the answer check sees.
+    record_evidence("sale_date_window", {"year": year, "month": month, "last_months": params[-1] if months is not None and year is None else None,
+                                         "date_column": "instance_date (registration date)"})
     return parts, params
 
 

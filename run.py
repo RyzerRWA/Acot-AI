@@ -1719,7 +1719,9 @@ def _all_in_budget_turn(question, memory=None, decision=None):
     if types:
         qualifiers = [value for value in qualifiers if value.casefold() not in types]
     # This is a provisional ceiling if the DLD published buyer share applies.
-    estimate = cap * 100 // 102
+    from app.answers.regulations import BUYER_DLD_FEE_PCT
+
+    estimate = cap * 100 // (100 + BUYER_DLD_FEE_PCT)
     filters = {
         "communities": [area[0]], "catalog_place_level": area[1], "bedrooms": beds,
         "max_price": estimate, "ready_only": ready, "strict_budget": True,
@@ -1745,7 +1747,7 @@ def _all_in_budget_turn(question, memory=None, decision=None):
     record_evidence("all_in_price_screen", {
         "lookup_completed": True, "area": area[0], "bedrooms": beds, "ready_only": ready,
         "all_in_budget_aed": cap, "provisional_purchase_ceiling_aed": estimate,
-        "buyer_registration_share_pct": 2, "includes_other_costs": False, "fee_source": fee_source,
+        "buyer_registration_share_pct": BUYER_DLD_FEE_PCT, "includes_other_costs": False, "fee_source": fee_source,
         "price_basis": "project median of recorded sales", "sales_window_months": RECENT_SALE_MONTHS,
         "matching_projects": match_count, "live_availability_checked": False,
         "qualifiers_not_checked": qualifiers,
@@ -1754,8 +1756,8 @@ def _all_in_budget_turn(question, memory=None, decision=None):
                                         "/".join(types or ()), "home" if not types else "") if piece)
     headline = f"I can’t confirm a **{unit}** in **{area[0]}** within **AED {cap:,} all-in**."
     coverage = (
-        f"If the published 2% buyer registration share applies, AED {estimate:,} is the purchase-price ceiling "
-        "before any other fees. Confirm the actual allocation and the itemized closing costs. "
+        f"If you pay the full {BUYER_DLD_FEE_PCT}% DLD registration fee, as buyers usually do, AED {estimate:,} is the "
+        "purchase-price ceiling before any other fees. Confirm the split in the sale contract and the itemized closing costs. "
         f"[DLD sale registration]({fee_source})"
     )
     if qualifiers:
@@ -1909,9 +1911,15 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
         if withheld:
             rows, total = screened, len(screened)
             constraint_note += "\n\nI left out records where the project description or handover date conflicted with your filters."
+    shown_fields = ("name", "developer_name", "community", "sub_community", "price", "price_kind", "last_sold_on",
+                    "bedroom_min", "bedroom_max", "status", "handover_time")
     record_evidence("project_search_scope", {
-        "filters": payload, "matches": total, "price_basis": "recorded sales",
+        "filters": payload, "matches": total,
+        "price_basis": f"price = median recorded sale price per project over the last {RECENT_SALE_MONTHS} months; "
+                       "last_sold_on = that project's latest recorded sale",
         "sales_window_months": RECENT_SALE_MONTHS, "live_availability_checked": False,
+        # The rows on screen, after ranking: the raw SQL sample is name-ordered and can miss them.
+        "shown_projects": [{k: row.get(k) for k in shown_fields if row.get(k) is not None} for row in rows[:15]],
     })
     if not rows:
         where = place or "Dubai"
@@ -2336,6 +2344,60 @@ def _verified_project_sales(question, project, conversation_memory):
     label = name + (f" in {community}" if community else "") + (f" ({_bed_label(beds[0])})" if beds else "")
     return _transaction_reply(question, _format_transactions([name], payload, label=label) + window_note(window),
                               payload.get("sales") or [], conversation_memory=conversation_memory)
+
+
+async def _knowledge_turn(question, conversation_memory, components=None):
+    """Feature, lifestyle and description questions across projects ("JVC projects with a padel court",
+    "which projects suit a family", "post-handover payment plans in JVT"): hybrid search over rag.chunks,
+    an answer grounded only in those passages, then the number check. None = let the old path answer."""
+    from app.answers.intent_route import extract_place
+    from app.answers.project_facts import has_unverified_numbers
+    from app.retrieval import knowledge_search as ks
+
+    if not ks.enabled() or not ks.is_knowledge_question(question):
+        return None
+    generate = _llm_generate_from(conversation_memory, components)
+    if generate is None:
+        return None
+    # Place from the question itself, or from a standalone rewrite of a follow-up ("which suits a family" after a
+    # JVC list); never from leftover dialogue state, which is how stale answers repeat.
+    standalone = question
+    place = extract_place(question)
+    understood = getattr(conversation_memory, "last_understanding", None) or {}
+    if place is None and understood.get("task_relation") in {"continue", "switch", "review"}:
+        # Stage 1 already rewrote the follow-up; no second model call.
+        standalone = understood.get("standalone_question") or question
+        place = extract_place(standalone)
+    elif place is None and not understood and getattr(conversation_memory, "turns", None):
+        try:
+            standalone = await conversation_memory.rewrite_question(question) or question
+        except Exception:
+            standalone = question
+        place = extract_place(standalone)
+    rows = await asyncio.to_thread(ks.search, standalone, place=place, limit=8)
+    if not rows and place:
+        rows = await asyncio.to_thread(ks.search, question, limit=8)
+    if not rows:
+        return None
+    passages = ks.format_passages(rows)
+    # The answer check verifies claims against this receipt; its source must match advice_kind.
+    record_evidence("knowledge", {"question_used": standalone, "place_filter": place, "passages": [
+        {"n": i, "project": r["project_name"], "area": r["master"] or r["area"], "type": r["chunk_type"], "text": r["text"]}
+        for i, r in enumerate(rows, 1)]})
+    try:
+        answer = (await generate(ks.KNOWLEDGE_PROMPT.format(passages=passages, question=standalone.strip())) or "").strip()
+    except Exception as exc:
+        logging.getLogger("acot.knowledge").warning("Knowledge answer failed (%s)", type(exc).__name__)
+        return None
+    if not answer or has_unverified_numbers(answer, passages, question):
+        logging.getLogger("acot.knowledge").warning("Knowledge answer rejected: unverified numbers")
+        return None
+    web = any(r["source"] == "web" for r in rows)
+    answer += "\n\n_Source: project records on file" + (" and developer websites" if web else "") + "._"
+    turn = _fast_answer(question, answer, question_type="search")
+    turn["documents"] = ks.as_documents(rows)
+    turn["advice_kind"] = "knowledge"
+    return turn
 
 
 async def _named_project_turn(question, conversation_memory, components=None):
@@ -7600,6 +7662,12 @@ async def _route_market_turn(question, components, timing_ms, ask_started, *, de
                          conversation_memory=conversation_memory)
             return named
 
+    knowledge = await _knowledge_turn(question, conversation_memory, components)
+    if knowledge is not None:
+        knowledge.update(timing_ms=timing_ms, ask_started=ask_started, rag_chain=rag_chain,
+                         conversation_memory=conversation_memory)
+        return knowledge
+
     # Explicit references to displayed properties retain their transaction action.
     if (_TRANSACTION.search(question) and _TX_DEIXIS.search(question)
             and await asyncio.to_thread(_transaction_subject, question, conversation_memory)):
@@ -8361,7 +8429,12 @@ async def _scoped_project_market_comparison(question, memory, decision, *, pendi
     from app.answers.turn_resolve import market_today
     from app.retrieval.propai_catalog import exact_project_candidates, latest_sales, project_lease_comparison
 
-    decision = normalize_scope_slots(decision, project_comparison=True)
+    try:
+        decision = normalize_scope_slots(decision, project_comparison=True)
+    except ValueError:
+        # A planner filter this path can't read (e.g. "equal price" as a budget): let the other comparison
+        # handlers answer instead of failing the whole turn with "couldn't load the evidence".
+        return None
     action = decision.get("requested_action")
     metric = decision.get("requested_metric") or ""
     measures = set(decision.get("requested_metrics") or ()) | {metric}
@@ -8817,6 +8890,10 @@ async def _execute_plan_action(question, components, decision, *, input_question
         projects = _referenced_project_rows(memory, decision, raw_request)
         if not projects:
             project = decision.get("project")
+            # "Which project suits a family (in Arjan)?" with no cards to point at: search the project knowledge
+            # store before asking the buyer to pick cards that were never shown.
+            if not project and (knowledge := await _knowledge_turn(raw_request, memory, components)) is not None:
+                return knowledge
             message = (f"I couldn’t match **{project}** to a verified option in this shortlist. Which project card should I evaluate?"
                        if project else "Which displayed projects should I evaluate? I couldn’t identify the requested selection.")
             turn = _fast_answer(question, message)
@@ -9904,6 +9981,38 @@ async def _buyer_context_turn(question, memory, plan):
     return turn
 
 
+_UNDERSTANDING_LOG = logging.getLogger("acot.understanding")
+
+
+def _understanding_v2() -> bool:
+    return os.getenv("ACOT_UNDERSTANDING_V2", "0").lower() in {"1", "true", "yes"}
+
+
+def _record_understanding(question, plan, memory):
+    """Stage 1 (Understand): keep the planner's reading of this turn where later stages can use it, and trace it."""
+    plan = plan or {}
+    understanding = {
+        "standalone_question": (plan.get("standalone_question") or "").strip() or question,
+        "task_relation": plan.get("task_relation"),
+        "requested_action": plan.get("requested_action"),
+        "information_source": plan.get("information_source"),
+    }
+    if memory is not None:
+        memory.last_understanding = understanding
+    _UNDERSTANDING_LOG.info("understanding %s", json.dumps({"question": question[:200], **understanding}, ensure_ascii=False))
+    return understanding
+
+
+def _forget_previous_task(memory):
+    """A new, self-contained question must not inherit the last search, list or follow-up slots.
+    The buyer's saved brief is separate and stays."""
+    if memory is None or not hasattr(memory, "set_dialogue_state"):
+        return
+    memory.set_dialogue_state({"action": "general"})
+    memory.active_candidates = []
+    memory.project_browse = None
+
+
 async def _prepare_acot_turn_inner(
     question,
     components,
@@ -9916,6 +10025,11 @@ async def _prepare_acot_turn_inner(
     Conversation memory is not updated here. The caller updates it only
     after the full answer exists.
     """
+    if components.get("conversation_memory") is not None:
+        components["conversation_memory"].last_understanding = None
+    from app.answers.regulations import record_facts
+
+    record_facts(original_question or question)  # fee, law and visa facts, as evidence for whichever handler answers
 
     hybrid_retriever = components["hybrid_retriever"]
     context_builder = components["context_builder"]
@@ -10147,6 +10261,8 @@ async def _prepare_acot_turn_inner(
         turn.update(action_status="clarification", advice_kind="semantic_clarification", execution_contract="invalid_plan",
                     timing_ms=timing_ms, ask_started=ask_started, rag_chain=rag_chain, conversation_memory=conversation_memory)
         return turn
+    if plan:
+        _record_understanding(source_question, plan, conversation_memory)
     actions = requested_actions(source_question, plan)
     if dependency_plan:
         if len(actions) < 2:
@@ -10226,6 +10342,11 @@ async def _prepare_acot_turn_inner(
             return planned
 
     coverage_context["execution_path"] = "legacy_fallback"
+    if (_understanding_v2() and plan and plan.get("task_relation") == "new"
+            and plan.get("information_source") in {"market", "none", None}):
+        # The regex follow-up handlers below re-run the last search for anything that looks like a follow-up;
+        # the planner has read the whole conversation and says this one is new.
+        _forget_previous_task(conversation_memory)
     community_developer = _community_developer_turn(question)
     if community_developer is not None:
         community_developer.update(
@@ -10476,7 +10597,9 @@ async def _prepare_acot_turn_inner(
                 elif decision.get("requested_metric") == "commute_time":
                     from app.answers.advice_turn import commute_verification
 
-                    answer_text = commute_verification(routing_question, decision.get("timing"))
+                    understood = getattr(conversation_memory, "last_understanding", None) or {}
+                    answer_text = commute_verification(
+                        f"{routing_question} {understood.get('standalone_question') or ''}", decision.get("timing"))
                     record_evidence("commute_verification", {"live_route_verified": False, "method": "peak-hour route overlap"})
                     kind = "commute_verification"
                 if kind != "commute_verification":
@@ -11214,7 +11337,47 @@ def _finalize_acot_turn(prepared, answer, answer_started, *, defer_freshness=Fal
     return response
 
 
+_ASKS_FOR_REPEAT = re.compile(r"\b(?:repeat|again|same (?:answer|thing|list|one)|say (?:that|it) again|restate)\b", re.I)
+
+
+def _repeats_previous_answer(question, prepared, memory) -> bool:
+    """True when a database answer copies the last reply although the user asked something new."""
+    from difflib import SequenceMatcher
+
+    turns = getattr(memory, "turns", None) or []
+    if not turns or not prepared.get("use_fast") or prepared.get("repeat_answer"):
+        return False
+    previous = turns[-1]
+    asked = " ".join((question or "").casefold().split())
+    if asked == " ".join((previous.get("user_question") or "").casefold().split()) or _ASKS_FOR_REPEAT.search(asked):
+        return False
+    if len(asked.split()) <= 3:  # "jvc", "yes", "1 bedroom": a reply confirming scope may rightly give the same answer
+        return False
+    before, now = (previous.get("answer") or "")[:1500], (prepared.get("fast_answer") or "")[:1500]
+    # ponytail: 0.85 text similarity; staging chats show real repeats at 0.99-1.0.
+    return bool(before and now) and SequenceMatcher(None, before, now).ratio() > 0.85
+
+
 async def _prepare_chat_turn(question, components, language, *, repair_decision=None):
+    """Prepare a turn; if it only repeats the last reply to a new question, retry once without stale follow-up state."""
+    from copy import deepcopy
+
+    memory = components.get("conversation_memory")
+    snapshot = None
+    if memory is not None and getattr(memory, "turns", None):
+        snapshot = deepcopy({key: value for key, value in vars(memory).items() if key != "llm_client"})
+    prepared = await _prepare_chat_turn_once(question, components, language, repair_decision=repair_decision)
+    if snapshot is None or not _repeats_previous_answer(question, prepared, memory):
+        return prepared
+    logging.getLogger("acot.repeat").warning("Repeated answer to a new question; retrying without follow-up state")
+    vars(memory).update(snapshot)
+    memory.set_dialogue_state({"action": "general"})
+    memory.active_candidates = []
+    memory.project_browse = None
+    return await _prepare_chat_turn_once(question, components, language, repair_decision=repair_decision)
+
+
+async def _prepare_chat_turn_once(question, components, language, *, repair_decision=None):
     from app.answers.chat_language import simple_search_question, uses_hindi, validated_english_question
     from app.answers.turn_resolve import resolve_contextual_turn
 
@@ -11388,6 +11551,30 @@ async def _review_and_repair(question, components, memory, language, *, streamin
 
 
 async def _grade_and_correct(question, components, original_context, prepared, answer, working, language, *, streaming):
+    """Grade, repair once, and when the judge still is not satisfied keep an evidence-backed answer with a caveat
+    (validation.keep_with_caveat) instead of a dead-end "I couldn't verify" reply."""
+    from app.answers import response_validation as validation
+
+    trail = {}
+    result = await _grade_and_correct_once(question, components, original_context, prepared, answer, working, language,
+                                           streaming=streaming, trail=trail)
+    status = result[3]
+    if result[1] is not None or status.get("verdict") in validation.ACCEPTED:
+        return result
+    candidates = []
+    if "repaired" in trail:
+        candidates.append((trail.get("second"), *trail["repaired"]))
+    else:  # a repair means the judge already discarded the first attempt
+        candidates.append((trail.get("first"), prepared, answer, working))
+    for review, kept_prepared, kept_answer, kept_working in candidates:
+        if validation.keep_with_caveat(review, kept_prepared, kept_answer, question):
+            logging.getLogger("acot.validation").info("answer_kept_with_caveat stage=%s", (review or {}).get("stage"))
+            return kept_prepared, kept_answer + validation.KEEP_CAVEAT, kept_working, {**status, "verdict": "KEPT_WITH_CAVEAT"}
+    return result
+
+
+async def _grade_and_correct_once(question, components, original_context, prepared, answer, working, language, *,
+                                  streaming, trail):
     from app.answers import response_validation as validation
     from app.answers.turn_resolve import resolve_contextual_turn
 
@@ -11397,6 +11584,7 @@ async def _grade_and_correct(question, components, original_context, prepared, a
     structured = validation.judge_generator(getattr(generate, "__self__", None))
     payload = validation.evaluation_payload(question, original_context, prepared, answer, language)
     first = await validation.review(payload, structured)
+    trail["first"] = first
     if first and first["verdict"] in validation.ACCEPTED:
         return prepared, answer, working, {"verdict": first["verdict"], "initial": first["verdict"]}
     verified = validation.verified_template_verdict(prepared, answer, payload, first)
@@ -11445,6 +11633,7 @@ async def _grade_and_correct(question, components, original_context, prepared, a
     answer = public_answer_text(answer or "")
     second = (await validation.review(validation.evaluation_payload(question, original_context, prepared, answer, language), structured)
               if answer and len(answer) <= validation.MAX_CANDIDATE else None)
+    trail.update(second=second, repaired=(prepared, answer, working))
     status = {"verdict": second["verdict"] if second else "UNAVAILABLE", "initial": first["verdict"],
               "stage": stage, "repair_attempted": True}
     if status["verdict"] not in validation.ACCEPTED and not prepared.get("search_edit_note"):

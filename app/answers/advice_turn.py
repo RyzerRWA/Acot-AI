@@ -266,9 +266,10 @@ async def advice_answer(question: str, conversation_memory, llm_generate, *, cal
                      "repeated. Verify that the total, component amounts and concluding comparison agree. "
                      "Round money to whole AED and percentages to two decimals:\n" + block + "\n\n")
     from app.answers.public_language import PUBLIC_ANSWER_STYLE
+    from app.answers.regulations import facts_block, relevant_facts
 
     prompt = PUBLIC_ANSWER_STYLE + "\n\n" + _PROMPT.format(
-        history=history, question=question.strip(), today=today, calcs=calcs,
+        history=history, question=question.strip(), today=today, calcs=facts_block(relevant_facts(question)) + calcs,
     )
     if calculation:
         prompt += ("\nMake the opening conclusion agree with the calculation below it. When comparing an "
@@ -588,9 +589,24 @@ def rental_before_handover(handover_year: int | None = None) -> str:
     )
 
 
+_NO_CAR = re.compile(r"\b(?:no|without(?: a)?|lose|losing|lost|don'?t have(?: a)?|do not have(?: a)?)\s+(?:a\s+|any\s+)?(?:car|vehicle|driving)\b"
+                     r"|\bcar[- ]free\b|\b(?:can(?:no|')t|cannot|won'?t) drive\b", re.I)
+
+
 def commute_verification(question: str, timing: str | None) -> str:
     stated_limit = (f" Use your stated limit of **{timing.strip()}**."
                     if timing and len(timing) <= 50 and timing.casefold() in question.casefold() else "")
+    if _NO_CAR.search(question):
+        return (
+            "Without a car, a building only qualifies if every regular trip works **door to door by walking, metro, bus or "
+            "confirmed school transport**. I can’t verify live routes or journey times from the information available."
+            + stated_limit + "\n\n"
+            "- For each candidate building, map the walk to the nearest metro or bus stop and the full public-transport "
+            "journey to each destination (school and work) at the actual travel times.\n"
+            "- For school, confirm in writing that the school bus serves the exact building, and check its pick-up time.\n"
+            "- Check the walking routes themselves: shade, crossings and distance in summer heat.\n"
+            "- Drop a building if either journey fails without a car, even if it is cheaper."
+        )
     return (
         "I can’t verify a neighbourhood that meets both rush-hour drives from the information available. "
         "Start with residential addresses in the overlap of the two peak-hour drive-time maps, if there is one."

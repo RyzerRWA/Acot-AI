@@ -196,7 +196,7 @@ def test_all_in_empty_search_saves_requirements_for_a_location_edit(monkeypatch)
         memory, {"route": "all_in_search", "place": "Dubai South", "ready": True, "beds": 1,
                  "qualifiers": ["private garden", "unsupported invention"]},
     )
-    assert "500,000" in first["fast_answer"]
+    assert "490,384" in first["fast_answer"]  # AED 510k all-in less a 4% DLD fee
     assert memory.get_dialogue_state()["action"] == "affordability"
     second = run._execute_contextual_market(
         "Try Motor City instead.", memory,
@@ -239,7 +239,7 @@ def test_empty_price_screen_exposes_scope_without_verifying_unit_features(monkey
         )
     scope = next(row["data"] for row in evidence if row["source"] == "all_in_price_screen")
     assert scope["matching_projects"] == 0 and scope["lookup_completed"]
-    assert scope["ready_only"] and scope["provisional_purchase_ceiling_aed"] == 500_000
+    assert scope["ready_only"] and scope["provisional_purchase_ceiling_aed"] == 490_384
     assert scope["qualifiers_not_checked"] == ["terrace"] and not scope["live_availability_checked"]
     assert "Change the location first" in result["fast_answer"]
 
@@ -339,7 +339,7 @@ def test_semantic_fee_constraint_applies_when_fees_use_unfamiliar_wording(monkey
         {"route": "all_in_search", "place": "City Walk", "ready": True, "beds": 1,
          "qualifiers": ["balcony"], "constraints": [{"field": "all_in", "value": "true", "operation": "set"}]},
     )
-    assert "AED 600,000" in result["fast_answer"] and "balcony" in result["fast_answer"]
+    assert "AED 588,461" in result["fast_answer"]  # AED 612k all-in less a 4% DLD fee and "balcony" in result["fast_answer"]
 
 
 def test_edit_explains_retained_status_even_after_unverified_previous_search(monkeypatch):

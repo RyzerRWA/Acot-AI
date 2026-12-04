@@ -319,6 +319,47 @@ def _amortization(question, prior_question):
     return result + " This assumes a constant interest rate and excludes other fees."
 
 
+_LOAN_WORD = re.compile(r"\b(?:loan|mortgage|borrow\w*|financ\w*|amortiz\w*|reducing balance|total interest)\b", re.I)
+# "AED 1.2m" / "AED 950,000", or a bare "1m loan".
+_LOAN_AMOUNT = re.compile(r"\bAED\s*(\d[\d,]*(?:\.\d+)?)(?:\s*(million|thousand|m|k)\b)?|\b(\d[\d,]*(?:\.\d+)?)\s*(million|m)\b", re.I)
+_TERM = re.compile(r"\b(\d{1,2})\s+years?\b", re.I)
+_RATE_CHANGE = re.compile(r"\bfrom\s+" + _PERCENT + r"\s+to\s+" + _PERCENT, re.I)
+
+
+def _loan_payment(question):
+    """Monthly payment, total interest or a rate-reset increase on a reducing-balance loan, all in code.
+    Payments are shown to the fils and the increase is taken from the shown payments, so the displayed figures
+    subtract exactly."""
+    if (not _LOAN_WORD.search(question) or not re.search(r"\bmonthly\b|\bper month\b", question, re.I)
+            or re.search(r"interest[- ]only", question, re.I)):
+        return None
+    amount, term = _LOAN_AMOUNT.search(question), _TERM.findall(question)
+    change = _RATE_CHANGE.search(question)
+    rates = [float(change[1]), float(change[2])] if change else [float(r) for r in re.findall(_PERCENT, question)]
+    if not amount or len(set(term)) != 1 or not 1 <= len(rates) <= 2 or (len(rates) == 2 and not change):
+        return None
+    principal = _amount(amount, 1) if amount[1] else _amount(amount, 3)
+    years = int(term[0])
+    if not (0 < years <= 50 and principal > 0 and all(0 <= r <= 100 for r in rates)):
+        return None
+    shown = [round(pmt(r / 1200, years * 12, float(principal)), 2) for r in rates]
+    term_text = f"{years} years" + (" remaining" if re.search(r"\bremaining\b", question, re.I) else "")
+    if len(rates) == 1:
+        interest = shown[0] * years * 12 - float(principal)
+        result = (f"A **{_aed(principal)}** loan at **{rates[0]:g}%** over **{term_text}** (monthly reducing balance) has a "
+                  f"monthly payment of **AED {shown[0]:,.2f}**.")
+        if re.search(r"\btotal\s+interest\b|\binterest\s+(?:paid|cost)\b", question, re.I):
+            result += (f" Over {years * 12} payments you pay **AED {shown[0] * years * 12:,.2f}** in total, of which "
+                       f"**AED {interest:,.2f}** is interest.")
+    else:
+        increase = round(shown[1] - shown[0], 2)
+        result = (f"On **{_aed(principal)}** over **{term_text}** (monthly reducing balance), the monthly payment is "
+                  f"**AED {shown[0]:,.2f}** at {rates[0]:g}% and **AED {shown[1]:,.2f}** at {rates[1]:g}%: "
+                  f"**AED {abs(increase):,.2f} {'more' if increase >= 0 else 'less'} per month** "
+                  f"(AED {shown[1]:,.2f} − AED {shown[0]:,.2f}).")
+    return result + " This assumes the stated rate stays fixed for the whole term and excludes fees and insurance."
+
+
 def _ready_vs_offplan(question):
     ready = re.search(
         r"\bready\s+([^,?.]+?)\s+costs\s+" + _MONEY + r"\s*,\s*rent\s+" + _MONEY
@@ -671,7 +712,7 @@ def verified_finance_answer(question, memory):
     prior = recent_questions[0] if recent_questions else ""
     return (
         _check_stated_noi_yield(question) or _return_scenario(question, prior, memory) or _nominal_scenario(question)
-        or _amortization(question, prior) or _purchase_cash(question, recent_questions) or _ready_vs_offplan(question)
+        or _amortization(question, prior) or _loan_payment(question) or _purchase_cash(question, recent_questions) or _ready_vs_offplan(question)
         or _delay_cash(question, prior) or _portfolio_yield(question, prior) or _area_price_check(question, prior)
         or visa_cash_check(question)
     )

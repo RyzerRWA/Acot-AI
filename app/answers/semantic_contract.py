@@ -51,6 +51,10 @@ def _norm(value):
     return ' '.join(unicodedata.normalize('NFKC', str(value or '')).casefold().split())
 
 
+def _words(value):
+    return ' '.join(re.sub(r"[^\w\s]", " ", _norm(value)).split())
+
+
 def plan_contract_issues(question, decision, allowed_actions, allowed_routes):
     """Reject malformed action lists as a whole instead of dropping parts.
 
@@ -110,7 +114,8 @@ def plan_contract_issues(question, decision, allowed_actions, allowed_routes):
                     issues.append('incompatible_action_dependency')
         if not isinstance(action, str) or action not in allowed_actions or action == 'clarify':
             issues.append('unsupported_subaction')
-        if not isinstance(quote, str) or not _norm(quote) or _norm(quote) not in text:
+        # Words in order, punctuation ignored: a quote that ends "accept?" where the user typed "accept," is grounded.
+        if not isinstance(quote, str) or not _words(quote) or f' {_words(quote)} ' not in f' {_words(question)} ':
             issues.append('ungrounded_subaction_quote')
         route = item.get('route')
         if not isinstance(route, str) or route not in allowed_routes:

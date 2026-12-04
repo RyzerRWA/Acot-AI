@@ -375,9 +375,10 @@ def guidance(state, *, candidates=(), resolve=None, browse=None, candidate_reque
     cap,beds=val('budget_aed'),val('bedrooms')
     basis=norm(val('budget_basis'))
     all_in=bool(re.search(r'all[- ]?in|\bincluding\b|\binclusive\b',basis)) and not bool(re.search(r'\b(?:excluding|without|not including)\b',basis))
-    price_cap=cap*100//102 if cap and all_in else cap
+    from app.answers.regulations import BUYER_DLD_FEE_PCT
+    price_cap=cap*100//(100+BUYER_DLD_FEE_PCT) if cap and all_in else cap
     if cap and all_in:
-        lines.append(f'- Conditional purchase-price ceiling: AED {price_cap:,} if the buyer pays a 2% registration share, before other fees. Confirm all costs; this is not an all-in approval.')
+        lines.append(f'- Conditional purchase-price ceiling: AED {price_cap:,} if you pay the full {BUYER_DLD_FEE_PCT}% DLD registration fee, as buyers usually do, before other fees. Confirm all costs; this is not an all-in approval.')
     elif cap: lines.append(f'- Keep the stated AED {cap:,} cap; confirm whether it covers closing costs.')
     if val('possession_deadline') or val('readiness'):
         lines.append('- Check completed homes and obtain dated evidence of vacant possession and transfer timing. A historical sale is not an available home.')
