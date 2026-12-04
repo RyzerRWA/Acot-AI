@@ -405,6 +405,9 @@ Do not write a repaired answer or an alternate question. Return only the request
 
 async def review(payload, generate_structured):
     """Return a structured grade, or None when the judge is unavailable or malformed."""
+    from app.core.progress import report
+
+    report("checking", "Checking every figure against the records")
     if generate_structured is None:
         return None
     try:
@@ -525,7 +528,7 @@ KEEP_CAVEAT = ("\n\n_Note: this answer is drawn from the records on file, but pa
                "fully confirmed. Ask me to narrow it down if you need a confirmed figure._")
 
 
-_ALREADY_LIMITATION = re.compile(r"\s*I (?:couldn|could not|can(?:no|')t)", re.I)
+_ALREADY_LIMITATION = re.compile(r"\s*I (?:couldn|could not|can(?:no|['’])t)|\s*I can [^.]{0,80}\bbut not\b", re.I)
 
 
 def keep_with_caveat(review, prepared, answer, question) -> bool:
