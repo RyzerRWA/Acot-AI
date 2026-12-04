@@ -126,13 +126,64 @@ def test_budget_fit_beats_a_much_cheaper_project():
         {"name": "Near Budget", "price": 1_720_000, "bedroom_min": 3, "bedroom_max": 3, "sales_count": 14, "status": "Ready"},
         {"name": "Over Budget", "price": 2_600_000, "bedroom_min": 3, "bedroom_max": 3, "sales_count": 20, "status": "On Sale"},
     ]
+    for project in projects:
+        project["price_kind"] = "recent_sale"
     result = rank_projects(projects, wanted_beds=3, budget_aed=1_800_000, attach_sales=False)
     assert result["winner"]["name"] == "Near Budget"
-    text = format_footer(result)
+    text = format_footer(result, budget_aed=1_800_000)
     assert "1,720,000" in text
     # The cheap project may appear only as the contrast, never as the pick.
     assert "Recommend:** Near Budget" in text
-    assert "Closer budget fit at AED 1,720,000 vs Cheap Tower" in text
+    assert "AED 1,720,000 is closer to the AED 1,800,000 budget" in text
+    assert "Cheap Tower: Lower price (AED 430,000 vs AED 1,720,000)" in text
+
+
+def test_recommendation_explanation_checks_values_and_separates_tradeoffs():
+    from app.answers.recommend import features
+
+    winner = features({"name": "Courtyard", "price": 2_142_000, "price_kind": "recent_sale",
+                       "size_sqft": 507, "sales_count": 25, "rent_count": 43})
+    alternative = features({"name": "Park View", "price": 2_346_000, "price_kind": "recent_sale",
+                            "size_sqft": 713, "sales_count": 28, "rent_count": 43})
+    factors = ["more space", "lower price", "more recent sales activity", "active rental market"]
+    text = format_footer({"winner": winner, "ranked": [winner, alternative], "why": factors, "can_rank": True})
+    reasons, tradeoffs = text.split("**Trade-offs:**")
+    assert "**Price:** Lower price (AED 2,142,000) than Park View (AED 2,346,000)" in reasons
+    assert "Larger" not in reasons and "Higher recorded sales activity" not in reasons
+    assert "Park View: Larger recorded size (713 sqft vs 507 sqft)" in tradeoffs
+    assert "Park View: Higher recorded sales activity (28 sales vs 25 sales)" in tradeoffs
+    assert "rental contracts" not in text.lower()
+
+
+def test_recommendation_explanation_skips_missing_or_incompatible_metrics():
+    from app.answers.recommend import features
+
+    winner = features({"name": "Courtyard", "price": 1_000_000, "price_kind": "recent_sale", "size_sqft": 850,
+                       "sales_count": 25, "sales_window": "12 months", "rent_count": 20})
+    alternative = features({"name": "Park View", "price": 85_000, "price_kind": "yearly rent", "size_sqft": 100,
+                            "size_unit": "sqm", "sales_count": 28, "sales_window": "24 months"})
+    factors = ["lower price", "more space", "more recent sales activity", "active rental market"]
+    text = format_footer({"winner": winner, "ranked": [winner, alternative], "why": factors, "can_rank": True})
+    assert text == "**Acot Recommend:** Courtyard"
+
+
+def test_recommendation_reports_rental_counts_in_the_correct_direction():
+    from app.answers.recommend import features
+
+    winner = features({"name": "Courtyard", "rent_count": 25})
+    alternative = features({"name": "Park View", "rent_count": 28})
+    factors = ["active rental market"]
+    result = {"winner": winner, "ranked": [winner, alternative], "why": factors}
+    assert "Park View: More recorded rental contracts (28 contracts vs 25 contracts)" in format_footer(result)
+    result.update(winner=alternative)
+    assert "More recorded rental contracts (28 contracts) than Courtyard (25 contracts)" in format_footer(result)
+
+
+def test_single_eligible_recommendation_explains_the_comparison_limit():
+    ranking = rank_projects([{"name": "Courtyard", "sales_count": 25}], attach_sales=False)
+    text = format_footer(ranking)
+    assert "The shortlist contains one option" in text
+    assert "strongest match" not in text
 
 
 def test_ready_stock_quotes_latest_sale_not_old_handover():
@@ -309,8 +360,8 @@ def test_wanted_beds_inside_min_max_counts_as_a_fit():
 
 def test_single_factor_says_limited_data_and_omits_score():
     projects = [
-        {"name": "A", "price": 1_000_000},
-        {"name": "B", "price": 2_000_000},
+        {"name": "A", "price": 1_000_000, "price_kind": "recent_sale"},
+        {"name": "B", "price": 2_000_000, "price_kind": "recent_sale"},
     ]
     # Exercise the single-factor ranking path; production recommend uses require_evidence=True.
     result = rank_projects(projects, attach_sales=False, require_evidence=False)
@@ -330,7 +381,7 @@ def test_afford_turn_caps_at_budget_and_lists_nearby(monkeypatch):
     from app.answers import intent_turns
 
     over = [{"name": "Marina Over", "price": 1_400_000, "bedroom_min": 1, "bedroom_max": 1}]
-    monkeypatch.setattr(intent_turns, "fetch_recommend_projects", lambda *args, **kwargs: ([], over))
+    monkeypatch.setattr(intent_turns, "_verified_recommendation_pool", lambda *args, **kwargs: [])
     monkeypatch.setattr(intent_turns, "fetch_bedroom_median", lambda *args, **kwargs: {"median": 1_400_000})
     monkeypatch.setattr(intent_turns, "fetch_areas_near_budget", lambda *args, **kwargs: [{"area": "JUMEIRAH VILLAGE CIRCLE"}])
     monkeypatch.setattr(intent_turns, "_search", lambda *args, **kwargs: ([], []))
@@ -376,7 +427,7 @@ def test_afford_turn_keeps_under_budget_sales_and_drops_weak_old_handover(monkey
             "price_kind": "recent_sale",
         },
     ]
-    monkeypatch.setattr(intent_turns, "fetch_recommend_projects", lambda *a, **k: (matches, []))
+    monkeypatch.setattr(intent_turns, "_verified_recommendation_pool", lambda *a, **k: matches)
     monkeypatch.setattr(intent_turns, "fetch_bedroom_median", lambda *a, **k: {"median": 3_093_457})
     monkeypatch.setattr(
         intent_turns,
@@ -426,7 +477,9 @@ def test_filtered_turn_ranks_a_wide_pool_then_shows_three(monkeypatch):
             "sales_count": 8 + index,
             "price_kind": "recent_sale",
         })
-    monkeypatch.setattr(intent_turns, "fetch_recommend_projects", lambda *args, **kwargs: (pool, []))
+    for row in pool:
+        row["sale_evidence_scoped"] = True
+    monkeypatch.setattr(intent_turns, "_verified_recommendation_pool", lambda *args, **kwargs: pool)
     turn = intent_turns.recommend_data_turn(
         "I want a 3-bedroom in JVC for a family of 4 to buy around AED 1.8M."
     )
@@ -440,7 +493,7 @@ def test_filtered_turn_ranks_a_wide_pool_then_shows_three(monkeypatch):
     assert "3-bedroom" in answer
     assert "1,800,000" in answer
     assert "Jumeirah Village Circle" in answer
-    assert "not far cheaper" in answer.lower()
+    assert "within your budget" in answer.lower()
     assert "parents" in answer.lower()
     for name in names:
         assert name in answer
@@ -507,22 +560,18 @@ def test_filtered_asks_keep_explanation_and_never_sell_over_budget_as_match(monk
                 "price_kind": "recent_sale",
             },
         ]
-        monkeypatch.setattr(
-            intent_turns, "fetch_recommend_projects", lambda *a, **k: ([], over)
-        )
+        for row in over:
+            row["sale_evidence_scoped"] = True
+        monkeypatch.setattr(intent_turns, "_verified_recommendation_pool", lambda *a, **k: over)
         turn = intent_turns.recommend_data_turn(question)
         answer = turn["fast_answer"]
         cards = turn["structured_summary"]["projects"]
         assert place in answer, question
         assert f"{budget:,}" in answer, question
-        assert "looked for recorded" in answer.lower() or "you asked" in answer.lower(), question
+        assert "verify any projects with recent recorded sales" in answer.lower(), question
         assert "the options below are recorded" not in answer.lower(), question
-        assert "above" in answer.lower(), question
-        assert len(cards) <= 3, question
-        assert f"{place} Far Dump" not in [row["name"] for row in cards], question
-        for row in cards:
-            assert float(row["price"]) > budget, question
-            assert row["name"] in answer, question
+        assert not cards, question
+        assert all(row["name"] not in answer for row in over), question
 
         memory = type("M", (), {
             "last_user_question": question,
@@ -541,7 +590,7 @@ def test_filtered_asks_keep_explanation_and_never_sell_over_budget_as_match(monk
         assert "already showed" in more["fast_answer"].lower() or "requested budget" in more["fast_answer"].lower(), question
 
 
-def test_filtered_in_band_sales_keep_near_budget_explanation(monkeypatch):
+def test_filtered_in_budget_sales_keep_budget_explanation(monkeypatch):
     from app.answers import intent_turns
     from app.answers.intent_route import classify_intent
 
@@ -559,16 +608,17 @@ def test_filtered_in_band_sales_keep_near_budget_explanation(monkeypatch):
                 "sales_count": 10 + index,
                 "community": place,
                 "price_kind": "recent_sale",
+                "sale_evidence_scoped": True,
             }
             for index, ratio in enumerate((0.72, 0.85, 0.94, 0.98), start=1)
         ]
         monkeypatch.setattr(
-            intent_turns, "fetch_recommend_projects", lambda *a, **k: (matches, [])
+            intent_turns, "_verified_recommendation_pool", lambda *a, **k: matches
         )
         turn = intent_turns.recommend_data_turn(question)
         answer = turn["fast_answer"]
         cards = turn["structured_summary"]["projects"]
-        assert "sit near" in answer.lower() and "not far cheaper" in answer.lower(), question
+        assert "within your budget" in answer.lower(), question
         assert f"{budget:,}" in answer, question
         assert place in answer, question
         assert len(cards) == 3, question
@@ -827,7 +877,9 @@ def test_phase4_filtered_turn_passes_family_goal(monkeypatch):
             "name": "Family Court",
             "price": 1_750_000,
             "bedroom_min": 3,
-            "bedroom_max": 4,
+            "bedroom_max": 3,
+            "sale_evidence_scoped": True,
+            "price_kind": "recent_sale",
             "size_sqft": 1800,
             "status": "Ready",
             "sales_count": 4,
@@ -839,6 +891,8 @@ def test_phase4_filtered_turn_passes_family_goal(monkeypatch):
             "price": 1_100_000,
             "bedroom_min": 0,
             "bedroom_max": 1,
+            "sale_evidence_scoped": True,
+            "price_kind": "recent_sale",
             "size_sqft": 450,
             "status": "On Sale",
             "sales_count": 80,
@@ -854,8 +908,76 @@ def test_phase4_filtered_turn_passes_family_goal(monkeypatch):
     )
     assert turn is not None
     assert "**Acot Recommend:** Family Court" in turn["fast_answer"]
-    assert (
-        "Investor Tower" in turn["fast_answer"]
-        or "Also strong" in turn["fast_answer"]
-        or "Also worth reviewing" in turn["fast_answer"]
+    assert "Investor Tower" not in turn["fast_answer"]
+
+
+def test_mandatory_recommendation_filters_use_scoped_catalog_before_ranking(monkeypatch):
+    from app.answers import intent_turns
+    from app.retrieval import propai_catalog
+
+    common = {"price_kind": "recent_sale", "sale_evidence_scoped": True,
+              "bedroom_min": 2, "bedroom_max": 2, "sales_count": 6}
+    rows = [
+        {**common, "name": "Eligible", "key": "verified", "price": 1_350_000},
+        {**common, "name": "At strict threshold", "key": "threshold", "price": 1_500_000, "sales_count": 600},
+        {**common, "name": "Mixed bedroom median", "key": "mixed", "price": 800_000, "bedroom_max": 4},
+        {**common, "name": "Unverified cohort", "key": "unknown", "price": 600_000, "sale_evidence_scoped": False},
+    ]
+    calls = []
+    monkeypatch.setattr(propai_catalog, "exact_catalog_area", lambda place: ("Al Furjan", "master"))
+
+    def projects(filters, **kwargs):
+        calls.append((filters, kwargs))
+        return rows, len(rows)
+
+    monkeypatch.setattr(propai_catalog, "agent_projects", projects)
+    result = intent_turns.recommend_data_turn(
+        "Recommend ready 2-bedroom apartments in Al Furjan under AED 1.5m.",
+        route={"intent": "recommend", "kind": "filtered", "subject": "Al Furjan", "property_type": "apartment",
+               "bedrooms": 2, "ready_only": True, "budget_aed": 1_500_000},
     )
+    filters, options = calls[0]
+    assert filters["communities"] == ["Al Furjan"] and filters["catalog_place_level"] == "master"
+    assert filters["ready_only"] and filters["verify_apartment_type"] and filters["verify_recommendation_scope"]
+    assert filters["bedrooms"] == 2 and filters["max_price"] == 1_500_000 and filters["exclusive_max_price"]
+    assert options["limit"] >= 3
+    assert [row["key"] for row in result["structured_summary"]["projects"]] == ["verified"]
+    assert all(row["name"] not in result["fast_answer"] for row in rows[1:])
+
+
+def test_strict_catalog_requires_completed_status_and_exact_sale_cohort(monkeypatch):
+    from app.retrieval import propai_catalog as catalog
+
+    captured = []
+    monkeypatch.setattr(catalog, "fetch", lambda sql, params: captured.append((sql, params)) or [])
+    rows, total = catalog.agent_projects({
+        "communities": ["Al Furjan"], "catalog_place_level": "master", "bedrooms": 2,
+        "ready_only": True, "property_types": ["apartment"], "verify_apartment_type": True,
+        "max_price": 1_500_000, "exclusive_max_price": True, "verify_recommendation_scope": True,
+    })
+    sql, arguments = captured[0]
+    assert rows == [] and total == 0
+    assert "location_key_project" in sql and "upper(propai_projects.location_key)" in sql
+    assert "property_sub_type_en = 'Flat'" in sql and "bedrooms = %s" in sql
+    assert "status_group = 'Completed'" in sql and "development_status = 'Existing'" in sql
+    assert "end_date::date <= current_date" not in sql
+    assert arguments[:2] == (2, 1_500_000)
+
+
+def test_displayed_recommendation_rechecks_exact_ids_without_substituting(monkeypatch):
+    from app.answers import intent_turns
+
+    def verify(filters, *, limit, skip_names):
+        assert filters["catalog_keys"] == ["shown-b", "shown-a", "shown-c"]
+        assert filters["max_price"] == 900_000 and filters["bedrooms"] == 1
+        assert filters["ready_only"] and filters["property_type"] == "apartment"
+        assert filters["exclusive_max_price"] and limit == 3
+        return [{"id": key, "price": price} for key, price in
+                [("shown-a", 810_000), ("other", 700_000), ("shown-b", 850_000)]]
+
+    monkeypatch.setattr(intent_turns, "_verified_recommendation_pool", verify)
+    projects = [{"id": "shown-b"}, {"key": "shown-a"}, {"key": "shown-c"}]
+    state = {"action": "recommend", "beds": 1, "budget_aed": 900_000, "ready_only": True,
+             "search_property_type": "apartment", "search_budget_operator": "lt"}
+    selected = intent_turns.eligible_shown_projects("Which of these should I buy?", projects, state)
+    assert [row["id"] for row in selected] == ["shown-b", "shown-a"]

@@ -239,6 +239,8 @@ def test_roi_adds_price_growth_to_yield(monkeypatch):
     roi = run._area_market_turn("what is the ROI of jvc", {"place": "JVC", "kind": "roi"})["fast_answer"]
     yld = run._area_market_turn("rental yield in jvc", {"place": "JVC", "kind": "yield"})["fast_answer"]
     assert "**16.0% a year**" in roi
+    assert "6.7% gross yield plus (+9.3%) historical growth" in roi
+    assert "Actual ROI depends on the price paid" in roi
     assert "about **6.7%** a year" in yld
     assert roi != yld
 

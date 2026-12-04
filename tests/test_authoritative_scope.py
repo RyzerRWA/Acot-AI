@@ -38,6 +38,9 @@ def test_noi_complete_cost_basis():
     q='I bought for 1.3m, collected rent of 88k per year. Total annual owner expenses are 26k. Closing fees were 65k.'
     r=calc('typed_noi',q,[('purchase_price','1.3m',1300000),('annual_collected_rent','88k',88000),('annual_operating_costs','26k',26000),('acquisition_fees','65k',65000)])
     assert r.answer and all(v in r.answer for v in ('62,000','4.77%','4.54%'))
+    assert "AED 88,000.00 collected rent − AED 26,000.00 annual operating costs" in r.answer
+    assert "AED 62,000.00 ÷ AED 1,300,000.00" in r.answer
+    assert "**What it means:**" in r.answer and "before borrowing costs" in r.answer
 
 
 @pytest.mark.parametrize('question,operands',[

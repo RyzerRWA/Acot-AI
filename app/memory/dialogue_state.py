@@ -66,6 +66,8 @@ def empty_dialogue_state() -> dict[str, Any]:
         "search_preferences": {},
         "search_budget_operator": None,
         "search_property_type": None,
+        "search_developers": [],
+        "sale_order": None,
         "budget_aed": None,
         "strict_budget": False,
         "inventory": None,
@@ -84,6 +86,7 @@ def empty_dialogue_state() -> dict[str, Any]:
         "sales_scope": None,
         "sales_window": None,
         "sale_property_type": None,
+        "sale_project_key": None,
         "displayed_sales": None,
         "analysis_context": None,
         "source_question": None,
@@ -132,6 +135,10 @@ def normalize_dialogue_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     base["beds"] = _clean_int(raw.get("beds"))
     if raw.get("sale_property_type") in {"apartment", "villa", "townhouse"}:
         base["sale_property_type"] = raw["sale_property_type"]
+    if base["action"] in {"sales_list", "sales_count", "sales_stat"}:
+        base["sale_project_key"] = _clean_text(raw.get("sale_project_key"))
+        if raw.get("sale_order") in {"newest", "price_asc", "price_desc"}:
+            base["sale_order"] = raw["sale_order"]
     if isinstance(raw.get("displayed_sales"), dict):
         base["displayed_sales"] = dict(raw["displayed_sales"])
     if base["action"] == "area_comparison" and isinstance(raw.get("analysis_context"), dict):
@@ -144,11 +151,14 @@ def normalize_dialogue_state(raw: dict[str, Any] | None) -> dict[str, Any]:
         base["search_preferences"] = {key: value for key, value in preferences.items()
                                       if key in {"budget_aed", "ready", "property_type", "developer"}
                                       and isinstance(value, str) and 0 < len(value) <= 120}
-    if base["action"] == "search":
+    if base["action"] in {"search", "recommend"}:
         if raw.get("search_budget_operator") in {"lt", "lte"}:
             base["search_budget_operator"] = raw["search_budget_operator"]
         if raw.get("search_property_type") in {"apartment", "villa", "townhouse"}:
             base["search_property_type"] = raw["search_property_type"]
+        developers = raw.get("search_developers")
+        if isinstance(developers, list):
+            base["search_developers"] = [name for name in developers[:15] if isinstance(name, str) and name.strip()]
     base["budget_aed"] = _clean_int(raw.get("budget_aed"))
     base["strict_budget"] = bool(raw.get("strict_budget"))
     for key in ("inventory", "availability", "affordability", "cohort"):
@@ -164,7 +174,7 @@ def normalize_dialogue_state(raw: dict[str, Any] | None) -> dict[str, Any]:
             str(name).strip()
             for name in names
             if str(name or "").strip()
-        ][:40]
+        ][:200]
     base["offset"] = max(0, _clean_int(raw.get("offset")) or 0)
     limit = _clean_int(raw.get("limit"))
     if limit is not None:
@@ -223,6 +233,9 @@ def patch_dialogue_state(
         if key == "search_preferences":
             state[key] = dict(value) if isinstance(value, dict) else {}
             continue
+        if key == "search_developers":
+            state[key] = list(value) if isinstance(value, list) else []
+            continue
         if value is None and key not in {
             "ready_only", "prefer_cheaper", "exclude_names", "offset", "limit",
             "last_result", "focus", "sales_scope", "sales_window", "inventory", "availability", "affordability", "cohort",
@@ -253,7 +266,7 @@ def patch_dialogue_state(
                     str(name).strip()
                     for name in value
                     if str(name or "").strip()
-                ][:40]
+                ][:200]
             continue
         if key == "analysis_context":
             state[key] = deepcopy(value) if isinstance(value, dict) else None

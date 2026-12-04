@@ -83,13 +83,18 @@ def result_metadata(result):
         return {"returned": result is not None}
     fields = ("route", "metric", "requested_metric", "scope", "question_type", "advice_kind", "action",
               "requested_action", "subject", "information_source", "task_relation", "stage", "verdict", "home_type",
-              "months", "record_limit", "calculation")
+              "months", "record_limit", "calculation", "attribute")
     metadata = {key: result[key] for key in fields if isinstance(result.get(key), (str, int))}
     if result.get("actions"):
         metadata["actions"] = json.dumps([{key: item[key] for key in fields if item.get(key) is not None}
                                           for item in result["actions"]])
     if result.get("constraints"):
         metadata["constraint_fields"] = ",".join(item["field"] for item in result["constraints"])
+        metadata["constraint_operations"] = ",".join(
+            f"{item['field']}:{item.get('operation')}" for item in result["constraints"]
+        )
+    if result.get("entities"):
+        metadata["entity_roles"] = ",".join(f"{item.get('kind')}:{item.get('role')}" for item in result["entities"])
     if chart := (result.get("structured_summary") or {}).get("chart"):
         metadata["chart_values"] = json.dumps([bar["value"] for bar in chart["bars"]])
     return metadata

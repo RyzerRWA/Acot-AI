@@ -11,10 +11,48 @@ import unicodedata
 
 
 CALCULATIONS = ('typed_gross_yield', 'typed_noi', 'typed_unit_price', 'typed_compound_growth')
+SUBJECT_TYPES = ('shown_projects', 'named_project', 'area', 'unspecified')
+
+
+def normalize_subject(decision):
+    """Recover a displaced category only from an independently typed target."""
+    subject = decision.get('subject')
+    entities = decision.get('entities')
+    if not isinstance(entities, (list, tuple)):
+        entities = ()
+    claims = {(entity.get('kind'), _norm(entity.get('name'))) for entity in entities
+              if isinstance(entity, dict) and entity.get('kind') in ('project', 'area', 'developer', 'property_type')
+              and entity.get('role') in ('target', 'reference', 'replace')}
+    if subject in (None, 'unspecified', 'area') and decision.get('requested_action') == 'project_detail':
+        project = _norm(decision.get('project'))
+        targets = [(entity.get('kind'), _norm(entity.get('name'))) for entity in entities
+                   if isinstance(entity, dict) and entity.get('role') in ('target', 'replace')]
+        if project and targets == [('project', project)]:
+            return {**decision, 'subject': 'named_project'}
+    if subject is None or subject in SUBJECT_TYPES or not isinstance(subject, str):
+        return decision
+    label = _norm(subject)
+    # A display label is never a catalog key. The executor must still resolve the name.
+    for kind, field, category in (('project', 'project', 'named_project'), ('area', 'place', 'area')):
+        if label and label == _norm(decision.get(field)) and (kind, label) in claims:
+            if not any(name == label and other_kind != kind for other_kind, name in claims):
+                return {**decision, 'subject': category}
+    return decision
+
+
+def _invalid_metric_ids(decision):
+    from app.answers.plan_scope import PROJECT_RECORD_METRICS
+
+    values = decision.get('requested_metrics')
+    return values is not None and (not isinstance(values, list) or any(value not in PROJECT_RECORD_METRICS for value in values))
 
 
 def _norm(value):
     return ' '.join(unicodedata.normalize('NFKC', str(value or '')).casefold().split())
+
+
+def _words(value):
+    return ' '.join(re.sub(r"[^\w\s]", " ", _norm(value)).split())
 
 
 def plan_contract_issues(question, decision, allowed_actions, allowed_routes):
@@ -25,6 +63,8 @@ def plan_contract_issues(question, decision, allowed_actions, allowed_routes):
     """
     if not isinstance(decision, dict):
         return ()
+    subject = normalize_subject(decision).get('subject')
+    invalid_subject = subject is not None and subject not in SUBJECT_TYPES
     actions = decision.get('actions')
     # Explicit independent sentence boundaries are a strong completeness signal.
     # This is not a generic sentence splitter: explanatory sentences and dependent
@@ -34,24 +74,48 @@ def plan_contract_issues(question, decision, allowed_actions, allowed_routes):
     independent = len(sections) > 1
     if actions is None or actions == []:
         issues = ['typed_metric_mismatch'] if typed_metric_mismatch(decision) else []
+        if invalid_subject:
+            issues.append('invalid_subject_type')
+        if _invalid_metric_ids(decision):
+            issues.append('invalid_metric_ids')
+        if (decision.get('requested_action') == 'developer_rank' and decision.get('subject') == 'shown_projects'
+                and not decision.get('requested_metric')):
+            issues.append('displayed_project_rank_without_metric')
         if independent:
             issues.append('missing_independent_actions')
         return tuple(issues)
     if not isinstance(actions, list):
         return ('invalid_action_list',)
     text = _norm(question)
-    issues = []
+    issues = ['invalid_subject_type'] if invalid_subject else []
+    if _invalid_metric_ids(decision):
+        issues.append('invalid_metric_ids')
     seen = {}
-    for item in actions:
+    for index, item in enumerate(actions, 1):
         if not isinstance(item, dict):
             issues.append('invalid_action_object')
             continue
         if typed_metric_mismatch(item):
             issues.append('typed_metric_mismatch')
+        subject = normalize_subject(item).get('subject')
+        if subject is not None and subject not in SUBJECT_TYPES:
+            issues.append('invalid_subject_type')
+        if _invalid_metric_ids(item):
+            issues.append('invalid_metric_ids')
         action, quote = item.get('requested_action'), item.get('quote')
+        dependency = item.get('depends_on')
+        if dependency is not None:
+            if type(dependency) is not int or not 1 <= dependency < index:
+                issues.append('invalid_action_dependency')
+            else:
+                source = actions[dependency - 1]
+                if (action != 'project_comparison' or subject != 'shown_projects'
+                        or not isinstance(source, dict) or source.get('requested_action') != 'search'):
+                    issues.append('incompatible_action_dependency')
         if not isinstance(action, str) or action not in allowed_actions or action == 'clarify':
             issues.append('unsupported_subaction')
-        if not isinstance(quote, str) or not _norm(quote) or _norm(quote) not in text:
+        # Words in order, punctuation ignored: a quote that ends "accept?" where the user typed "accept," is grounded.
+        if not isinstance(quote, str) or not _words(quote) or f' {_words(quote)} ' not in f' {_words(question)} ':
             issues.append('ungrounded_subaction_quote')
         route = item.get('route')
         if not isinstance(route, str) or route not in allowed_routes:
@@ -60,7 +124,7 @@ def plan_contract_issues(question, decision, allowed_actions, allowed_routes):
             key = (action, _norm(quote))
             # The existing action normalizer deduplicates action + quote.
             # Never allow that to silently erase different metrics or scopes.
-            signature = {k: item.get(k) for k in ('place','project','requested_metric','metric','beds','budget_aed','ready','home_type','months','month','year','record_limit','stat','constraints','entities','calculation','operands','information_source','task_relation','scope','evidence_sources','qualifiers','timing','attribute','include_typical','developer','subject')}
+            signature = {k: item.get(k) for k in ('place','project','requested_metric','requested_metrics','metric','beds','budget_aed','ready','home_type','months','month','year','record_limit','stat','sale_order','constraints','entities','calculation','operands','information_source','task_relation','scope','evidence_sources','qualifiers','timing','attribute','include_typical','developer','subject','depends_on')}
             if key in seen and seen[key] != signature:
                 issues.append('conflicting_duplicate_subactions')
             seen[key] = signature
@@ -80,6 +144,8 @@ _RATE = re.compile(_NUMBER + r'\s*(?:%|percent(?:age points)?\b)', re.I)
 _SIZE = re.compile(_NUMBER + r'\s*(?P<unit>sq\.?\s*ft|sq\.?\s*m|square\s+(?:feet|foot|met(?:er|re)s?)|sqft|sqm|ft²|m²)\b', re.I)
 _YEARS = re.compile(_NUMBER + r'\s*(?:years?|yrs?)\b', re.I)
 _WORD_YEARS = re.compile(r'\b(one|two|three|four|five|six|seven|eight|nine|ten)\s+years?\b', re.I)
+_CASH_INFLOW = re.compile(r'\b(?:collect(?:s|ed|ing)?|receiv(?:e|es|ed|ing)|earn(?:s|ed|ing)?|take(?:s)? in|bring(?:s|ing)? in)\s+(?:AED\s*)?\d', re.I)
+_OTHER_INFLOW = re.compile(r'\b(?:salary|wages|bonus|dividends?|interest|rebate|refund|subsidy|profit|after costs|after expenses|net income)\b', re.I)
 _ANNUAL = re.compile(r'\b(?:annual(?:ly)?|yearly|per year|a year|each year|every year|p\.a\.|saalana|salana|har saal|saal ka)\b', re.I)
 _MONTHLY = re.compile(r'\b(?:monthly|per month|a month|each month|every month|pcm|har mahine|mahine ka|mahina)\b', re.I)
 _ROLES = {
@@ -125,8 +191,14 @@ def _role_text(text):
     return text
 
 
+def _scenario_inputs(text):
+    return re.sub(r'^.*?\b(?:gross|net)(?:\s+annual|\s+rental)*\s+yield\b[^?]*?\b(?:on|given)\s+', '', text, count=1)
+
+
 def _parse(field, basis):
     basis = _role_text(basis)
+    if field in {'annual_rent', 'monthly_rent', 'annual_collected_rent'}:
+        basis = _scenario_inputs(basis)
     if not re.search(_ROLES[field], basis, re.I | re.S):
         return None
     if re.search(r'\b(?:USD|EUR|GBP|INR|dollars?|euros?|rupees?|pounds sterling)\b|[$€£₹]', basis, re.I):
@@ -185,6 +257,33 @@ _METRICS = {
 }
 
 
+def _net_yield_scenario(inputs, clauses):
+    """Ground a single supplied rent, operating-cost total and purchase price."""
+    if re.search(r'\b(?:excluding|except|some|one of|part of|plus|such as|e\.g\.|including only)\b', inputs, re.I):
+        return None
+    price = None
+    cost_clauses = list(clauses)
+    if trailing := re.search(r'\bat\s+((?:AED\s*)?' + _MONEY.pattern + r')\s*$', inputs, re.I):
+        price = _parse('purchase_price', f'purchase price {trailing[1]}')
+        cost_clauses[-1] = cost_clauses[-1].rsplit(trailing[0], 1)[0].strip()
+    rent = {_parse('annual_rent', clause) for clause in cost_clauses} - {None}
+    reported_costs = {_parse('annual_operating_costs', 'total ' + clause) for clause in cost_clauses} - {None}
+    prices = {_parse('purchase_price', clause) for clause in cost_clauses} - {None}
+    if price is not None:
+        prices.add(price)
+    if len(rent) != 1 or len(reported_costs) != 1 or len(prices) != 1 or len(list(_MONEY.finditer(inputs))) != 3:
+        return None
+    rent, costs, price = next(iter(rent)), next(iter(reported_costs)), next(iter(prices))
+    if min(rent, costs) < 0 or price <= 0 or max(rent, costs, price) > Decimal('1e12'):
+        return None
+    noi = rent - costs
+    return CalculationResult(f'**Net yield before purchase fees is {noi / price:.2%}**, assuming the stated rent is collected '
+                             f'and the costs cover all annual operating expenses.\n\n'
+                             f'- **Annual NOI:** AED {rent:,.2f} rent − AED {costs:,.2f} operating costs = **AED {noi:,.2f}**.\n'
+                             f'- **Net yield:** AED {noi:,.2f} ÷ AED {price:,.2f} purchase price × 100 = **{noi / price:.2%}**.\n'
+                             '- **What it means:** Vacancy or extra operating costs would reduce what the property earns before financing.')
+
+
 def typed_metric_mismatch(decision):
     """A contradictory planner operation/metric is a planning defect, not missing buyer inputs."""
     if not isinstance(decision, dict) or decision.get('requested_action') != 'calculate':
@@ -222,6 +321,24 @@ def typed_calculation(question, decision):
     }[family]
     observed, spans = {}, []
     normalized = _norm(question)
+    inputs = _scenario_inputs(normalized)
+    clauses = [c.strip() for c in re.split(r'[.!?;।](?!\d)|,(?!\d)|\b(?:and|और)\b', inputs) if c.strip()]
+    conditional_income = set()
+
+    def bind(field, text):
+        value = _parse(field, text)
+        if value is not None:
+            return value
+        if (family != 'typed_gross_yield' or field not in {'annual_rent', 'monthly_rent'}
+                or not _CASH_INFLOW.search(text) or _OTHER_INFLOW.search(normalized)):
+            return None
+        # In a single gross-yield scenario, an explicit recurring receipt can be
+        # used conditionally. It is not certified as rent when the buyer left that unstated.
+        return _parse(field, 'rent ' + text)
+    if (family == 'typed_noi' and decision.get('requested_metric') in {'net_yield', 'net_rental_yield'}
+            and inputs != normalized and re.search(r'\bbefore (?:purchase|closing|acquisition) fees\b', normalized, re.I)):
+        if scenario := _net_yield_scenario(inputs.rstrip(' .?'), clauses):
+            return scenario
     try:
         for op in operands:
             field, basis, value = op.get('field'), op.get('basis'), op.get('value')
@@ -229,12 +346,11 @@ def typed_calculation(question, decision):
             if (field not in allowed or field in observed or not span or type(value) not in {int,float}):
                 return CalculationResult(None, 'unverified_or_conflicting_operand')
             anchored = _grounded_span(normalized, span)
-            parsed = _parse(field, basis) if anchored else None
+            parsed = bind(field, basis) if anchored else None
             # Reconstruct a source receipt from the original text when the model
             # quoted only a number or translated the operand. Never trust the
             # translated role or a model-generated numeric value by itself.
-            clauses = [c.strip() for c in re.split(r'[.!?;।](?!\d)|,(?!\d)|\b(?:and|और)\b', normalized) if c.strip()]
-            candidates = [(c, n) for c in clauses if (n := _parse(field, c)) is not None]
+            candidates = [(c, n) for c in clauses if (n := bind(field, c)) is not None]
             if len({n for _, n in candidates}) > 1:
                 return CalculationResult(None, 'conflicting_source_operands')
             if parsed is None:
@@ -242,42 +358,72 @@ def typed_calculation(question, decision):
                            and (not anchored or (span in c and _grounded_span(c,span)))]
                 if len(matches) == 1:
                     span, parsed = matches[0]
+            if parsed is None and family == 'typed_gross_yield' and field in {'annual_rent', 'monthly_rent'} and anchored:
+                role_basis = _scenario_inputs(_role_text(basis))
+                if (not candidates and not (_ANNUAL.search(role_basis) or _MONTHLY.search(role_basis))
+                        and _parse('annual_rent', 'annual ' + role_basis) == _decimal(value)):
+                    continue  # The amount is grounded. Its period still needs confirmation.
             if (parsed is None or not parsed.is_finite() or not _decimal(value).is_finite() or parsed != _decimal(value)
                     or abs(parsed) > Decimal('1e12') or any(span in t or t in span for t in spans)
                     or any(n != parsed for _, n in candidates)):
                 return CalculationResult(None, 'unverified_or_conflicting_operand')
             observed[field] = parsed
             spans.append(span)
+            if _parse(field, span) is None:
+                conditional_income.add(field)
     except (InvalidOperation, TypeError, AttributeError, ValueError, OverflowError):
         return CalculationResult(None, 'unverified_or_conflicting_operand')
+    if family == 'typed_gross_yield':
+        for field in allowed - observed.keys():
+            # Do not infer a receipt's role when the semantic plan omitted it.
+            candidates = {(clause, n) for clause in clauses if (n := _parse(field, clause)) is not None}
+            if len(candidates) == 1:
+                clause, value = next(iter(candidates))
+                if abs(value) <= Decimal('1e12') and not any(clause in span or span in clause for span in spans):
+                    observed[field] = value
+                    spans.append(clause)
     # Every family has a fixed required input contract, including explicit units.
     if observed.get('purchase_price', 0) <= 0:
         return CalculationResult(None, 'purchase_price_missing_or_invalid')
     price = observed['purchase_price']
     def aed(x): return f'AED {x:,.2f}'
+    from app.answers.public_language import wants_one_sentence
+
+    one_sentence = wants_one_sentence(question)
     with localcontext() as ctx:
         ctx.prec = 36
         if family == 'typed_gross_yield':
             rent_fields = {'annual_rent','monthly_rent'} & observed.keys()
             if len(rent_fields) != 1:
+                if not rent_fields:
+                    rents = {amount for clause in clauses
+                             if not (_ANNUAL.search(clause) or _MONTHLY.search(clause))
+                             and (amount := _parse('annual_rent', 'annual ' + clause)) is not None}
+                    if len(rents) == 1:
+                        rent = next(iter(rents))
+                        if 0 <= rent <= Decimal('1e12'):
+                            return CalculationResult(None, f'rent_period_required:{rent}:{price}')
                 return CalculationResult(None, 'rent_amount_or_period_missing_or_conflicting')
             key = next(iter(rent_fields)); rent = observed[key]
             if rent < 0:
                 return CalculationResult(None, 'rent_amount_invalid')
             annual = rent * 12 if key == 'monthly_rent' else rent
-            return CalculationResult(f'**Gross annual rental yield: {annual/price:.2%}.**\n\n{aed(annual)} annual rent ÷ {aed(price)} purchase price × 100. '
-                + (f'The stated monthly rent of {aed(rent)} is annualized over 12 months. ' if key == 'monthly_rent' else '')
-                + 'This is before vacancy, service charges and other operating costs. Net yield requires those costs; financing affects cash flow separately.')
+            assumption = 'If the stated receipts are gross rental income, ' if key in conditional_income else ''
+            if one_sentence:
+                return CalculationResult(f'{assumption}**gross annual rental yield is {annual/price:.2%}** '
+                                         f'({aed(annual)} annual rent ÷ {aed(price)} purchase price × 100).')
+            monthly = f'- **Annual rent:** {aed(rent)} × 12 months = {aed(annual)}.\n' if key == 'monthly_rent' else ''
+            return CalculationResult(f'{assumption}**Gross annual rental yield: {annual/price:.2%}.**\n\n' + monthly
+                + f'- **Calculation:** {aed(annual)} annual rent ÷ {aed(price)} purchase price × 100 = **{annual/price:.2%}**.\n'
+                + '- **What it means:** This is rent relative to the purchase price before vacancy and operating costs. Those costs are needed for net yield, and debt payments affect cash flow separately.')
         if family == 'typed_noi':
             if not {'annual_collected_rent','annual_operating_costs'} <= observed.keys() or min(observed.values()) < 0:
                 return CalculationResult(None, 'collected_rent_or_total_annual_costs_missing')
             rent, costs = observed['annual_collected_rent'], observed['annual_operating_costs']; noi = rent - costs
-            answer = f'**Annual NOI: {aed(noi)}; net yield on purchase price: {noi/price:.2%}.**\n\n{aed(rent)} collected rent − {aed(costs)} total annual operating costs. Assumes all property operating expenses are included; excludes financing.'
-            if 'acquisition_fees' in observed:
-                total = price + observed['acquisition_fees']; answer += f' Net yield on total acquisition cost of {aed(total)}: **{noi/total:.2%}**.'
-            else:
-                answer += ' Net yield on total acquisition cost also requires acquisition fees.'
-            return CalculationResult(answer)
+            from app.answers.finance_calc import explain_noi
+
+            return CalculationResult(explain_noi(rent, costs, price, noi, fees=observed.get('acquisition_fees'),
+                                                 one_sentence=one_sentence, aed=aed))
         if family == 'typed_unit_price':
             sizes = {'area_sqft','area_sqm'} & observed.keys()
             if len(sizes) != 1:
@@ -287,14 +433,31 @@ def typed_calculation(question, decision):
                 return CalculationResult(None,'floor_area_invalid')
             sqft = area if key == 'area_sqft' else area / Decimal('0.09290304')
             sqm = area if key == 'area_sqm' else area * Decimal('0.09290304')
-            return CalculationResult(f'**{aed(price/sqft)} per sq ft; {aed(price/sqm)} per sq m.**\n\nPrice: {aed(price)}; stated floor area: {area:,} '+ ('sq ft' if key == 'area_sqft' else 'sq m')+'. Verify the registered area definition before using this figure as a property comparison.')
+            lead = f'**{aed(price/sqft)} per sq ft and {aed(price/sqm)} per sq m**'
+            if one_sentence:
+                return CalculationResult(f'{lead}, using {aed(price)} divided by the stated floor area.')
+            return CalculationResult(f'{lead}.\n\n- **Calculation:** Divide {aed(price)} by {sqft:,.2f} sq ft or {sqm:,.2f} sq m.\n'
+                                     '- **What it means:** Compare properties using the same area definition, such as the registered floor area.')
         if not {'growth_rate_pct','years'} <= observed.keys():
             return CalculationResult(None,'growth_rate_or_period_missing')
         rate, years = observed['growth_rate_pct'], observed['years']
         if not (-100 < rate <= 1000 and 0 < years <= 100 and years == years.to_integral_value()):
             return CalculationResult(None,'growth_rate_or_period_invalid')
         value = price * (1+rate/100)**int(years)
-        return CalculationResult(f'**Hypothetical exit value: {aed(value)}.**\n\n{aed(price)} × (1 + {rate}%)^{int(years)}; annual compounding, before costs and taxes. This is scenario arithmetic, not a forecast or proof of a guaranteed return.')
+        formula = f'{aed(price)} × (1 + {rate}%)^{int(years)}'
+        if one_sentence:
+            return CalculationResult(f'**Hypothetical exit value is {aed(value)}**, calculated as {formula} before costs and taxes.')
+        return CalculationResult(f'**Hypothetical exit value: {aed(value)}.**\n\n- **Calculation:** {formula} = {aed(value)}.\n'
+                                 '- **What it means:** Each year’s growth applies to the previous year’s value. The scenario excludes costs and taxes. Actual future sale prices remain unknown, and a realized return also depends on cash flows.')
+
+
+def calculation_clarification(issue):
+    if issue and issue.startswith('rent_period_required:'):
+        rent, price = map(Decimal, issue.split(':')[1:])
+        return (f"If AED {rent:,.0f} is annual rent, gross yield is **{rent / price:.2%}**. "
+                f"If it is monthly rent, annualized gross yield is **{12 * rent / price:.2%}**. "
+                "Which rent period did you mean?")
+    return None
 
 
 def execution_summary(plan, prepared, path=None):
