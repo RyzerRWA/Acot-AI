@@ -1070,6 +1070,11 @@ def _sale_line(sale) -> str:
     return f"- {detail}"
 
 
+def _status_bit(state) -> str:
+    """Words naming the off-plan / ready filter, so the answer shows the scope it applied."""
+    return {"Off-Plan": "off-plan ", "Existing": "ready-property "}.get((state.get("sales_scope") or {}).get("status"), "")
+
+
 def _format_transactions(name, payload, label=None, more=False) -> str:
     sales = payload.get("sales") or []
     names = [name] if isinstance(name, str) else list(name or [])
@@ -1459,6 +1464,8 @@ def _execute_sales_from_state(question, conversation_memory, *, more: bool = Fal
             reply += f" The calculation covers prices {comparison} AED {max_price:,}."
         if (state.get("sales_scope") or {}).get("repeat_sales") is True:
             reply += " Scope: recorded repeat sales (a recorded earlier sale and at least two sales in the history), not all resales or current listings."
+        if _status_bit(state):
+            reply += f" Scope: {_status_bit(state).replace('-property', '').strip()} sales only (DLD registration status)."
         record_evidence("scoped_sales_statistic", {"statistic": statistic, "place": place, "bedrooms": bed,
                                                    "year": year, "month": month, **typed_scope,
                                                    **scope_args, **window, **stats})
@@ -1469,7 +1476,7 @@ def _execute_sales_from_state(question, conversation_memory, *, more: bool = Fal
                        **({**typed_scope, "count_only": True} if strict_scope else {}))
         n = int(stats.get("count") or 0)
         where = place or "Dubai"
-        bed_bit = f"{_bed_label(bed)} " if bed is not None else ""
+        bed_bit = (f"{_bed_label(bed)} " if bed is not None else "") + _status_bit(state)
         when = ""
         if month and year:
             when = f" in {datetime(year, month, 1).strftime('%B %Y')}"
@@ -1637,7 +1644,8 @@ def _execute_sales_from_state(question, conversation_memory, *, more: bool = Fal
         text + window_note(window) + period_note
         + (f" Property type: **{state['sale_property_type']}**." if strict_scope and state.get("sale_property_type") else "")
         + (f" These {len(rows)} displayed records are a sample, not the total market volume for the selected period." if rows else "")
-        + (" Scope: recorded repeat sales only; not live owner listings." if (state.get("sales_scope") or {}).get("repeat_sales") is True else ""),
+        + (" Scope: recorded repeat sales only; not live owner listings." if (state.get("sales_scope") or {}).get("repeat_sales") is True else "")
+        + (f" Scope: {_status_bit(state).replace('-property', '').strip()} sales only (DLD registration status)." if _status_bit(state) else ""),
         rows,
         conversation_memory=conversation_memory,
     )
@@ -9401,19 +9409,15 @@ async def _execute_plan_action(question, components, decision, *, input_question
         if decision.get("ready") is True and (previous.get("action") != "search"
                 or constraints.get("ready", {}).get("operation") == "set"):
             sale_scope["status"] = "Existing"
-        elif decision.get("ready") is False or constraints.get("ready", {}).get("operation") == "clear":
-            sale_scope.pop("status", None)
+        from app.answers.latest_sale_evidence import apply_sale_segment
         segment = constraints.get("sale_segment") or {}
-        if segment:
-            if segment.get("operation") == "clear" or segment.get("value") == "all_sales":
-                sale_scope.pop("repeat_sales", None)
-            elif segment.get("operation") == "set" and segment.get("value") == "repeat_sales":
-                sale_scope["repeat_sales"] = True
-            elif segment.get("operation") != "keep":
-                turn = _fast_answer(question, "I can verify recorded repeat sales, but not that requested transaction segment.")
-                turn["action_status"] = "unverified"
-                return turn
-        elif re.search(r"\b(?:resales?|secondary market)\b", decision.get("canonical_question") or input_question or question, re.I):
+        if not apply_sale_segment(sale_scope, decision, constraints,
+                                  f"{raw_request} {decision.get('canonical_question') or ''}"):
+            turn = _fast_answer(question, "I can filter recorded sales by off-plan, ready or repeat sales, but not that "
+                                          "transaction segment. Which of those should I use?")
+            turn["action_status"] = "clarification"
+            return turn
+        if not segment and re.search(r"\b(?:resales?|secondary market)\b", decision.get("canonical_question") or input_question or question, re.I):
             # Defensive preservation of an explicit segment when the planner
             # omitted the typed filter. Do not infer negated or mixed segments.
             source_text = decision.get("canonical_question") or input_question or question
@@ -9601,13 +9605,8 @@ def _planned_project_sales(question, memory, decision, *, statistic=None, statis
         window = {}
     if decision.get("ready") is True:
         scope["status"] = "Existing"
-    elif decision.get("ready") is False or constraints.get("ready", {}).get("operation") == "clear":
-        scope.pop("status", None)
-    segment = constraints.get("sale_segment", {})
-    if segment.get("operation") == "clear" or segment.get("value") == "all_sales" and segment.get("operation") == "set":
-        scope.pop("repeat_sales", None)
-    elif segment.get("value") == "repeat_sales" and segment.get("operation") == "set":
-        scope["repeat_sales"] = True
+    from app.answers.latest_sale_evidence import apply_sale_segment
+    apply_sale_segment(scope, decision, constraints, f"{question} {decision.get('canonical_question') or ''}")
     project_name = chosen.get("name") or project
     cap = decision.get("budget_aed")
     cap_op = constraints.get("budget_aed", {}).get("operation")
@@ -9989,6 +9988,9 @@ def _understanding_v2() -> bool:
 
 
 def _record_understanding(question, plan, memory):
+    from app.core.progress import report
+
+    report("understanding", f"Understood: {(plan or {}).get('standalone_question') or question}")
     """Stage 1 (Understand): keep the planner's reading of this turn where later stages can use it, and trace it."""
     plan = plan or {}
     understanding = {
@@ -11550,6 +11552,145 @@ async def _review_and_repair(question, components, memory, language, *, streamin
         return prepared, None, working, {"verdict": "UNAVAILABLE", "reason": "review_timeout"}
 
 
+_DEAD_END = re.compile(r"\s*(?:I (?:couldn|could not|can(?:no|['’])t)\b|I can [^.]{0,80}\bbut not\b|Which (?:exact )?(?:property|project)\b)", re.I)
+
+
+# An accepted answer that found nothing or declined: the old filters may simply not express the request
+# (DLD records townhouses as Villa), so the general query gets a chance; it replaces it only with a PASS.
+_NO_RECORDS = re.compile(r"\bno (?:recorded|matching|registered) (?:sales|records|transactions|rents?|contracts)\b"
+                         r"|\breturned no (?:matching )?(?:records|sales)\b", re.I)
+
+
+_REPORT_ASK = re.compile(
+    r"(?=.*\b(?:report|breakdowns?|break\s*down|overview|summary|data|statistics|stats|analysis)\b)"
+    r"(?=.*\b(?:sales?|sold|transactions?|rents?|rental|leases?|dld|ejari|market)\b)", re.I | re.S)
+
+
+async def _dld_query_rescue(question, memory, working, language, status, answer, *, direct=False):
+    """When the fixed handlers end in a dead end or a failed check on a records question, answer it with the
+    general DLD query engine (app/retrieval/dld_query.py), checked by the same judge. None keeps the old result."""
+    from app.answers import response_validation as validation
+    from app.answers.turn_resolve import market_today
+    from app.retrieval import dld_query
+    from app.retrieval.evidence_capture import capture_evidence
+
+    if os.getenv("ACOT_DLD_QUERY", "1").strip().lower() in {"0", "false", "no"}:
+        return None
+    weak = bool(answer) and (status.get("verdict") == "VALID_LIMITATION" or bool(_NO_RECORDS.search(answer)))
+    if not direct and (not working or status.get("verdict") in validation.ACCEPTED and answer and not _DEAD_END.match(answer) and not weak):
+        return None
+    turn_memory = working.get("conversation_memory") or memory
+    understood = {} if direct else getattr(turn_memory, "last_understanding", None) or {}
+    client = getattr(turn_memory, "llm_client", None)
+    if understood.get("information_source") == "conversation" or client is None:
+        return None
+    asked = understood.get("standalone_question") or question
+    from app.core.progress import report
+
+    report("analysing", "Running a detailed query on DLD records")
+    try:
+        async with asyncio.timeout(60):  # its own budget: it runs after the main answer used the judge's
+            with capture_evidence() as receipts:
+                text = await dld_query.answer(asked, client.generate_structured, client.generate, market_today())
+            if not text:
+                logging.getLogger("acot.validation").info("dld_query_none question=%r", asked)
+                return None
+            prepared = {"response_judge_evidence": {"retrieval_receipts": list(reversed(receipts))},
+                        "advice_kind": "dld_query", "response_judge_router": understood}
+            payload = validation.evaluation_payload(question, validation.conversation_context(memory), prepared, text, language)
+            review = await validation.review(payload, validation.judge_generator(client))
+    except Exception:
+        logging.getLogger("acot.validation").warning("DLD query rescue failed", exc_info=True)
+        return None
+    if not review or review["verdict"] == "FAIL" or (weak and review["verdict"] != "PASS"):
+        logging.getLogger("acot.validation").info("dld_query_rejected verdict=%s reason=%s answer=%r",
+                                                  (review or {}).get("verdict"), (review or {}).get("reason", "")[:300], text[:300])
+        return None
+    logging.getLogger("acot.validation").info("dld_query_rescue was=%s now=%s", status.get("verdict"), review["verdict"])
+    return {**_fast_answer(question, text), **prepared}, text, {**status, "verdict": review["verdict"], "resolution": "dld_query"}
+
+
+async def _public_search_turn(question, memory, working, language, status, answer):
+    """Our records could not answer ("I couldn't verify", a limitation or no answer): search public web sources,
+    label the answer as public data with its sources, and check it with the same judge. None keeps the old result."""
+    from app.answers import response_validation as validation
+    from app.core.progress import report
+    from app.retrieval.evidence_capture import capture_evidence
+    from app.retrieval.web_context import public_answer
+
+    if os.getenv("ACOT_PUBLIC_SEARCH", "1").strip().lower() in {"0", "false", "no"}:
+        return None
+    if answer and status.get("verdict") != "VALID_LIMITATION" and not _DEAD_END.match(answer):
+        return None
+    turn_memory = (working or {}).get("conversation_memory") or memory
+    understood = getattr(turn_memory, "last_understanding", None) or {}
+    client = getattr(turn_memory, "llm_client", None)
+    if understood.get("information_source") == "conversation" or client is None:
+        return None  # about this chat itself, not the market
+    asked = understood.get("standalone_question") or question
+    report("analysing", "Not in our platform data; searching public sources")
+    try:
+        async with asyncio.timeout(60):
+            found = await asyncio.to_thread(public_answer, asked)
+            if not found:
+                logging.getLogger("acot.validation").info("public_search_none question=%r", asked)
+                return None
+            sources = found.get("sources") or []
+            text = ("This isn't in our platform records (DLD registers and project catalogue), so here is what "
+                    "public sources say:\n\n" + found["text"] + "\n\nSources: "
+                    + "; ".join(f"[{title}]({url})" for title, url in sources))
+            with capture_evidence() as receipts:
+                record_evidence("public_web_search", {
+                    "question_searched": asked, "answer_from_web_search": found["text"], "cited_sources": sources,
+                    "platform_records_result": {"verdict": status.get("verdict"),
+                                                "answer": answer or "no verified answer from ACOT's own records"},
+                    "note": "Web search answer with citations; its facts come from the cited public pages, not "
+                            "from ACOT's own records, and the answer says so."})
+            prepared = {"response_judge_evidence": {"retrieval_receipts": list(receipts)},
+                        "advice_kind": "public_web_search", "response_judge_router": understood}
+            report("checking", "Checking the public answer against its sources")
+            payload = validation.evaluation_payload(question, validation.conversation_context(memory), prepared, text, language)
+            review = await validation.review(payload, validation.judge_generator(client))
+    except Exception:
+        logging.getLogger("acot.validation").warning("Public search failed", exc_info=True)
+        return None
+    if not review or review["verdict"] == "FAIL":
+        logging.getLogger("acot.validation").info("public_search_rejected reason=%s", (review or {}).get("reason", "")[:300])
+        return None
+    logging.getLogger("acot.validation").info("public_search_answer was=%s now=%s", status.get("verdict"), review["verdict"])
+    return {**_fast_answer(question, text), **prepared}, text, {**status, "verdict": review["verdict"],
+                                                              "resolution": "public_web_search"}
+
+
+async def _metro_turn(question, memory, language):
+    """Distance to the Dubai Metro from a named project or community (app/retrieval/metro.py), checked by the judge.
+    None leaves the question to the normal path."""
+    from app.answers import response_validation as validation
+    from app.retrieval import metro
+    from app.retrieval.evidence_capture import capture_evidence
+
+    client = getattr(memory, "llm_client", None)
+    if client is None or not metro.ASK.search(question):
+        return None
+    try:
+        async with asyncio.timeout(45):
+            with capture_evidence() as receipts:
+                text = await asyncio.to_thread(metro.answer, question)
+            if not text:
+                return None
+            prepared = {"response_judge_evidence": {"retrieval_receipts": list(reversed(receipts))},
+                        "advice_kind": "metro_distance"}
+            payload = validation.evaluation_payload(question, validation.conversation_context(memory), prepared, text, language)
+            review = await validation.review(payload, validation.judge_generator(client))
+    except Exception:
+        logging.getLogger("acot.validation").warning("Metro distance failed", exc_info=True)
+        return None
+    if not review or review["verdict"] == "FAIL":
+        logging.getLogger("acot.validation").info("metro_rejected reason=%s", (review or {}).get("reason", "")[:300])
+        return None
+    return {**_fast_answer(question, text), **prepared}, text, {"verdict": review["verdict"], "resolution": "metro_distance"}
+
+
 async def _grade_and_correct(question, components, original_context, prepared, answer, working, language, *, streaming):
     """Grade, repair once, and when the judge still is not satisfied keep an evidence-backed answer with a caveat
     (validation.keep_with_caveat) instead of a dead-end "I couldn't verify" reply."""
@@ -11647,13 +11788,29 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
     lock = components.setdefault("_response_validation_lock", asyncio.Lock())
     async with lock:
         memory = components.get("conversation_memory")
-        try:
-            prepared, answer, working, status = await _review_and_repair(
-                question, components, memory, language, streaming=streaming,
-            )
-        except Exception as exc:
-            logging.getLogger("acot.validation").warning("Validated chat stopped (%s)", type(exc).__name__)
-            prepared, answer, working, status = {}, None, {}, {"verdict": "UNAVAILABLE"}
+        reported = None
+        if (reported := await _metro_turn(question, memory, language)):  # metro distance from a named place
+            working = _stage_judged_turn(components, memory)
+        elif _REPORT_ASK.search(question):  # a market report goes straight to the DLD engine
+            working = _stage_judged_turn(components, memory)
+            reported = await _dld_query_rescue(question, memory, working, language, {"verdict": "UNAVAILABLE"}, None,
+                                               direct=True)
+        if reported:
+            history = working.setdefault("agent_history", list(components.get("agent_history") or []))
+            history += [{"role": "user", "content": question}, {"role": "assistant", "content": reported[1]}]
+            prepared, answer, status = reported
+        if not reported:
+            try:
+                prepared, answer, working, status = await _review_and_repair(
+                    question, components, memory, language, streaming=streaming,
+                )
+            except Exception as exc:
+                logging.getLogger("acot.validation").warning("Validated chat stopped (%s)", type(exc).__name__)
+                prepared, answer, working, status = {}, None, {}, {"verdict": "UNAVAILABLE"}
+            if (rescued := await _dld_query_rescue(question, memory, working, language, status, answer)):
+                prepared, answer, status = rescued
+            if (searched := await _public_search_turn(question, memory, working, language, status, answer)):
+                prepared, answer, status = searched
         logging.getLogger("acot.validation").info(
             "answer_review initial=%s stage=%s final=%s repair=%s elapsed_ms=%s",
             status.get("initial"), status.get("stage"), status["verdict"], bool(status.get("repair_attempted")),
@@ -12094,10 +12251,21 @@ async def stream_acot(
 
     language = reply_language(question, language)
     if enabled():
-        prepared, response = await _validated_chat_turn(
-            question, components, language, streaming=True,
-        )
+        from app.core.progress import drain, progress_channel, report
+
+        turn_started = time.perf_counter()
+        with progress_channel() as progress:
+            report("understanding", "Reading your question")
+            turn = asyncio.create_task(_validated_chat_turn(question, components, language, streaming=True))
+            try:
+                async for event in drain(turn, progress):
+                    yield "progress", event
+            finally:
+                if not turn.done():
+                    turn.cancel()
+            prepared, response = turn.result()
         answer = response["answer"]
+        response.setdefault("meta", {})["answer_ms"] = round((time.perf_counter() - turn_started) * 1000)
         yield "meta", {"type": "meta", "sources": _stream_sources(prepared)}
         for piece in _iter_typewriter_pieces(answer):
             yield "delta", {"type": "delta", "text": piece}

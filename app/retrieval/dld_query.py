@@ -1,0 +1,493 @@
+"""General DLD query engine: any sales or rent question the fixed handlers cannot express.
+
+The model fills a small query spec (whitelisted fields, operators, groupings and statistics); this module
+compiles it to parameterised SQL over propai_sales / propai_rents, runs it, and writes the answer from the
+returned rows only. Model text never reaches SQL as code: identifiers come from the whitelists below and
+every value is a bound parameter. Rows are recorded as evidence, so the answer check verifies each figure.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+from datetime import date, timedelta
+from functools import lru_cache
+
+from app.database.postgres import CLEAN_SALE, fetch
+from app.retrieval.evidence_capture import record_evidence
+
+_LOG = logging.getLogger(__name__)
+_FLOOR = "(case when floor ~ '^[0-9]{1,3}$' then floor::int end)"
+_PLACE_COLS = ("master_project_prop_ai", "project_name_prop_ai", "building_name_prop_ai", "area_name_prop_ai")
+
+TABLES = {
+    "sales": {
+        "from": "public.propai_sales",
+        "date": "instance_date",
+        "clean": CLEAN_SALE,
+        "fields": {
+            "community": "master_project_prop_ai", "project": "project_name_prop_ai", "building": "coalesce(building_name_prop_ai, project_name_prop_ai)",
+            "dld_area": "area_name_prop_ai", "developer": "developer_group", "property_type": "property_type",
+            "status": "development_status", "mortgage": "mortgage", "bedrooms": "bedrooms", "floor": _FLOOR,
+            "price": "sale_price", "price_per_sqft": "price_per_sqft", "size_sqft": "procedure_area_sqft",
+            "times_sold": "num_times_sold", "previous_price": "last_sale_price",
+            "gain_vs_previous_pct": "change_last_sale_percentage",
+            "days_since_previous_sale": "(instance_date - last_sale_date)",
+        },
+        "rows": ("instance_date as date", "project_name_prop_ai as project", "master_project_prop_ai as community",
+                 "bedrooms", "property_type", "development_status as status", "sale_price as price",
+                 "round(procedure_area_sqft) as size_sqft", "round(price_per_sqft) as price_per_sqft", "floor", "mortgage"),
+    },
+    "rents": {
+        "from": "public.propai_rents",
+        "date": "contract_start_date",
+        "clean": "deleted_at is null and annual_amount > 0 and lower(coalesce(outlier_flag, '')) not in ('1', 'true')",
+        "fields": {
+            "community": "master_project_prop_ai", "project": "project_name_prop_ai", "building": "building_name_prop_ai",
+            "dld_area": "area_name_prop_ai", "developer": "developer_group", "property_type": "property_type",
+            "bedrooms": "bedrooms", "floor": _FLOOR, "annual_rent": "annual_amount", "rent_per_sqft": "rent_per_sqft",
+            "size_sqft": "actual_area_sqft", "contract_type": "contract_type", "contract_months": "contract_months",
+        },
+        "rows": ("contract_start_date as date", "project_name_prop_ai as project", "master_project_prop_ai as community",
+                 "bedrooms", "property_type", "contract_type", "annual_amount as annual_rent",
+                 "round(actual_area_sqft) as size_sqft", "contract_months"),
+    },
+}
+_ALL_FIELDS = sorted({f for t in TABLES.values() for f in t["fields"]})
+_OPS = {"eq": "=", "ne": "<>", "gt": ">", "gte": ">=", "lt": "<", "lte": "<="}
+_FNS = {"count": "count(*)", "median": "percentile_cont(0.5) within group (order by {x})", "avg": "avg({x})",
+        "min": "min({x})", "max": "max({x})", "sum": "sum({x})"}
+_PERIODS = {"month": "date_trunc('month', {d})::date", "quarter": "date_trunc('quarter', {d})::date",
+            "year": "extract(year from {d})::int"}
+_TEXT = {"community", "project", "building", "dld_area", "developer", "property_type", "status", "mortgage", "contract_type"}
+
+
+def spec_schema() -> dict:
+    s = lambda **kw: {"type": "string", **kw}
+    obj = lambda props: {"type": "object", "additionalProperties": False, "properties": props, "required": list(props)}
+    return obj({
+        "answerable": {"type": "boolean"},
+        "table": s(enum=["sales", "rents"]),
+        "places": {"type": "array", "items": s()},
+        "date_from": {"type": ["string", "null"]},
+        "date_to": {"type": ["string", "null"]},
+        "filters": {"type": "array", "items": obj({"field": s(enum=_ALL_FIELDS), "op": s(enum=[*_OPS, "in"]), "value": s()})},
+        "group_by": {"type": "array", "items": s(enum=[*_ALL_FIELDS, *_PERIODS, "place"])},
+        "metrics": {"type": "array", "items": obj({"fn": s(enum=list(_FNS)), "field": s(enum=[*_ALL_FIELDS, "none"])})},
+        "mode": s(enum=["aggregate", "rows", "yield", "report"]),
+        "order_by": s(), "order_dir": s(enum=["asc", "desc"]),
+        "limit": {"type": "integer"},
+    })
+
+
+SPEC_PROMPT = """Turn a Dubai property question into a query spec over Dubai Land Department records. Today is {today}.
+Tables:
+- sales: one row per registered sale. Fields: community (e.g. JUMEIRAH VILLAGE CIRCLE), project, building, dld_area \
+(official DLD area, e.g. MARSA DUBAI), developer (e.g. EMAAR, DAMAC, BINGHATTI), property_type (Apartment, Villa, Office, \
+Hotel Apartment, Land, Shop; townhouses are Villa), status (Off-Plan or Existing = ready), mortgage (Yes or No; No = cash), \
+bedrooms (0 = studio), floor, price (AED), price_per_sqft, size_sqft, times_sold (2+ = resale), previous_price, \
+gain_vs_previous_pct, days_since_previous_sale (a flip = resold within 365 days).
+- rents: one row per registered rent contract (Ejari). Fields: community, project, building, dld_area, developer, \
+property_type (Apartment, Villa, Office, Shop, ...), bedrooms, floor, annual_rent (AED/year), rent_per_sqft, size_sqft, \
+contract_type (New or Renew), contract_months.
+Rules:
+- places: the community/project/building names the user named, as written (e.g. "JVC", "Damac Hills 2"); [] for all Dubai.
+- Two or more places to compare: list them all and add "place" to group_by.
+- date_from inclusive, date_to exclusive, YYYY-MM-DD. "this year" = Jan 1 this year to tomorrow; "last month" = the \
+previous calendar month; a month named alone ("october", "in november") = that whole calendar month, the most recent one that has started (e.g. october -> 2026-10-01 to 2026-11-01); "Q3 2026" = 2026-07-01 to 2026-10-01. No period stated: the last 12 months (say so later).
+- Use filters only for constraints the user stated. "in" takes comma-separated values. Text values are matched case-insensitively.
+- Counts, averages, medians, rankings, trends, comparisons: mode=aggregate with metrics (count uses field "none") and \
+group_by (month/quarter/year for trends). Rankings: order_by "metric_1" (first metric) etc., desc, limit 5-10.
+- "show / list / latest / cheapest / most expensive / largest / highest psf" records: mode=rows, order_by a field (or "date"), limit 8.
+- "Which area / community" means group_by community (dld_area only if the user says DLD area).
+- Rental yield / ROI: mode=yield, table=sales, places and group_by (e.g. community for "best yield areas"), filters only \
+on bedrooms or property_type, plus a price filter for a budget ("under 1m" = price lt 1000000), order_dir desc, limit 10.
+- A report, breakdown, overview or "sales/rent data" for a place and period: mode=report (table sales, or rents for \
+rent data), places and period; filters only if stated. "All property types" is no filter.
+- answerable=false when the question is not about recorded sales or rents (e.g. amenities, laws, forecasts).
+
+Question: {question}"""
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (text or "").lower())
+
+
+@lru_cache(maxsize=64)
+def _names_in_window(table: str, date_col: str, start: str, end: str) -> dict:
+    """Distinct place names per column among the records in the period (a few hundred; the date index makes it fast)."""
+    rows = fetch(f"select distinct {', '.join(_PLACE_COLS)} from {table} where {date_col} >= %s::date and {date_col} < %s::date",
+                 [start, end])
+    return {c: sorted({r[c] for r in rows if r.get(c)}) for c in _PLACE_COLS}
+
+
+def _matches(value: str, exact: set, aliases: tuple, phases: tuple) -> bool:
+    """DLD spells names loosely ("JUMERIAH BEACH RESIDENCE  - JBR"): compare letters and digits only. A short alias
+    (JBR) may end the name; numbered phases and towers of a project belong to it ("AZIZI VENICE 15 - BUILDING B");
+    roman-numeral communities ("ARABIAN RANCHES II") are separate places."""
+    n = _norm(value)
+    return n in exact or n.endswith(aliases) or any(p.match(n) for p in phases)
+
+
+def _place_match(names: list[str], table: dict, start: str, end: str) -> tuple[str, list]:
+    exact = {_norm(n) for n in names}
+    aliases = tuple(a for a in exact if 2 < len(a) <= 4)
+    phases = tuple(re.compile(f"{re.escape(n)}(?:[0-9]|tower|building|phase|block|podium|cluster)") for n in exact if len(n) >= 5)
+    known = _names_in_window(table["from"], table["date"], start, end)
+    parts, params = [], []
+    for c in _PLACE_COLS:
+        values = [v for v in known[c] if _matches(v, exact, aliases, phases)]
+        if values:
+            parts.append(f"{c} = any(%s)")
+            params.append(values)
+    return ("(" + " or ".join(parts) + ")", params) if parts else ("false", [])
+
+
+@lru_cache(maxsize=512)
+def _resolved(raw: str) -> str | None:
+    from app.retrieval.propai_catalog import resolve_dubai_place
+
+    try:
+        return resolve_dubai_place(raw)
+    except Exception:
+        return None
+
+
+def _places_clause(places: list[str], table: dict, start: str, end: str) -> tuple[str, list, list[tuple[str, str, list]]]:
+    """Each named place matched as written, as resolved, and with a trailing 2/3 as II/III (DLD spelling)."""
+    labelled, sql, params = [], [], []
+    for raw in places:
+        if raw.strip().lower() in {"dubai", "uae", "all dubai"}:
+            continue
+        names = {raw.strip().lower()}
+        if (resolved := _resolved(raw.strip())) and resolved.lower() != "dubai":
+            names.add(resolved.lower())
+        names |= {re.sub(r"\s(2|3)$", lambda m: " " + "i" * int(m.group(1)), n) for n in names}
+        clause, values = _place_match(sorted(names), table, start, end)
+        labelled.append((raw.strip(), clause, values))
+        sql.append(clause)
+        params += values
+    if not labelled:
+        return "", [], []
+    return "(" + " or ".join(sql) + ")", params, labelled
+
+
+def compile_spec(spec: dict, today: date, cap: int = 25) -> tuple[str, list]:
+    table = TABLES[spec["table"]]
+    fields, d = table["fields"], table["date"]
+    where, params = [table["clean"]], []
+    start = spec.get("date_from") or (today - timedelta(days=365)).isoformat()
+    end = min(spec.get("date_to") or "9999", (today + timedelta(days=1)).isoformat())  # no future window
+    place_sql, place_params, labelled = _places_clause(spec.get("places") or [], table, start, end)
+    if place_sql:
+        where.append(place_sql)
+        params += place_params
+    where += [f"{d} >= %s::date", f"{d} < %s::date"]
+    params += [start, end]
+    for f in spec.get("filters") or []:
+        col = fields.get(f["field"])
+        if col is None:
+            raise ValueError(f"{f['field']} is not recorded for {spec['table']}")
+        if f["op"] == "in":
+            values = [v.strip() for v in f["value"].split(",") if v.strip()]
+            where.append(f"lower({col}::text) = any(%s)" if f["field"] in _TEXT else f"{col} = any(%s)")
+            params.append([v.lower() for v in values] if f["field"] in _TEXT else [float(v) for v in values])
+        elif f["field"] in _TEXT:
+            where.append(f"lower({col}) {_OPS[f['op']]} lower(%s)")
+            params.append(f["value"])
+        else:
+            where.append(f"{col} {_OPS[f['op']]} %s")
+            number = re.search(r"-?\d+(?:\.\d+)?", f["value"].replace(",", ""))
+            if not number:
+                raise ValueError(f"{f['field']} needs a number, got {f['value']!r}")
+            params.append(float(number.group()))
+    limit = max(1, min(int(spec.get("limit") or 10), cap))
+    direction = "asc" if spec.get("order_dir") == "asc" else "desc"
+    if spec["mode"] == "rows":
+        order = d if spec.get("order_by") in {None, "", "date"} else fields.get(spec["order_by"], d)
+        sql = (f"select {', '.join(table['rows'])} from {table['from']} where {' and '.join(where)} "
+               f"and {order} is not null order by {order} {direction} limit {limit}")
+        return sql, params
+    groups, selects = [], []
+    for g in spec.get("group_by") or []:
+        if g == "place" and labelled:
+            expr = "(case " + " ".join(f"when {clause} then %s" for _, clause, _ in labelled) + " end)"
+            group_params = [v for label, _, values in labelled for v in [*values, label]]
+            selects.append((f"{expr} as place", group_params))
+            groups.append(expr)
+            continue
+        expr = _PERIODS[g].format(d=d) if g in _PERIODS else fields.get(g)
+        if expr:
+            selects.append((f"{expr} as {g}", []))
+            groups.append(expr)
+    metrics = []
+    for i, m in enumerate(spec.get("metrics") or [{"fn": "count", "field": "none"}], 1):
+        col = fields.get(m["field"])
+        if m["fn"] != "count" and col is None:
+            continue
+        metrics.append(f"round(({_FNS[m['fn']].format(x=col)})::numeric, 1) as metric_{i}_{m['fn']}_{m['field']}")
+    head_params = [p for _, ps in selects for p in ps]
+    # Grouped expressions repeat their bound values in GROUP BY.
+    sql = (f"select {', '.join([s for s, _ in selects] + metrics)} from {table['from']} where {' and '.join(where)}"
+           + (f" group by {', '.join(str(i) for i in range(1, len(groups) + 1))}" if groups else ""))
+    order = spec.get("order_by") or ""
+    if (m := re.fullmatch(r"metric_(\d+)", order)) and int(m.group(1)) <= len(metrics):
+        sql += f" order by {len(selects) + int(m.group(1))} {direction} nulls last"
+    elif any(g in _PERIODS for g in spec.get("group_by") or []):
+        sql += " order by 1"
+    return sql + f" limit {limit if groups else 1}", head_params + params
+
+
+_WORDS = {"eq": "is", "ne": "is not", "gt": "above", "gte": "at least", "lt": "below", "lte": "at most", "in": "in"}
+
+
+def describe(spec: dict, today: date) -> str:
+    """Deterministic plain statement of the scope applied, for the writer and the reader."""
+    start = date.fromisoformat(spec.get("date_from") or (today - timedelta(days=365)).isoformat())
+    end = date.fromisoformat(min(spec.get("date_to") or "9999", (today + timedelta(days=1)).isoformat())) - timedelta(days=1)
+    bits = ["registered sales (DLD)" if spec["table"] == "sales" else "registered rent contracts (Ejari)",
+            ", ".join(spec.get("places") or []) or "all Dubai",
+            f"{start:%-d %b %Y} to {end:%-d %b %Y}" + ("" if spec.get("date_from") else " (last 12 months)")]
+    bits += [f"{f['field'].replace('_', ' ')} {_WORDS[f['op']]} {'studio' if f['field'] == 'bedrooms' and f['value'] == '0' else f['value']}"
+             for f in spec.get("filters") or []]
+    return "; ".join(bits)
+
+
+WRITE_PROMPT = """You are ACOT, a Dubai property assistant. Answer the question from the query result below only.
+- First sentence answers the question directly with the key figure(s), naming the place and period. Then one short \
+"Scope:" line restating the scope below in plain words (keep its dates and values).
+- Several rows: a short markdown table. AED with thousands separators; round psf to whole AED; dates as given.
+- Use only numbers in the result. Do not add causes, forecasts or advice. If the result is empty, say no records \
+matched that scope and name the scope.
+- Sales are DLD-registered transactions; rents are registered Ejari contracts. A Villa filter asked as townhouses: say "villa/townhouse (DLD registers townhouses as villas)". Gross yield compares median annual rent \
+with median sale price for the same unit type, weighted by sales; typical_price and typical_annual_rent are \
+sales-weighted. Say it is gross (before costs) when giving a yield. Under 170 words.
+
+Question: {question}
+Scope: {scope}
+Result ({count}): {rows}"""
+
+
+def _yield_rows(spec: dict, today: date) -> tuple[list[dict], str]:
+    """Gross yield = median annual rent / median sale price, like for like: per bedroom count and property type
+    within each group, then combined per group weighted by sales. Homes only unless a type is asked for.
+    A budget keeps groups whose median sale price fits it."""
+    shared = [f for f in spec.get("filters") or [] if f["field"] in {"bedrooms", "property_type"}]
+    if not any(f["field"] == "property_type" for f in shared):  # warehouse rents are not a buyer's yield
+        shared.append({"field": "property_type", "op": "in", "value": "Apartment,Villa"})
+    budget = [f for f in spec.get("filters") or [] if f["field"] == "price" and f["op"] in {"lt", "lte"}]
+    groups = [g for g in spec.get("group_by") or [] if g in {"community", "project", "bedrooms", "property_type", "place"}]
+    cells = groups + [g for g in ("bedrooms", "property_type") if g not in groups]
+    base = {**spec, "mode": "aggregate", "group_by": cells, "order_by": "", "filters": shared, "limit": 5000}
+    sales_sql, sales_params = compile_spec({**base, "table": "sales", "metrics": [
+        {"fn": "median", "field": "price"}, {"fn": "count", "field": "none"}]}, today, cap=5000)
+    rents_sql, rents_params = compile_spec({**base, "table": "rents", "metrics": [
+        {"fn": "median", "field": "annual_rent"}, {"fn": "count", "field": "none"}]}, today, cap=5000)
+    key = lambda row, names: tuple(str(row.get(g)).lower() for g in names)
+    rents = {key(r, cells): r for r in fetch(rents_sql, rents_params)}
+    totals: dict[tuple, dict] = {}
+    for sale in fetch(sales_sql, sales_params):
+        rent = rents.get(key(sale, cells))
+        price, n = float(sale.get("metric_1_median_price") or 0), int(sale.get("metric_2_count_none") or 0)
+        annual, rn = (float(rent.get("metric_1_median_annual_rent") or 0), int(rent.get("metric_2_count_none") or 0)) if rent else (0, 0)
+        if price <= 0 or annual <= 0 or n < 10 or rn < 10:  # ponytail: fixed sample floor per cell
+            continue
+        t = totals.setdefault(key(sale, groups), {**{g: sale.get(g) for g in groups}, "w": 0, "y": 0.0, "p": 0.0, "r": 0.0, "rents": 0})
+        t["w"] += n; t["rents"] += rn; t["y"] += n * annual / price; t["p"] += n * price; t["r"] += n * annual
+    rows = []
+    for t in totals.values():
+        if t["w"] < 20:
+            continue
+        row = {**{g: t[g] for g in groups}, "gross_yield_pct": round(t["y"] / t["w"] * 100, 2),
+               "typical_price": round(t["p"] / t["w"]), "typical_annual_rent": round(t["r"] / t["w"]),
+               "sales": t["w"], "rents": t["rents"]}
+        if all(row["typical_price"] <= float(re.sub(r"[^0-9.]", "", f["value"]) or 0) for f in budget):
+            rows.append(row)
+    rows.sort(key=lambda r: r["gross_yield_pct"], reverse=spec.get("order_dir") != "asc")
+    return rows[:max(1, min(int(spec.get("limit") or 10), 25))], f"{sales_sql} || {rents_sql}"
+
+
+_MIN_MEDIAN = 5  # a median of fewer records is not published
+
+
+def _report_sections(spec: dict, today: date) -> dict:
+    """Every section of a sales or rent report for one scope, straight from SQL."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    sales = spec["table"] == "sales"
+    money, unit = ("price", "price_per_sqft") if sales else ("annual_rent", "rent_per_sqft")
+    m = lambda fn, field="none": {"fn": fn, "field": field}
+    base = {**spec, "mode": "aggregate", "order_by": "metric_1", "order_dir": "desc"}
+    queries = {
+        "totals": {**base, "group_by": [], "metrics": [m("count"), m("sum", money), m("median", money), m("median", unit)]},
+        "by_property_type": {**base, "group_by": ["property_type"], "limit": 12,
+                             "metrics": [m("count"), m("median", money), m("median", unit)]},
+        ("by_status" if sales else "by_contract_type"): {**base, "group_by": ["status" if sales else "contract_type"],
+                                                         "limit": 5, "metrics": [m("count"), m("median", money)]},
+        "by_bedrooms": {**base, "group_by": ["bedrooms"], "limit": 12, "metrics": [m("count"), m("median", money)]},
+        "top_buildings": {**base, "group_by": ["building"], "limit": 13, "metrics": [m("count"), m("median", money)]},
+    }
+    if sales:
+        queries["by_mortgage"] = {**base, "group_by": ["mortgage"], "limit": 3, "metrics": [m("count"), m("median", money)]}
+    compile_spec(queries["totals"], today)  # resolve the place names once, before the parallel queries
+    with ThreadPoolExecutor(len(queries)) as pool:
+        futures = {name: pool.submit(lambda q: fetch(*compile_spec(q, today)), q) for name, q in queries.items()}
+        sections = {name: future.result() for name, future in futures.items()}
+    if sales:
+        from app.listings.tools import latest_sale_date
+
+        sections["data_through"] = [{"latest_registered_sale": latest_sale_date()}]
+    # The answer check sees at most 12 rows per evidence section: show no row it cannot verify.
+    sections["top_buildings"] = [r for r in sections["top_buildings"] if r.get("building")][:12]
+    from decimal import ROUND_HALF_UP, Decimal
+
+    for name, rows in sections.items():
+        for row in rows:
+            for key, value in row.items():  # whole AED, rounded once, so evidence and report show the same figure
+                if key.startswith("metric_") and value is not None:
+                    row[key] = int(Decimal(str(value)).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+            if "metric_1_count_none" in row and row["metric_1_count_none"] < _MIN_MEDIAN:  # hide medians of tiny groups
+                for key in [k for k in row if "_median_" in k]:
+                    row[key] = None
+    sections["method"] = [{"note": f"Medians of groups with fewer than {_MIN_MEDIAN} records are withheld (shown as "
+                                   "'not published'). Amounts are rounded half-up to whole AED. Counts are registered "
+                                   "transactions." + (" Off-plan/ready is the DLD registration status (development_status)."
+                                                      if sales else " Rents are Ejari-registered contracts.")}]
+    return sections
+
+
+def _aed(value, short=False) -> str:
+    if value is None:
+        return "not published"
+    value = float(value)
+    return f"AED {value / 1e6:,.2f}M" if short and value >= 1e6 else f"AED {int(value):,}"
+
+
+def _render_report(spec: dict, sections: dict, today: date) -> str:
+    sales = spec["table"] == "sales"
+    money, unit = ("price", "price_per_sqft") if sales else ("annual_rent", "rent_per_sqft")
+    noun = "sales" if sales else "rent contracts"
+    total = sections["totals"][0] if sections["totals"] else {}
+    count = int(total.get("metric_1_count_none") or 0)
+    place = ", ".join(spec.get("places") or []) or "Dubai"
+    lines = [f"## {place} registered {noun} report", f"Scope: {describe(spec, today)}", ""]
+    if not count:
+        return "\n".join(lines + [f"No registered {noun} matched this scope."])
+    lines += ["| Total " + noun + " | Total value | Median " + ("price" if sales else "annual rent") + " | Median per sq ft |",
+              "|---:|---:|---:|---:|",
+              f"| {count:,} | {_aed(total.get(f'metric_2_sum_{money}'), True)} | {_aed(total.get(f'metric_3_median_{money}'))} "
+              f"| {_aed(total.get(f'metric_4_median_{unit}'))} |", ""]
+    share = lambda n: f"{n / count * 100:.1f}%"
+
+    def table(title, rows, label, name_of, with_median=True, with_unit=False):
+        if not rows:
+            return
+        head = f"| {label} | {noun.capitalize()} | Share |" + (" Median |" if with_median else "") + (" Median per sq ft |" if with_unit else "")
+        lines.extend([f"### {title}", head, "|---|---:|---:|" + ("---:|" if with_median else "") + ("---:|" if with_unit else "")])
+        for r in rows:
+            n = int(r.get("metric_1_count_none") or 0)
+            cells = [name_of(r), f"{n:,}", share(n)]
+            if with_median:
+                cells.append(_aed(r.get(f"metric_2_median_{money}")))
+            if with_unit:
+                cells.append(_aed(r.get(f"metric_3_median_{unit}")))
+            lines.append("| " + " | ".join(cells) + " |")
+        lines.append("")
+
+    # DLD names carry stray "?" where a dash was lost ("AZIZI VENICE 13 ? BUILDING B").
+    title = lambda v: re.sub(r"\s\?\s", " - ", str(v)).title() if v not in (None, "") else "Not recorded"
+    table("By property type", sections["by_property_type"], "Property type", lambda r: title(r.get("property_type")), True, True)
+    if sales:
+        table("Off-plan vs ready", sections["by_status"], "DLD status",
+              lambda r: {"Off-Plan": "Off-plan", "Existing": "Ready (existing)"}.get(r.get("status"), title(r.get("status"))))
+        table("Cash vs mortgage", sections["by_mortgage"], "Financing",
+              lambda r: {"Yes": "Mortgage", "No": "Cash"}.get(r.get("mortgage"), "Not recorded"))
+    else:
+        table("New vs renewed contracts", sections["by_contract_type"], "Contract", lambda r: title(r.get("contract_type")))
+    beds = sorted(sections["by_bedrooms"], key=lambda r: (r.get("bedrooms") is None, r.get("bedrooms") or 0))
+    table("By bedrooms", beds, "Bedrooms", lambda r: "Not recorded" if r.get("bedrooms") is None
+          else "Studio" if int(r["bedrooms"]) == 0 else f"{int(r['bedrooms'])} bedroom")
+    table("Most active buildings", [r for r in sections["top_buildings"] if r.get("building")], "Building", lambda r: title(r.get("building")))
+    latest = (sections.get("data_through") or [{}])[0].get("latest_registered_sale")
+    lines.append(("Source: Dubai Land Department registered sales. Counts are registered transactions, not unique "
+                  "properties or listings; off-plan/ready is the DLD registration status." if sales else
+                  "Source: Ejari-registered rent contracts (Dubai Land Department). Counts are contracts, not unique units.")
+                 + f" Medians of fewer than {_MIN_MEDIAN} records are not published."
+                 + (f" Latest registered sale on record: {latest}." if latest else ""))
+    return "\n".join(lines)
+
+
+OBSERVE_PROMPT = """From these DLD report figures only, write "**Key observations**" and exactly three short bullets \
+(one line each) about what stands out: concentration, off-plan vs ready, unit mix, price levels. Quote figures exactly \
+as given (shares as %). No causes, forecasts or advice.
+
+Report:
+{report}"""
+
+
+async def answer(question: str, structured, generate, today: date | None = None) -> str | None:
+    """A written answer from DLD records, or None when the question is not a records question or fails."""
+    today = today or date.today()
+    try:
+        spec = json.loads(await structured(SPEC_PROMPT.format(today=today.isoformat(), question=question), spec_schema()))
+        if not spec.get("answerable"):
+            return None
+        from app.core.progress import report
+
+        report("fetching", f"Querying {describe(spec, today)}")
+        if spec["mode"] == "report":
+            sections = await asyncio.to_thread(_report_sections, spec, today)
+            text = _render_report(spec, sections, today)
+            record_evidence("dld_report", {"question": question, "scope": describe(spec, today), "sections": {
+                name: [{k: (float(v) if hasattr(v, "as_integer_ratio") and not isinstance(v, (int, float)) else v)
+                        for k, v in row.items()} for row in rows] for name, rows in sections.items()}})
+            report("writing", "Report built from DLD records; summarising")
+            if sections["totals"] and sections["totals"][0].get("metric_1_count_none"):
+                notes = (await generate(OBSERVE_PROMPT.format(report=text), max_output_tokens=300) or "").strip()
+                if notes:
+                    head, _, rest = text.partition("\n\n")
+                    first_table_end = rest.find("\n\n") + 2
+                    text = head + "\n\n" + rest[:first_table_end] + notes + "\n\n" + rest[first_table_end:]
+            return text
+        if spec["mode"] == "yield":
+            rows, sql = await asyncio.to_thread(_yield_rows, spec, today)
+        else:
+            sql, params = compile_spec(spec, today)
+            rows = await asyncio.to_thread(fetch, sql, params)
+        total = None
+        if spec["mode"] == "rows":  # a list shows the latest few; say how many match in all
+            count_sql, count_params = compile_spec({**spec, "mode": "aggregate", "group_by": [],
+                                                    "metrics": [{"fn": "count", "field": "none"}]}, today)
+            total = int((await asyncio.to_thread(fetch, count_sql, count_params))[0]["metric_1_count_none"])
+    except Exception:
+        _LOG.warning("DLD query failed for %r", question, exc_info=True)
+        return None
+    rows = [{re.sub(r"_none$", "", re.sub(r"^metric_\d+_", "", k)):
+             v for k, v in row.items()} for row in rows]  # "metric_1_count_none" -> "count", "..._median_price" -> "median_price"
+    rows = [{k: (v.isoformat() if hasattr(v, "isoformat") else float(v) if hasattr(v, "as_integer_ratio") and not isinstance(v, (int, float)) else v)
+             for k, v in r.items()} for r in rows]
+    scope = describe(spec, today)
+    record_evidence("dld_query", {"question": question, "scope": scope, "spec": spec, "definitions": (
+        "Source: Dubai Land Department (DLD) registers. Each sales row is one registered sale of one unit (count = units "
+        "sold). DLD has no townhouse type: townhouses are registered as Villa, so a townhouse question uses Villa. "
+        "Sales exclude records DLD flags as outliers, sales under AED 100,000, and non-land sales under AED 150 per sq ft "
+        "(likely data errors), so a highest/lowest figure is among these cleaned records: say so. "
+        "Each rents row is one Ejari-registered rent contract. Gross yield = median annual rent / median sale "
+        "price for the same unit type, before costs."), "sql": " ".join(sql.split()),
+                                  "rows_returned": len(rows), "total_matching_records": total,
+                                  "rows": rows[:25]})
+    _LOG.info("dld_query spec=%s rows=%d first=%s", json.dumps(spec)[:600], len(rows), json.dumps(rows[:2], default=str)[:300])
+    report("writing", f"Found {total:,} matching records; writing the answer" if total is not None
+           else "Calculated from the DLD records; writing the answer")
+    if spec["mode"] != "rows":
+        shown = f"{len(rows)} result rows, all shown; they are totals, not individual records, so never call them latest"
+    else:
+        by_date = spec.get("order_by") in ("", "date", None) and spec.get("order_dir", "desc") == "desc"
+        label = f"latest {len(rows)}" if by_date else \
+            f"top {len(rows)} sorted by {spec['order_by']} {'highest' if spec.get('order_dir') == 'desc' else 'lowest'} first"
+        shown = f"{len(rows)} records shown of {total:,} matching in total; describe them as the {label}, " \
+                "and give the total"
+    text = await generate(WRITE_PROMPT.format(question=question, scope=scope, count=shown,
+                                              rows=json.dumps(rows[:25], default=str)), max_output_tokens=600)
+    return (text or "").strip() or None

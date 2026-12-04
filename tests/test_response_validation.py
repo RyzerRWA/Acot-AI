@@ -188,7 +188,8 @@ def test_no_sse_or_voice_content_before_review_and_only_approved_text_after(monk
 
         async def collect():
             async for item in run.stream_acot("What did this rent for?", components, mode="voice"):
-                sent.append(item)
+                if item[0] != "progress":  # live steps carry no answer text
+                    sent.append(item)
 
         task = asyncio.create_task(collect())
         await asyncio.wait_for(started.wait(), timeout=1)

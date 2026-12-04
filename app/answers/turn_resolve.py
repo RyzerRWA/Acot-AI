@@ -396,6 +396,7 @@ For resale-only or secondary-sale evidence set constraint field=sale_segment, op
 This means recorded repeat transactions, not every completed sale and not verified current owner listings.
 Retain sale_segment through related count, median, filter edits and comparisons. Clear it only for an explicit
 request for all sales or a new independent cohort. Do not equate ready with resale or off-plan with first sale.
+For off-plan sales set constraint field=ready, operation=set, value=false; for ready/completed-property sales value=true.
 A filter-only edit to market activity keeps sales_stat, market_activity and the unchanged period.
 A chart of previously displayed records is a single chart action. A lookup needed only to build a chart
 belongs to the chart action. Include a list only when the user asks to see the records separately.
