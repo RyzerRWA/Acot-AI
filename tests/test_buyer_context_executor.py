@@ -41,7 +41,7 @@ def test_actual_buyer_executor_retains_budget_and_updates(monkeypatch):
     result=asyncio.run(execute('What if we travel without a car?',mem,{'requested_action':'recommend','buyer_context_action':'screen','buyer_context_hypothetical':True,'buyer_candidates':['Area A','Area B'], 'buyer_updates':[
         {'field':'transport','operation':'set','value':'without a car','quote':'without a car'}]}))
     assert 'Hypothetical' in result['fast_answer'] and len(calls)==2 and 'transport' not in mem.buyer_context
-    assert all(c['max_price']==180000000//102 and c['bedrooms']==2 for c in calls)
+    assert all(c['max_price']==180000000//104 and c['bedrooms']==2 for c in calls)
 
 
 def test_actual_buyer_executor_does_not_intercept_compound_plan():

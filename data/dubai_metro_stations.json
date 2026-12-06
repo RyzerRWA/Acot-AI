@@ -1,0 +1,270 @@
+{
+ "source": "OpenStreetMap contributors (ODbL), Dubai Metro network, fetched 2026-12-04",
+ "stations": [
+  {
+   "name": "ADCB",
+   "lat": 25.24451,
+   "lon": 55.298183
+  },
+  {
+   "name": "Abu Baker Al Siddique",
+   "lat": 25.270893,
+   "lon": 55.332755
+  },
+  {
+   "name": "Abu Hail",
+   "lat": 25.275416,
+   "lon": 55.34645
+  },
+  {
+   "name": "Airport Terminal 1",
+   "lat": 25.248477,
+   "lon": 55.352356
+  },
+  {
+   "name": "Airport Terminal 3",
+   "lat": 25.245027,
+   "lon": 55.359497
+  },
+  {
+   "name": "Al Fardan Exchange",
+   "lat": 25.088916,
+   "lon": 55.158173
+  },
+  {
+   "name": "Al Furjan",
+   "lat": 25.030474,
+   "lon": 55.152231
+  },
+  {
+   "name": "Al Garhoud",
+   "lat": 25.249482,
+   "lon": 55.33998
+  },
+  {
+   "name": "Al Ghubaiba",
+   "lat": 25.265035,
+   "lon": 55.28894
+  },
+  {
+   "name": "Al Jadaf",
+   "lat": 25.22491,
+   "lon": 55.333748
+  },
+  {
+   "name": "Al Nahda",
+   "lat": 25.273208,
+   "lon": 55.369476
+  },
+  {
+   "name": "Al Qiyadah",
+   "lat": 25.277585,
+   "lon": 55.352631
+  },
+  {
+   "name": "Al Qusais",
+   "lat": 25.262743,
+   "lon": 55.387273
+  },
+  {
+   "name": "Al Ras",
+   "lat": 25.268774,
+   "lon": 55.293623
+  },
+  {
+   "name": "Al Rigga",
+   "lat": 25.263347,
+   "lon": 55.323886
+  },
+  {
+   "name": "Baniyas Square",
+   "lat": 25.269174,
+   "lon": 55.307609
+  },
+  {
+   "name": "BurJuman",
+   "lat": 25.25499,
+   "lon": 55.303941
+  },
+  {
+   "name": "Burj Khalifa / Dubai Mall",
+   "lat": 25.201437,
+   "lon": 55.269545
+  },
+  {
+   "name": "Business Bay",
+   "lat": 25.191312,
+   "lon": 55.260398
+  },
+  {
+   "name": "Centrepoint",
+   "lat": 25.230311,
+   "lon": 55.391123
+  },
+  {
+   "name": "Creek",
+   "lat": 25.218881,
+   "lon": 55.339038
+  },
+  {
+   "name": "DMCC",
+   "lat": 25.070877,
+   "lon": 55.138711
+  },
+  {
+   "name": "Danube",
+   "lat": 25.00129,
+   "lon": 55.095709
+  },
+  {
+   "name": "Deira City Centre",
+   "lat": 25.254681,
+   "lon": 55.330261
+  },
+  {
+   "name": "Discovery Gardens",
+   "lat": 25.035257,
+   "lon": 55.145413
+  },
+  {
+   "name": "Dubai Airport Free Zone",
+   "lat": 25.269828,
+   "lon": 55.37515
+  },
+  {
+   "name": "Dubai Healthcare City",
+   "lat": 25.230953,
+   "lon": 55.322619
+  },
+  {
+   "name": "Dubai Internet City",
+   "lat": 25.102165,
+   "lon": 55.173901
+  },
+  {
+   "name": "Dubai Investment Park",
+   "lat": 25.005247,
+   "lon": 55.155665
+  },
+  {
+   "name": "Emirates",
+   "lat": 25.241061,
+   "lon": 55.36568
+  },
+  {
+   "name": "Emirates Towers",
+   "lat": 25.217231,
+   "lon": 55.279881
+  },
+  {
+   "name": "Energy",
+   "lat": 25.026312,
+   "lon": 55.101295
+  },
+  {
+   "name": "Equiti",
+   "lat": 25.126684,
+   "lon": 55.20792
+  },
+  {
+   "name": "Expo City Dubai",
+   "lat": 24.963493,
+   "lon": 55.146085
+  },
+  {
+   "name": "Financial Centre",
+   "lat": 25.210822,
+   "lon": 55.275532
+  },
+  {
+   "name": "Garmin",
+   "lat": 25.15563,
+   "lon": 55.228516
+  },
+  {
+   "name": "Gold Souq",
+   "lat": 25.276141,
+   "lon": 55.301675
+  },
+  {
+   "name": "Ibn Battuta",
+   "lat": 25.046679,
+   "lon": 55.117494
+  },
+  {
+   "name": "InsuranceMarket",
+   "lat": 25.114774,
+   "lon": 55.190886
+  },
+  {
+   "name": "Jumeirah Golf Estates",
+   "lat": 25.017792,
+   "lon": 55.163335
+  },
+  {
+   "name": "Life Pharmacy",
+   "lat": 24.977599,
+   "lon": 55.091074
+  },
+  {
+   "name": "Mall of the Emirates",
+   "lat": 25.121203,
+   "lon": 55.200447
+  },
+  {
+   "name": "National Paints",
+   "lat": 25.057877,
+   "lon": 55.127362
+  },
+  {
+   "name": "Oud Metha",
+   "lat": 25.24393,
+   "lon": 55.315894
+  },
+  {
+   "name": "Salah Al Din",
+   "lat": 25.270315,
+   "lon": 55.320828
+  },
+  {
+   "name": "Sharaf DG",
+   "lat": 25.258214,
+   "lon": 55.297478
+  },
+  {
+   "name": "Sobha Realty",
+   "lat": 25.079943,
+   "lon": 55.147542
+  },
+  {
+   "name": "Stadium",
+   "lat": 25.27791,
+   "lon": 55.361466
+  },
+  {
+   "name": "The Gardens",
+   "lat": 25.043502,
+   "lon": 55.135046
+  },
+  {
+   "name": "Union",
+   "lat": 25.266182,
+   "lon": 55.313751
+  },
+  {
+   "name": "World Trade Centre",
+   "lat": 25.224835,
+   "lon": 55.285119
+  },
+  {
+   "name": "e&",
+   "lat": 25.254734,
+   "lon": 55.401278
+  },
+  {
+   "name": "max",
+   "lat": 25.233594,
+   "lon": 55.292184
+  }
+ ]
+}

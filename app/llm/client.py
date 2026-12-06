@@ -1,12 +1,15 @@
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import time
 from collections import OrderedDict
 from threading import Lock
 
 from openai import AsyncOpenAI
+
+logger = logging.getLogger(__name__)
 
 from app.core.config import OPENAI_API_KEY, OPENAI_BASE_URL, chat_model, llm_chat_extras
 from app.subscription.token_usage import (
@@ -65,7 +68,7 @@ class OpenAIClient:
         self.max_output_tokens = int(
             os.getenv(
                 "OPENAI_MAX_OUTPUT_TOKENS",
-                "800",
+                "2000",
             )
         )
 
@@ -239,6 +242,8 @@ class OpenAIClient:
         prompt: str,
         max_output_tokens=None,
         response_format=None,
+        _retried=False,
+        reasoning_effort=None,
     ):
 
         response = await self.client.chat.completions.create(
@@ -255,9 +260,10 @@ class OpenAIClient:
                 if max_output_tokens is not None
                 else self.max_output_tokens
             ),
-            temperature=0,  # same question, same answer
+            # same question, same answer; reasoning mode only accepts the default temperature
+            **({} if reasoning_effort else {"temperature": 0}),
             **({"response_format": response_format} if response_format else {}),
-            **llm_chat_extras(model),
+            **{**llm_chat_extras(model), **({"reasoning_effort": reasoning_effort} if reasoning_effort else {})},
         )
 
         # -----------------------------------------------------
@@ -288,6 +294,14 @@ class OpenAIClient:
             raise RuntimeError(
                 "OpenAI returned no choices."
             )
+
+        cap = max_output_tokens if max_output_tokens is not None else self.max_output_tokens
+        if response.choices[0].finish_reason == "length":
+            logger.warning("LLM reply cut off at %s tokens (model=%s)", cap, model)
+            if not _retried:
+                # One retry with double room; a second cut-off falls through as-is.
+                return await self._generate_with_model(model, prompt, cap * 2, response_format, _retried=True,
+                                                      reasoning_effort=reasoning_effort)
 
         message = response.choices[0].message
 
@@ -375,6 +389,10 @@ class OpenAIClient:
                 None,
             ):
                 continue
+
+            if getattr(chunk.choices[0], "finish_reason", None) == "length":
+                # ponytail: streamed text is already sent; log only. Add continue-generation if this shows up in logs.
+                logger.warning("Streamed LLM reply cut off (model=%s)", model)
 
             delta = getattr(
                 chunk.choices[0],
@@ -505,6 +523,7 @@ class OpenAIClient:
         *,
         response_format=None,
         model_override=None,
+        reasoning_effort=None,
     ):
 
         if not prompt:
@@ -515,7 +534,7 @@ class OpenAIClient:
         model = model_override or self.model
 
         cache_key = self._cache_key(
-            prompt + (json.dumps(response_format, sort_keys=True) if response_format else ""),
+            prompt + (json.dumps(response_format, sort_keys=True) if response_format else "") + (reasoning_effort or ""),
             model,
         )
 
@@ -584,6 +603,7 @@ class OpenAIClient:
                                 max_output_tokens
                             ),
                             **({"response_format": response_format} if response_format else {}),
+                            reasoning_effort=reasoning_effort,
                         )
                     )
                 finally:
@@ -629,11 +649,12 @@ class OpenAIClient:
             f"Last error: {last_error}"
         ) from last_error
 
-    async def generate_structured(self, prompt: str, schema: dict, *, model_override=None) -> str:
-        return await self.generate(prompt, max_output_tokens=1200, response_format={
+    async def generate_structured(self, prompt: str, schema: dict, *, model_override=None, reasoning_effort=None) -> str:
+        # Reasoning tokens count against the cap, so leave room for them when reasoning is on.
+        return await self.generate(prompt, max_output_tokens=4000 if reasoning_effort else 1200, response_format={
             "type": "json_schema",
             "json_schema": {"name": "acot_route", "strict": True, "schema": schema},
-        }, model_override=model_override)
+        }, model_override=model_override, reasoning_effort=reasoning_effort)
 
     # =========================================================
     # STREAM

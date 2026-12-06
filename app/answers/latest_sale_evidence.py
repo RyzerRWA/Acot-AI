@@ -116,3 +116,32 @@ def render_record(name, row, today, filters):
     evidence = {"place": name, "latest_sale_date": sold.isoformat(), "record_date_gap_days": lag,
                 "source": source, "filters": filters, "sale": dict(row)}
     return "\n".join(lines), evidence
+
+
+_SEGMENT_STATUS = {"off_plan": "Off-Plan", "offplan": "Off-Plan", "off-plan": "Off-Plan", "first_sales": "Off-Plan",
+                   "ready": "Existing", "ready_sales": "Existing", "existing": "Existing"}
+
+
+_OFF_PLAN_WORDS = __import__("re").compile(r"off[\s-]?plan|under construction|primary|first[\s-]sales?|new launch", 2)
+
+
+def apply_sale_segment(scope: dict, decision: dict, constraints: dict, text: str = "") -> bool:
+    """Off-plan / ready (DLD development_status) and repeat-sale filters on a sales scope.
+    A planner "ready=false" that was set means off-plan only; one that was cleared drops the filter.
+    Returns False for a segment the sales table cannot filter."""
+    ready_op = (constraints.get("ready") or {}).get("operation")
+    if decision.get("ready") is False and ready_op == "set" and _OFF_PLAN_WORDS.search(text or ""):
+        scope["status"] = "Off-Plan"
+    elif decision.get("ready") is False or ready_op == "clear":
+        scope.pop("status", None)
+    segment = constraints.get("sale_segment") or {}
+    op, value = segment.get("operation"), str(segment.get("value") or "").strip().lower()
+    if op == "clear" or value == "all_sales":
+        scope.pop("repeat_sales", None)
+    elif op == "set" and value == "repeat_sales":
+        scope["repeat_sales"] = True
+    elif op == "set" and value in _SEGMENT_STATUS:
+        scope["status"] = _SEGMENT_STATUS[value]
+    elif segment and op != "keep":
+        return False
+    return True

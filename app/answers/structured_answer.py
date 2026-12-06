@@ -1659,7 +1659,8 @@ def _limit_browse_projects(question, projects, structured_summary):
     cap = max(1, min(cap, 20))
 
     if len(projects) > cap:
-        structured_summary["project_total"] = len(projects)
+        # Keep the search's real count: the list itself is capped (200 rows) and would understate it.
+        structured_summary["project_total"] = max(len(projects), structured_summary.get("project_total") or 0)
         projects = projects[:cap]
         structured_summary["projects"] = projects
     return projects, structured_summary, True

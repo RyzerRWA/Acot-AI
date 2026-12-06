@@ -72,6 +72,20 @@ def _similarity(matrix: np.ndarray, query) -> np.ndarray:
 
 async def project_text_evidence(question: str, project: dict, sheet: dict, embedder, generate) -> list[tuple[str, str]]:
     """Return original catalog passages only. The draft is used as a vector query."""
+    from app.retrieval import knowledge_search as ks
+
+    if ks.enabled() and project.get("key"):
+        query = re.sub(re.escape(project["name"]), "", question, flags=re.I).strip() or question
+        rows = await asyncio.to_thread(ks.search, query, location_keys=[project["key"]], limit=3)
+        labels = {"amenities": "Listed amenity", "amenities_web": "Amenity on the developer's website",
+                  "highlights": "Project highlight", "description": "Project description", "overview": "Project status",
+                  "layouts": "Unit layouts", "payment_plan": "Payment plan", "service_charges": "Service charges",
+                  "developer": "About the developer"}
+        # The passage text opens with "Name (Area) by Developer. "; quote the fact after it.
+        found = [(labels.get(r["chunk_type"], "Project data"), r["text"].split(". ", 1)[-1])
+                 for r in rows if (r.get("similarity") or 0) >= _QUERY_FLOOR]
+        if found:
+            return found[:2]
     if embedder is None or not (passages := _passages(sheet, project.get("description"))):
         return []
     query = re.sub(re.escape(project["name"]), "", question, flags=re.I).strip() or question
