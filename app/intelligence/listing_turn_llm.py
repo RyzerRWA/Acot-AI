@@ -33,7 +33,7 @@ The agent now says: {message}
 
 Rules:
 - Extract EVERY allowed field mentioned anywhere in the agent's message (even if they give multiple fields in a single paragraph), and put them into "patch". Never invent values.
-- Allowed fields: projectName, status (off_plan|ready), handover ("Q1 2028"), ownership (freehold|leasehold),
+- Allowed fields: projectName, status (off_plan|ready), handover ("Q1 2028"), ownership (buy|rent: "buy" when it is for sale, "rent" when it is for rent),
   developerName, developerPhone, developerEmail, community, unitTypes [{{id?, type, sizeMinSqft, sizeMaxSqft,
   priceFrom, unitsAvailable}}], views, amenities, description, videoUrl.
 - For developerPhone: extract only a real numeric phone number (digits, +, spaces, dashes, parentheses; 7-15 digits). Ignore words/placeholders like "Not confirmed", "Leave blank", or alphabetic vanity codes that aren't digits.

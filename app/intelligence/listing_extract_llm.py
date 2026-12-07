@@ -32,7 +32,7 @@ Reply with ONE JSON object and nothing else:
  "propertyType": "Apartment" / "Villa" / "Townhouse" / "Penthouse" / "Duplex" or null,
  "status": "off_plan" or "ready" or null,
  "handover": off-plan handover like "Q3 2028" or null,
- "ownership": "freehold" or "leasehold" or null,
+ "ownership": "buy" if it is for sale, "rent" if it is for rent, or null,
  "furnishing": "Furnished" / "Partly furnished" / "Unfurnished" or null,
  "availableFrom": availability date like "3 Dec 2026" or null,
  "serviceChargePerSqft": number in AED per sq ft (e.g. 16.75) or null,
