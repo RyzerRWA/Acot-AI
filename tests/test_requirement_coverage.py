@@ -128,6 +128,64 @@ def test_calendar_dates_and_budget_normalization_cover_paraphrasing():
     assert [status.status for status in statuses] == [Status.ADDRESSED, Status.ADDRESSED]
 
 
+def test_shown_cards_cover_paraphrased_comparison_and_pick_only_when_present():
+    from app.answers.requirement_coverage import Status, requirement_statuses
+
+    prepared = {"structured_summary": {"comparison": True},
+                "shown_comparison": {"compared_count": 3, "has_recommendation": True}}
+    requirements = (("comparison", "Put the options you first suggested side by side"),
+                    ("comparison", "Show how they stack up"),
+                    ("comparison", "tell me which you would pick"),
+                    ("comparison", "compare them on net rental yield"))
+    statuses = list(requirement_statuses(requirements, "A comparison table with a recommendation.", prepared))
+    assert [item.status for item in statuses] == [Status.VERIFIED] * 3 + [Status.UNVERIFIED]
+    prepared["shown_comparison"]["has_recommendation"] = False
+    pick, = requirement_statuses(requirements[2:3], "A comparison table.", prepared)
+    assert pick.status == Status.UNVERIFIED
+
+
+def test_verified_selection_answers_elliptical_match_request_but_not_an_extra_metric():
+    prepared = {"sale_selection": {"limit": 2}, "structured_summary": {"transactions": [
+        {"transaction_id": "a"}, {"transaction_id": "b"},
+    ]}}
+    answered = (("comparison", "Which two records fit those filters"),)
+    extra = (("comparison", "Which two records fit those filters and what are the annual service charges"),)
+    assert not coverage_note(answered, "The matching records are shown below.", prepared)
+    assert "service charges" in coverage_note(extra, "The matching records are shown below.", prepared)
+    prepared["structured_summary"]["transactions"][1]["transaction_id"] = "a"
+    assert "Still to verify" in coverage_note(answered, "The matching records are shown below.", prepared)
+
+
+def test_explained_availability_limit_does_not_hide_a_separate_evidence_request():
+    prepared = {"evidence_limitation_metric": "unit_availability"}
+    requirements = (("source", "Can recorded sales establish whether a flat is available for a viewing"),
+                    ("source", "link to the building report"))
+    reply = "A past transaction cannot establish current vacancy. You would need dated confirmation for the unit and a viewing time."
+    note = coverage_note(requirements, reply, prepared)
+    assert "recorded sales" not in note and "building report" in note
+    assert "recorded sales" in coverage_note(requirements, "The flat is ready.", prepared)
+
+
+def test_input_checklist_needs_operating_inputs_and_cannot_cover_a_source_request():
+    prepared = {"question": "What inputs do I need to estimate its net yield? Cite its last annual service charge."}
+    requirements = (("clarification", "What inputs do I need to estimate its net yield"),
+                    ("source", "cite its last annual service charge"))
+    reply = "To estimate it, collect the purchase price, expected annual rent and annual operating costs."
+    note = coverage_note(requirements, reply, prepared)
+    assert "inputs do I need" not in note and "last annual service charge" in note
+    assert "inputs do I need" in coverage_note(requirements, "To estimate it, collect the purchase price.", prepared)
+
+
+def test_sales_comparison_acknowledges_both_measures_but_not_an_extra_metric():
+    prepared = {"structured_summary": {"comparison": True},
+                "shown_comparison": {"compared_count": 2, "recorded_sales_basis": True}}
+    covered = (("comparison", "the median price actually paid and the number of transactions for each"),)
+    extra = (("comparison", "median sale prices and total sales count and service charges"),)
+    answer = "The table has recorded prices and transaction totals."
+    assert not coverage_note(covered, answer, prepared)
+    assert "service charges" in coverage_note(extra, answer, prepared)
+
+
 def test_existing_contextual_dso_alias_matches_actual_master_without_widening(monkeypatch):
     from app.retrieval import propai_catalog as catalog
 

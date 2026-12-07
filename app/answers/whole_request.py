@@ -136,10 +136,11 @@ def family_scenario(text):
 
 def family_answer(scope, today, resolve, browse):
     cap, beds, days = scope['budget'], scope['beds'], scope['days']
-    ceiling = cap * 100 // 102
+    from app.answers.regulations import BUYER_DLD_FEE_PCT
+    ceiling = cap * 100 // (100 + BUYER_DLD_FEE_PCT)
     lines = [f'**Keep the hard requirements:** {beds} bedrooms, AED {cap:,} all-in, possession by {today+timedelta(days=days)} (within {days} days).',
              f'School: {scope["school"]}; work: {scope["work"]}. The {days} days are a move-in deadline, not a commute limit.', '',
-             f'Conditional purchase-price ceiling before other costs: AED {ceiling:,}, assuming the published 2% buyer DLD share. Confirm the actual allocation and all costs. Start with completed homes; completion does not establish vacant possession.', '',
+             f'Conditional purchase-price ceiling before other costs: AED {ceiling:,}, assuming you pay the full {BUYER_DLD_FEE_PCT}% DLD registration fee, as buyers usually do. Confirm the split in the sale contract and all costs. Start with completed homes; completion does not establish vacant possession.', '',
              '| Candidate search area | Historical price screen | With car / without car |', '|---|---|---|']
     checked = []
     for role, place in [('school', scope['school']), ('work', scope['work'])]:

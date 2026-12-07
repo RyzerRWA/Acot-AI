@@ -10,7 +10,7 @@ from app.answers.compound_inputs import supplied_scenario, covers_action, reuse_
 @pytest.mark.parametrize('question, family, expected', [
     ('A flat costs AED 1.25m and rents for 92,500 annually. Give gross yield and explain what a buyer still needs for net yield.', 'gross_yield', ('7.40%', 'Mortgage payments')),
     ('Purchase price AED 800k, annual rent 56k. Calculate gross rental yield.', 'gross_yield', ('7.00%',)),
-    ('Price 1.5m, acquisition fees 90k, rent 120k, 5% vacancy, management 5% of collected rent, service charges 16k and maintenance 6k. Compute NOI and both net yields.', 'noi_yields', ('86,300', '5.75%', '5.43%')),
+    ('Price 1.5m, acquisition fees 90k, rent 120k, 5% vacancy, management 5% of collected rent, service charges 16k and maintenance 6k. Compute NOI and both net yields.', 'noi_yields', ('AED 114,000 collected', 'AED 5,700 for management', 'AED 27,700', '86,300', '5.75%', '5.43%', 'before borrowing costs')),
     ('Price 1m, acquisition fees 50k, annual rent 100k, vacancy 10%, management 10% of collected rent, service charges 8k and maintenance 3k. Calculate NOI and net yields.', 'noi_yields', ('70,000', '7.00%', '6.67%')),
     ('The promoter guarantees 12% on 900k for two years but charges a 130k premium. Compare the cash receipts with the premium and identify counterparty risks.', 'premium_receipts', ('216,000', '86,000', 'conditional arithmetic')),
     ('A promise of 10% of 600k for three years carries a 50k premium. Compare cash receipts.', 'premium_receipts', ('180,000','130,000')),

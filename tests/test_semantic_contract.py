@@ -42,7 +42,7 @@ def test_area_conversion_not_geographical_retrieval():
 def test_compounding_from_new_values():
     q='Initial value 800k, grows 8 percent every year, for three years. What would that be worth?'
     r=typed_calculation(q,plan('typed_compound_growth',[op('purchase_price','Initial value 800k',800000),op('growth_rate_pct','grows 8 percent every year',8),op('years','three years',3)],'exit_value'))
-    assert '1,007,769.60' in r.answer and 'not a forecast' in r.answer
+    assert '1,007,769.60' in r.answer and 'Actual future sale prices remain unknown' in r.answer
 
 
 @pytest.mark.parametrize('question,price,rent,field,p,r',[
@@ -67,6 +67,27 @@ def test_calculation_does_not_absorb_unrelated_market_or_secondary_action():
     assert typed_calculation(q,p) is None
     p=plan('typed_gross_yield',operands,'net_yield')
     assert typed_calculation(q,p).issue=='metric_mismatch'
+
+
+def test_gross_yield_grounds_short_quotes_and_discloses_receipt_assumption():
+    q = 'I pay AED 1,240,000 and collect AED 86,800 a year. Gross yield?'
+    operands = [op('purchase_price', 'AED 1,240,000', 1240000), op('annual_rent', 'AED 86,800 a year', 86800)]
+    result = typed_calculation(q, plan('typed_gross_yield', operands, 'gross_yield'))
+    assert '7.00%' in result.answer and 'If the stated receipts are gross rental income' in result.answer
+    unrelated = q.replace(' a year', ' a year in dividends')
+    assert typed_calculation(unrelated, plan('typed_gross_yield', operands, 'gross_yield')).answer is None
+
+
+def test_subject_recovers_only_from_consistent_entity_fields():
+    from app.answers.semantic_contract import normalize_subject
+
+    label = 'North Residence 2'
+    malformed = {'subject': label, 'project': label, 'entities': [{'kind': 'project', 'role': 'target', 'name': label}]}
+    normalized = normalize_subject(malformed)
+    assert normalized['subject'] == 'named_project' and normalized['project'] == label
+    assert normalize_subject({**malformed, 'subject': 'area', 'requested_action': 'project_detail'})['subject'] == 'named_project'
+    assert 'key' not in normalized['entities'][0]
+    assert plan_contract_issues(label, {**malformed, 'project': 'Another Building'}, set(), set()) == ('invalid_subject_type',)
 
 
 ALLOWED={'sales_count','calculate','search','chart'}
@@ -106,6 +127,30 @@ def test_duplicate_label_with_distinct_scope_cannot_silently_merge():
 def test_ordinary_single_plan_unchanged():
     assert not plan_contract_issues('What about JVC?',{'requested_action':'search'},ALLOWED,ROUTES)
     assert not plan_contract_issues('Hello',None,ALLOWED,ROUTES)
+
+
+@pytest.mark.parametrize("source_action, dependency, expected", [
+    ("search", 1, None),
+    ("search", None, None),
+    ("search", 2, "invalid_action_dependency"),
+    ("search", True, "invalid_action_dependency"),
+    ("sales_count", 1, "incompatible_action_dependency"),
+])
+def test_same_turn_comparison_dependency_must_point_to_an_earlier_search(source_action, dependency, expected):
+    from app.answers.turn_resolve import requested_actions
+
+    question = "Find two waterfront projects. Compare their sale prices."
+    plan = {"actions": [
+        action("Find two waterfront projects", source_action),
+        action("Compare their sale prices", "project_comparison", subject="shown_projects", depends_on=dependency),
+    ]}
+    found = plan_contract_issues(question, plan, ALLOWED | {"project_comparison"}, ROUTES)
+    if expected:
+        assert expected in found
+    else:
+        assert not found
+        grounded = requested_actions(question, plan)
+        assert [item.get("_action_index") for item in grounded] == ([1, 2] if dependency else [None, None])
 
 
 @pytest.mark.parametrize('amount,basis,value', [

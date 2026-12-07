@@ -188,7 +188,8 @@ def test_no_sse_or_voice_content_before_review_and_only_approved_text_after(monk
 
         async def collect():
             async for item in run.stream_acot("What did this rent for?", components, mode="voice"):
-                sent.append(item)
+                if item[0] != "progress":  # live steps carry no answer text
+                    sent.append(item)
 
         task = asyncio.create_task(collect())
         await asyncio.wait_for(started.wait(), timeout=1)
@@ -213,9 +214,10 @@ def test_no_sse_or_voice_content_before_review_and_only_approved_text_after(monk
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("second_verdict", ["PASS", "FAIL"])
-def test_retrieval_retry_uses_existing_router_and_discards_first_attempt(monkeypatch, second_verdict):
-    model = Model(_grade("FAIL", "data_retrieval"), _grade(second_verdict, "data_retrieval"))
+# FAIL with the area/filters check failed -> dead end; FAIL on wording only -> evidence-backed answer kept with a caveat.
+@pytest.mark.parametrize("second_verdict,second_checks", [("PASS", {}), ("FAIL", {"entities_and_constraints": "fail"}), ("FAIL", {})])
+def test_retrieval_retry_uses_existing_router_and_discards_first_attempt(monkeypatch, second_verdict, second_checks):
+    model = Model(_grade("FAIL", "data_retrieval"), _grade(second_verdict, "data_retrieval", **second_checks))
     components = _components(model)
     memory = components["conversation_memory"]
     memory.set_dialogue_state({"place": "Town Square"})
@@ -243,6 +245,10 @@ def test_retrieval_retry_uses_existing_router_and_discards_first_attempt(monkeyp
     assert "Wrong area" not in json.dumps(model.review_calls[1])
     if second_verdict == "PASS":
         assert result["answer"] == "Remraam answer"
+        assert memory.get_dialogue_state()["place"] == "Remraam"
+    elif not second_checks:
+        assert result["answer"].startswith("Remraam answer") and "could not be fully confirmed" in result["answer"]
+        assert prepared["response_judge_status"]["verdict"] == "KEPT_WITH_CAVEAT"
         assert memory.get_dialogue_state()["place"] == "Remraam"
     else:
         assert "verify the requested records" in result["answer"]

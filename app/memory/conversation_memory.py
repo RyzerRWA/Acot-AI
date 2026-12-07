@@ -94,6 +94,7 @@ class ConversationMemory:
         # ]
         # ---------------------------------------------------------
         self.active_candidates: List[Dict[str, Any]] = []
+        self.project_browse: Optional[Dict[str, Any]] = None
 
         # ---------------------------------------------------------
         # Last questions
@@ -102,6 +103,8 @@ class ConversationMemory:
         self.last_standalone_question: Optional[str] = None
         self.pending_place_choice: Optional[str] = None
         self.pending_project_choice: Optional[Dict[str, Any]] = None
+        self.pending_project_sales: Optional[Dict[str, Any]] = None
+        self.pending_project_comparison: Optional[Dict[str, Any]] = None
         self.buyer_brief: Optional[Dict[str, Any]] = None
         self.buyer_context: Dict[str, Any] = {}
         self.finance_scenario: Optional[Dict[str, Any]] = None
@@ -1825,6 +1828,16 @@ Rules:
                 turn["buyer_statements"] = buyer_statements
             if intent_attempt := retrieval_result.get("_intent_attempt"):
                 turn["intent_attempt"] = intent_attempt
+            if sales_scope := retrieval_result.get("_sales_search_scope"):
+                turn["sales_search_scope"] = sales_scope
+            if sale_projects := retrieval_result.get("_displayed_sale_projects"):
+                turn["displayed_sale_projects"] = sale_projects
+            if comparison := retrieval_result.get("_project_market_comparison"):
+                turn["project_market_comparison"] = comparison
+            if compared := retrieval_result.get("_compared_projects"):
+                turn["compared_projects"] = [{key: row[key] for key in (
+                    "id", "key", "name", "price", "price_kind", "sales_count", "community", "developer"
+                ) if key in row} for row in compared if row.get("name")]
 
         # An implicit "chart that" must not reuse an unrelated older analysis.
         if (self.dialogue_state.get("action") == "area_comparison"
@@ -1861,11 +1874,14 @@ Rules:
         }
 
         self.active_candidates = []
+        self.project_browse = None
 
         self.last_user_question = None
         self.last_standalone_question = None
         self.pending_place_choice = None
         self.pending_project_choice = None
+        self.pending_project_sales = None
+        self.pending_project_comparison = None
         self.buyer_brief = None
         self.buyer_context = {}
         self.finance_scenario = None

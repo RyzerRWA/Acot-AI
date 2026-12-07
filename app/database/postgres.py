@@ -69,7 +69,7 @@ def fetch(sql: str, params: tuple = ()) -> list[dict]:
     except Exception:
         record_property_rows(sql)
         raise
-    record_property_rows(sql, rows)
+    record_property_rows(sql, rows, params)
     return rows
 
 

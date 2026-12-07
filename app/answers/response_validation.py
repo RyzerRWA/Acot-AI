@@ -2,6 +2,7 @@
 import asyncio
 from dataclasses import asdict
 from decimal import Decimal, InvalidOperation
+import inspect
 import json
 import logging
 import os
@@ -22,12 +23,19 @@ QUALITY_CHECKS = ("clarity", "explanation", "usefulness", "presentation", "depth
 
 
 def judge_generator(client):
+    from functools import partial
+
     generate = getattr(client, "generate_structured", None)
-    model = os.getenv("ACOT_RESPONSE_JUDGE_MODEL", "").strip()
-    if generate and model:
-        from functools import partial
-        return partial(generate, model_override=model)
-    return generate
+    if not generate:
+        return None
+    model = os.getenv("ACOT_RESPONSE_JUDGE_MODEL", "").strip() or None
+    # With reasoning off the judge contradicts itself ("all matches are listed" + completeness: fail);
+    # a little reasoning makes its verdict follow its own checks. "none" restores the old behaviour.
+    effort = os.getenv("ACOT_RESPONSE_JUDGE_REASONING", "low").strip().lower()
+    accepts = inspect.signature(generate).parameters
+    extras = {key: value for key, value in (("model_override", model), ("reasoning_effort", effort))
+              if value and value != "none" and key in accepts}
+    return partial(generate, **extras) if extras else generate
 _URL = re.compile(r"https?://[^\s<>\"'\)]+")
 _EMAIL = re.compile(r"[\w.+-]+@[\w.-]+\.[a-z]{2,}", re.I)
 _PRIVATE_KEYS = {"email", "phone", "mobile", "contact", "apikey", "token", "accesstoken",
@@ -49,17 +57,19 @@ def timeout_seconds():
 
 
 def judge_schema():
+    # Generation follows this order: judge each check, explain, then decide. A verdict written first
+    # gets argued with in the reason ("…however, this is valid") instead of being derived from it.
     fields = {
-        "verdict": {"type": "string", "enum": list(VERDICTS)},
-        "stage": {"type": ["string", "null"], "enum": [*STAGES, None]},
-        "reason": {"type": "string"},
-        "missing": {"type": "array", "items": {"type": "string"}},
         "checks": {
             "type": "object",
             "properties": {key: {"type": "string", "enum": ["pass", "fail", "not_applicable", "unverified"]}
                            for key in (*CHECKS, *QUALITY_CHECKS)},
             "required": [*CHECKS, *QUALITY_CHECKS], "additionalProperties": False,
         },
+        "reason": {"type": "string"},
+        "missing": {"type": "array", "items": {"type": "string"}},
+        "stage": {"type": ["string", "null"], "enum": [*STAGES, None]},
+        "verdict": {"type": "string", "enum": list(VERDICTS)},
     }
     return {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
 
@@ -372,9 +382,12 @@ as a current event or used to make a numeric forecast.
 For developer_inventory receipts, use the full returned rows and their explicit filters. A captured layout
 price is not a live developer quote. A dated completed resale is not an active owner listing.
 If active listings were not checked, disclose that. Label any optional completed-sale context separately.
-For project_search_scope, use its exact filters and matches only for the historical project price screen.
+For project_search_scope, matches is the number of catalog projects matching its exact filters, shown_projects
+are the rows displayed (in display order), and price_basis defines every price and date in them.
 For conversation recall and user-supplied assumptions, verify against the current request and earlier user
 statements. When those statements are enough, the text can be fixed without reinterpreting the whole conversation.
+A table receipt's sorted_by is the query's ORDER BY and date_window its date filter: rows sorted by a date
+descending are the latest rows in that window, so "latest N" is supported.
 In typed property records, bedrooms=0 is a studio, including when the wider property type is "Unit".
 A greeting does not require external evidence.
 When available internal evidence should have been looked up but the handler did not retrieve the relevant
@@ -392,6 +405,9 @@ Do not write a repaired answer or an alternate question. Return only the request
 
 async def review(payload, generate_structured):
     """Return a structured grade, or None when the judge is unavailable or malformed."""
+    from app.core.progress import report
+
+    report("checking", "Checking every figure against the records")
     if generate_structured is None:
         return None
     try:
@@ -502,3 +518,32 @@ async def regenerate(payload, verdict, generate):
         "Do not invent facts, numbers, links or actions. Return answer text only.\n"
         + json.dumps({"request": payload, "defect": _bounded(verdict, length=420)}, ensure_ascii=False)
     ) or "").strip()
+
+
+# When the judge is not satisfied, a dead-end "I couldn't verify" reply is worse for the buyer than an
+# evidence-backed answer with a caveat. Keep the answer only when the judge found the question understood,
+# the numbers and the entities/filters right, and code confirms every number appears in the recorded evidence.
+_UNDERSTANDING_STAGES = frozenset({"question_understanding", "intent_routing", "conversation_context"})
+KEEP_CAVEAT = ("\n\n_Note: this answer is drawn from the records on file, but part of its wording or scope could not be "
+               "fully confirmed. Ask me to narrow it down if you need a confirmed figure._")
+
+
+_ALREADY_LIMITATION = re.compile(r"\s*I (?:couldn|could not|can(?:no|['’])t)|\s*I can [^.]{0,80}\bbut not\b", re.I)
+
+
+def keep_with_caveat(review, prepared, answer, question) -> bool:
+    from app.answers.project_facts import has_unverified_numbers
+
+    if not review or not answer or review.get("stage") in _UNDERSTANDING_STAGES:
+        return False
+    if _ALREADY_LIMITATION.match(answer):  # a dead end gains nothing from a caveat
+        return False
+    checks = review.get("checks") or {}
+    if checks.get("numbers") == "fail" or checks.get("entities_and_constraints") == "fail":
+        return False
+    evidence = (prepared or {}).get("response_judge_evidence") or {}
+    receipts = [row for row in evidence.get("retrieval_receipts") or []
+                if row.get("data") and row.get("source") != "property_lookup_error"]
+    if not receipts:
+        return False
+    return not has_unverified_numbers(answer, json.dumps(evidence, default=str, ensure_ascii=False), question)

@@ -1,5 +1,9 @@
 """Answer conversation questions from the buyer's own messages and saved brief."""
+from datetime import date
+
 from app.answers.intent_route import parse_budget_aed
+from app.answers.plan_scope import exact_period_note
+from app.answers.sales_window import window_note
 
 
 FIELDS = ("commitments", "budget", "preferences", "requirements", "history", "search_filters")
@@ -62,6 +66,28 @@ def acknowledge_statement(evidence):
     return "I’ll keep these details in mind for this conversation.\n" + "\n".join(f"- You said “{quote}”" for quote in quotes)
 
 
+def _sales_filter_recall(turns, evidence):
+    for index, _ in sorted(evidence, reverse=True):
+        scope = turns[index - 1].get("sales_search_scope")
+        if not scope:
+            continue
+        lines = [f"- Area or project: **{scope['place']}**"] if scope.get("place") else []
+        if scope.get("beds") is not None:
+            beds = scope["beds"]
+            lines.append(f"- Bedroom filter: **{'studio' if beds == 0 else beds}**")
+        if scope.get("sale_property_type"):
+            lines.append(f"- Property type: **{scope['sale_property_type']}**")
+        if scope.get("budget_aed") is not None:
+            operator = "below" if scope.get("strict_budget") else "at or below"
+            lines.append(f"- Price: **{operator} AED {scope['budget_aed']:,}**")
+        period = exact_period_note(scope.get("sales_scope")) or window_note(scope.get("sales_window") or {})
+        if not period and scope.get("year"):
+            year, month = scope["year"], scope.get("month")
+            period = f"\n\nPeriod: {date(year, month, 1):%B %Y}." if month else f"\n\nPeriod: {year}."
+        return "\n".join(lines) + period if lines else None
+    return None
+
+
 def render_recall(memory, decision):
     requested = tuple(dict.fromkeys(field for field in decision.get("recall_fields") or [] if field in FIELDS))
     if not requested:
@@ -91,6 +117,8 @@ def render_recall(memory, decision):
         elif field == "requirements" and saved:
             from app.answers.buyer_brief import _format_brief
             lines.append(_format_brief(saved))
+        elif field == "search_filters" and (filters := _sales_filter_recall(turns, evidence[field])):
+            lines.append(f"**{LABELS[field]}**\n{filters}")
         elif evidence[field]:
             verified = sorted(set(evidence[field]))
             if field == "budget":

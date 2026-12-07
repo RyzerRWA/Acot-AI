@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
+from math import isfinite
 from typing import Any
 
 from app.database.postgres import CLEAN_SALE
@@ -968,6 +969,7 @@ def rank_projects(
     ]
     if len(tied) > 1:
         names = [item["name"] for item in tied]
+        note = "Use your priorities and check comparable units to choose among the tied options."
         return {
             "ranked": items,
             "can_rank": True,
@@ -976,18 +978,12 @@ def rank_projects(
             "winner": None,
             "alternatives": tied,
             "why": active_factors,
-            "notes": [
-                f"{names[0]} and {names[1]} both look strong — choose by the layout and community feel you prefer."
-            ],
+            "notes": [note],
             "recommendation": {
                 "name": None,
                 "tied": names,
-                "why": [
-                    f"Both lead on {_factor_phrase(active_factors)}."
-                ],
-                "notes": [
-                    f"{names[0]} and {names[1]} both look strong — choose by the layout and community feel you prefer."
-                ],
+                "why": [f"These options share the top overall score across {_factor_phrase(active_factors)}."],
+                "notes": [note],
             },
         }
 
@@ -1046,117 +1042,140 @@ def rank_projects(
     }
 
 
+def _comparison_basis(item: dict, key: str) -> tuple | None:
+    """Compare matching evidence where the ranked row exposes its basis."""
+    row = item.get("row") or item
+    entity = row.get("entity_type") or "project"
+    scope = (item.get("bed_min"), item.get("bed_max")) if row.get("sale_evidence_scoped") else None
+    sale_basis = (scope, row.get("sales_window") or "12 months")
+    if key == "price":
+        if str(row.get("currency") or "AED").upper() != "AED":
+            return None
+        kind = item.get("price_kind")
+        if kind in {"rent", "yearly rent"}:
+            return entity, "yearly rent"
+        if kind == "recent_sale":
+            return entity, kind, sale_basis, row.get("sale_price_basis") or "median recorded transaction price"
+        return (entity, kind) if kind else None
+    if key == "size":
+        if str(row.get("size_unit") or "sqft").casefold() not in {"sqft", "sq ft", "ft2", "ft²"}:
+            return None
+        ranged = row.get("size_min") is not None or row.get("size_max") is not None
+        return entity, row.get("size_basis"), "range" if ranged else "sqft"
+    if key in {"sales_count", "last_sale"}:
+        return entity, sale_basis
+    if key == "rent_count":
+        return entity, row.get("rent_window"), row.get("rent_count") is not None
+    return (entity,)
+
+
+def _comparison_value(item: dict, key: str):
+    value = item.get(key)
+    if not isinstance(value, (int, float)) or not isfinite(value):
+        return None
+    if key == "handover" and not _is_future_stamp(value):
+        return None
+    if key in {"handover", "last_sale"}:
+        stamp = _handover_stamp(value)
+        return datetime.fromtimestamp(stamp).date() if stamp is not None else None
+    if value < 0 or (key in {"price", "size"} and value <= 0):
+        return None
+    if key in {"sales_count", "rent_count"} and value != int(value):
+        return None
+    return int(value)
+
+
 def _detail_why(
     item: dict | None,
     factors: list[str],
     *,
     alternatives: list[dict] | None = None,
-) -> list[str]:
-    """Concrete, comparative why lines using the winner vs the next option."""
-    item = item or {}
-    alt = None
-    for candidate in alternatives or []:
-        if isinstance(candidate, dict) and candidate.get("name"):
-            # Prefer a full ranked row with numbers when available.
-            if any(
-                candidate.get(key) is not None
-                for key in ("price", "size", "beds", "sales_count", "rent_count", "handover")
-            ):
-                alt = candidate
-                break
-            alt = alt or candidate
-    lines = []
-    for factor in factors[:5]:
-        if factor == "budget fit" and item.get("price"):
-            if alt and alt.get("price") is not None:
-                lines.append(
-                    f"Closer budget fit at AED {int(item['price']):,} vs "
-                    f"{alt['name']} at AED {int(alt['price']):,}"
-                )
-            else:
-                lines.append(f"Close to your budget at AED {int(item['price']):,}")
-        elif factor == "lower price" and item.get("price"):
-            if alt and alt.get("price") is not None:
-                lines.append(
-                    f"Lower recorded price at AED {int(item['price']):,} than "
-                    f"{alt['name']} at AED {int(alt['price']):,}"
-                )
-            else:
-                lines.append(f"Attractive recent price at AED {int(item['price']):,}")
-        elif factor == "more space" and item.get("size"):
-            if alt and alt.get("size"):
-                lines.append(
-                    f"Larger recorded size around {int(item['size']):,} sqft vs "
-                    f"{int(alt['size']):,} sqft for {alt['name']}"
-                )
-            else:
-                lines.append(f"Larger recorded size around {int(item['size']):,} sqft")
-        elif factor in {"more bedrooms", "bedroom fit"}:
+    used_factors: list[str] | None = None,
+    budget_aed: int | None = None,
+) -> tuple[list[str], list[str]]:
+    """Explain observable advantages and trade-offs without changing the ranking."""
+    if not item:
+        return [], []
+    candidates = [alt for alt in alternatives or [] if isinstance(alt, dict) and alt.get("name")]
+    reasons, tradeoffs = [], []
+    metrics = {
+        "lower price": ("price", "Price", "Lower price", "AED {:,}", True),
+        "more space": ("size", "Size", "Larger recorded size", "{:,} sqft", False),
+        "more recent sales activity": ("sales_count", "Recorded sales", "Higher recorded sales activity", "{:,} sales", False),
+        "active rental market": ("rent_count", "Rental contracts", "More recorded rental contracts", "{:,} contracts", False),
+        "earlier handover": ("handover", "Handover", "Earlier scheduled handover", "{:%d %b %Y}", True),
+        "latest recorded sale": ("last_sale", "Latest sale", "More recent recorded sale", "{:%d %b %Y}", False),
+    }
+    preferred = set(factors[:5])
+    requested = list(dict.fromkeys([*factors[:5], *(used_factors or [])]))
+    for factor in requested:
+        if factor not in metrics and factor not in {"budget fit", "bedroom fit"}:
+            continue
+        key, label, claim, display, lower = metrics.get(
+            factor, metrics["lower price"] if factor == "budget fit"
+            else ("bed_fit", "Bedroom fit", "Recorded bedroom match", "{}", False),
+        )
+        if key == "bed_fit":
             wanted = item.get("wanted_beds")
-            if wanted == 0:
-                lines.append("Fits the studio request")
-            elif wanted == 1:
-                lines.append("Fits the 1-bedroom request")
-            elif wanted:
-                lines.append(f"Fits the {int(wanted)}-bedroom request")
-            elif item.get("beds") is not None:
-                if alt and alt.get("beds") is not None:
-                    lines.append(
-                        f"Bedroom range includes {item['beds']:g} bedrooms vs "
-                        f"{alt['beds']:g} for {alt['name']}"
-                    )
-                else:
-                    lines.append(f"Bedroom range includes {item['beds']:g} bedrooms")
-            else:
-                lines.append(_why_line(factor))
-        elif factor == "earlier handover" and item.get("handover") and _is_future_stamp(item.get("handover")):
-            stamp = _month_year(item["handover"]) or "an earlier date"
-            if alt and alt.get("handover") and _is_future_stamp(alt.get("handover")):
-                other = _month_year(alt["handover"]) or "a later date"
-                lines.append(
-                    f"Earlier handover ({stamp}) than {alt['name']} ({other})"
-                )
-            else:
-                lines.append(f"Earlier handover timing ({stamp})")
-        elif factor == "latest recorded sale" and item.get("last_sale"):
-            stamp = _month_year(item["last_sale"]) or "this year"
-            if alt and alt.get("last_sale"):
-                other = _month_year(alt["last_sale"]) or "an earlier sale"
-                lines.append(
-                    f"Latest recorded sale {stamp} vs {other} for {alt['name']}"
-                )
-            else:
-                lines.append(f"Latest recorded sale {stamp}")
-        elif factor == "more recent sales activity" and item.get("sales_count"):
-            if alt and alt.get("sales_count") is not None:
-                lines.append(
-                    f"Stronger recent sales activity ({int(item['sales_count'])} sales) "
-                    f"than {alt['name']} ({int(alt['sales_count'])} sales)"
-                )
-            else:
-                lines.append(
-                    f"Strong sales and transaction activity "
-                    f"({int(item['sales_count'])} recent sales)"
-                )
-        elif factor == "active rental market" and item.get("rent_count"):
-            if alt and alt.get("rent_count") is not None:
-                lines.append(
-                    f"More active rental market ({int(item['rent_count'])} contracts) "
-                    f"than {alt['name']} ({int(alt['rent_count'])} contracts)"
-                )
-            else:
-                lines.append(
-                    f"Active rental market ({int(item['rent_count'])} rental contracts)"
-                )
-        elif factor == "readiness":
-            lines.append("Strong readiness / availability status on recorded project data")
+            if wanted is None:
+                continue
+
+            def value(row):
+                low = row.get("bed_min")
+                high = row.get("bed_max")
+                if low is None or high is None:
+                    return None
+                return low <= wanted <= high
         else:
-            lines.append(_why_line(factor))
-    return lines
+            def value(row):
+                return _comparison_value(row, key)
+
+        current = value(item)
+        basis = _comparison_basis(item, key)
+        if current is None or basis is None:
+            continue
+        match = next(
+            ((alt, other) for alt in candidates
+             if _comparison_basis(alt, key) == basis and (other := value(alt)) is not None),
+            None,
+        )
+        if match is None:
+            continue
+        alt, other = match
+        if current == other:
+            continue
+
+        if factor == "budget fit" and budget_aed and budget_aed > 0:
+            if current <= budget_aed and (other > budget_aed or budget_aed - current < budget_aed - other):
+                if factor in preferred:
+                    explanation = "within" if other > budget_aed else "closer to"
+                    reasons.append(
+                        f"**Budget fit:** AED {current:,} is {explanation} the AED {budget_aed:,} budget "
+                        f"compared with AED {other:,} for {alt['name']}."
+                    )
+        if key == "price" and basis[1] == "yearly rent":
+            claim = "Lower annual rent"
+        better = current < other if lower else current > other
+        if key == "bed_fit":
+            bedroom = "studio" if wanted == 0 else f"{wanted:g}-bedroom"
+            detail = (
+                f"The recorded range includes the requested {bedroom} category for "
+                f"{item['name'] if better else alt['name']} only."
+            )
+        elif better:
+            detail = f"{claim} ({display.format(current)}) than {alt['name']} ({display.format(other)})."
+        else:
+            detail = f"{alt['name']}: {claim} ({display.format(other)} vs {display.format(current)})."
+        line = f"**{label}:** {detail}"
+        if better and factor in preferred and (factor != "budget fit" or not budget_aed):
+            reasons.append(line)
+        elif not better and line not in tradeoffs:
+            tradeoffs.append(line)
+    return reasons, tradeoffs
 
 
-def format_footer(result: dict, *, intro: str | None = None) -> str:
-    """Positive Acot Recommend block for answers."""
+def format_footer(result: dict, *, intro: str | None = None, budget_aed: int | None = None) -> str:
+    """Explain the recommendation using the existing ranking evidence."""
     lines = []
     if intro:
         lines.append(intro)
@@ -1165,11 +1184,12 @@ def format_footer(result: dict, *, intro: str | None = None) -> str:
     winner = result.get("winner")
     ranked = result.get("ranked") or []
     if rec.get("tied"):
-        names = " and ".join(rec["tied"][:2])
+        tied = rec["tied"]
+        names = f'{", ".join(tied[:-1])} and {tied[-1]}' if len(tied) > 1 else tied[0]
         lines.append(f"**Acot Recommend:** {names}")
-        lines.append("**Why:**")
+        lines.extend(["", "**Why:**"])
         for item in rec.get("why") or [
-            "Both lead on a balanced mix of price, size, sales activity and rental activity."
+            "These options share the top overall score on the available factors."
         ]:
             lines.append(f"- {_why_line(item) if item in _WHY_LABELS else item}")
         for note in rec.get("notes") or result.get("notes") or []:
@@ -1184,13 +1204,11 @@ def format_footer(result: dict, *, intro: str | None = None) -> str:
             lines.append(
                 "**Acot Recommend:** Hold for stronger market evidence before picking a winner."
             )
-            lines.append("**Why:**")
+            lines.extend(["", "**What limits the comparison**"])
             for note in notes[:2]:
                 lines.append(f"- {note}")
             return "\n".join(lines)
-        lines.append("**Acot Recommend:** These projects are ready to compare in more detail.")
-        lines.append("**Why:**")
-        lines.append("- Each option brings useful price, size or market activity signals.")
+        lines.append("**Acot Recommend:** Compare the available figures before choosing a project.")
         return "\n".join(lines)
 
     # Prefer full ranked rows for vs-alternative facts (stubs only have name/id).
@@ -1204,11 +1222,18 @@ def format_footer(result: dict, *, intro: str | None = None) -> str:
         alt_rows = list(rec.get("alternatives") or [])
 
     lines.append(f"**Acot Recommend:** {name}")
-    lines.append("**Why this is the strongest match:**" if result.get("can_rank") else "**Why:**")
     why = rec.get("why") or result.get("why") or []
-    detail = _detail_why(winner, why, alternatives=alt_rows)
-    for item in detail:
-        lines.append(f"- {item}")
+    detail, tradeoffs = _detail_why(
+        winner, why, alternatives=alt_rows, used_factors=result.get("used_factors"), budget_aed=budget_aed,
+    )
+    if detail:
+        lines.extend(["", "**Why this is the strongest match:**" if result.get("can_rank") else "**Why:**"])
+        lines.extend(f"- {item}" for item in detail)
+    elif len(ranked) == 1:
+        lines.extend(["", "**Why:** The shortlist contains one option."])
+    if tradeoffs:
+        lines.extend(["", "**Trade-offs:**"])
+        lines.extend(f"- {item}" for item in tradeoffs)
     # Skip weak "Limited data: ranked on …" when concrete fact lines already explain.
     for note in rec.get("notes") or result.get("notes") or []:
         lower = str(note).lower()
@@ -1222,7 +1247,7 @@ def format_footer(result: dict, *, intro: str | None = None) -> str:
             str(alt.get("name") or "") for alt in alts[:3] if alt.get("name")
         )
         if alt_names:
-            lines.append(f"- Also worth reviewing: {alt_names}.")
+            lines.extend(["", f"Also worth reviewing: {alt_names}."])
     return "\n".join(lines)
 
 
@@ -1284,7 +1309,7 @@ def format_shortlist(result: dict, *, question: str | None = None, assumptions: 
             bits.append("limited sales/price data")
         lines.append(" — ".join(bits))
     lines.append("")
-    lines.append(format_footer(result))
+    lines.append(format_footer(result, budget_aed=slots.get("budget_aed")))
     return "\n".join(lines).rstrip()
 
 
@@ -1328,6 +1353,51 @@ def format_explain_on_screen(
     return "\n".join(lines).rstrip()
 
 
+def format_recorded_sales_comparison(projects: list[dict], metric: str) -> tuple[str, dict]:
+    """Compare only comparable recorded sale evidence on the selected cards."""
+    from app.retrieval.propai_catalog import RECENT_SALE_MONTHS
+
+    lines = [f"**Recorded sales in the last {RECENT_SALE_MONTHS} months**", "",
+             "| Project | Median recorded sale | Recorded sales |", "| --- | ---: | ---: |"]
+    evidence = []
+    for row in projects:
+        name = row["name"].replace("|", "\\|")
+        price, count = row.get("price"), row.get("sales_count")
+        if row.get("price_kind") == "recent_sale" and type(price) is int and price > 0 and type(count) is int and count > 0:
+            evidence.append((row, price, count))
+            lines.append(f"| {name} | AED {price:,} | {count:,} |")
+        else:
+            lines.append(f"| {name} | Unverified | Unverified |")
+    if len(evidence) != len(projects):
+        lines += ["", "I don’t have comparable prices and sales counts for every project, so I can’t rank the full list."]
+        return "\n".join(lines), {}
+
+    low = min(evidence, key=lambda item: (item[1], -item[2]))
+    active = min(evidence, key=lambda item: (-item[2], item[1]))
+    if metric in {"recorded_sale_price", "sale_price", "median_sale_price"}:
+        price = low[1]
+        cheapest = [row["name"] for row, candidate_price, _ in evidence if candidate_price == price]
+        lead = f"**{', '.join(cheapest)}** {'had' if len(cheapest) == 1 else 'tied for'} the lowest recorded median at **AED {price:,}**."
+        recommendation = {"name": cheapest[0], "id": low[0].get("id")} if len(cheapest) == 1 else {"tied": cheapest}
+        return "\n".join([lead, "", *lines]), recommendation
+    activity_first = metric in {"sale_count", "sales_activity", "recent_sales_activity"}
+    winner, price, count = active if activity_first else low
+    tied = [row["name"] for row, candidate_price, candidate_count in evidence
+            if (candidate_price, candidate_count) == (price, count)]
+    basis = "sales activity first, then recorded price" if activity_first else "recorded price first, then sales activity"
+    if len(tied) > 1:
+        lines += ["", "**Joint pick:** " + ", ".join(tied) + f", using {basis}."]
+        recommendation = {"tied": tied}
+    else:
+        lines += ["", f"**My pick is {winner['name']}**, using {basis}. Its median was AED {price:,} across {count:,} sales."]
+        recommendation = {"name": winner["name"], "id": winner.get("id")}
+    alternative, other_price, other_count = low if activity_first else active
+    if alternative is not winner:
+        lines.append(f"**Trade-off:** {alternative['name']} had {other_count:,} sales at a median of AED {other_price:,}.")
+    lines.append("These are historical project-level figures. Check comparable units and current asking prices before choosing.")
+    return "\n".join(lines), recommendation
+
+
 def format_compare_table(projects: list[dict], result: dict) -> str:
     """Side-by-side style text for named compare when not using structured snapshots."""
     items = result.get("ranked") or [features(row) for row in projects]
@@ -1360,6 +1430,10 @@ def format_compare_table(projects: list[dict], result: dict) -> str:
         return f"AED {int(item['price']):,} ({label})"
 
     def beds_cell(item):
+        row = item.get("row") or {}
+        low, high = row.get("bedroom_min"), row.get("bedroom_max")
+        if type(low) is int and type(high) is int and high > low:
+            return f"Studio to {high} bedrooms" if low == 0 else f"{low}–{high} bedrooms"
         beds = item.get("beds")
         if beds is None:
             return "—"
@@ -1422,17 +1496,23 @@ def format_compare_table(projects: list[dict], result: dict) -> str:
     else:
         score_cells = [f"{round(100 * (score - low) / (high - low))}%" for score in scores]
     rows.append("| Score | " + " | ".join(cell(value) for value in score_cells) + " |")
-    if rentals:
-        intro = (
-            f"Side-by-side comparison of {', '.join(names)} on "
-            + _factor_phrase(result.get("used_factors"))
-            + ":"
+    sections = [format_footer(result)]
+    winner = result.get("winner") or {}
+    recommendation = result.get("recommendation") or {}
+    if winner.get("size") and not recommendation.get("tied"):
+        alternative = next(
+            (item for item in result.get("alternatives") or []
+             if item.get("name") in names and item.get("size") and item["size"] > winner["size"]),
+            None,
         )
-    else:
-        intro = (
-            f"Side-by-side comparison of {', '.join(names)} on price, size, sales and rentals:"
-        )
-    return intro + "\n\n" + "\n".join(rows) + "\n\n" + format_footer(result)
+        if alternative:
+            sections.append(
+                f"**Trade-off:** {alternative['name']} has more recorded space "
+                f"({int(alternative['size']):,} sqft versus {int(winner['size']):,} sqft). "
+                "That may matter if floor area is a priority."
+            )
+    sections.append("**Comparison details**\n\n" + "\n".join(rows))
+    return "\n\n".join(sections)
 
 
 def tag_project(row: dict | None) -> str:
@@ -1560,7 +1640,7 @@ def format_ranked_picks(
         row = item.get("row") or item
         lines.append(_project_bullet(index, {**row, "name": item.get("name") or row.get("name")}))
     lines.append("")
-    lines.append(format_footer(ranked))
+    lines.append(format_footer(ranked, budget_aed=budget_aed if budget_aed is not None else slots.get("budget_aed")))
     if not ranked.get("can_rank"):
         lines.append(
             "Limited differentiating factors — only a few recorded fields differ between these options."
