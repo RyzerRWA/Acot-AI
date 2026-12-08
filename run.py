@@ -4671,6 +4671,12 @@ def _data_freshness_turn(question, understood=False, *, calendar_only=False, met
     }
 
 
+def _documents_evidence(info):
+    """The judge sees no links in a documents answer: the files go out as download cards beside the text."""
+    return {**info, "delivery": "Each listed file is attached under the answer as a download card with its own "
+            "signed link (valid about one hour); the answer text deliberately contains no links."} if info else info
+
+
 def _fast_answer(question, answer, projects=None, question_type="general"):
     """Response shape for an answer built straight from the data (no model call)."""
     summary = _empty_structured_summary()
@@ -10413,7 +10419,7 @@ async def _prepare_acot_turn_inner(
 
     # Calculations on the buyer's own numbers, laws, privacy/trust worries, "check your math" and "what have I
     # told you" are questions to answer, not searches: before every search path (ACOT QA R03/R04/R08-R10/R25).
-    from app.answers.advice_turn import advice_answer, advice_kind, document_cards, document_note, documents_block, live_vacancy_answer, verified_guidance
+    from app.answers.advice_turn import advice_answer, advice_kind, document_cards, document_note, documents_block, documents_missing, live_vacancy_answer, verified_guidance
     from app.answers.buyer_brief import answer_buyer_brief, apply_brief_resolution, is_brief_area_edit
     from app.answers.finance_calc import VerifiedCalculation, verified_finance_answer, verify_buyer_calculation
     from app.answers.net_income_comparison import answer_net_income_comparison
@@ -10445,8 +10451,8 @@ async def _prepare_acot_turn_inner(
             subject = document_subject(question)
             if subject:
                 evidence = await asyncio.to_thread(project_documents_for_question, question, exact_name=subject)
-                record_evidence("project_documents", evidence)
-                answer_text = documents_block(evidence, question)
+                record_evidence("project_documents", _documents_evidence(evidence))
+                answer_text = documents_block(evidence, question) or documents_missing(evidence)
                 doc_cards = document_cards(evidence)
                 if not answer_text:
                     status = "a matching project and official document" if not evidence else "an official document"
@@ -10457,8 +10463,8 @@ async def _prepare_acot_turn_inner(
                     )
             else:
                 evidence = await asyncio.to_thread(project_documents_for_question, question)
-                record_evidence("project_documents", evidence)
-                answer_text = documents_block(evidence, question)
+                record_evidence("project_documents", _documents_evidence(evidence))
+                answer_text = documents_block(evidence, question) or documents_missing(evidence)
                 doc_cards = document_cards(evidence)
         except Exception as exc:
             print(f"project documents unavailable: {type(exc).__name__}")
@@ -11644,9 +11650,9 @@ async def _public_search_turn(question, memory, working, language, status, answe
                 logging.getLogger("acot.validation").info("public_search_none question=%r", asked)
                 return None
             sources = found.get("sources") or []
-            text = ("This isn't in our platform records (DLD registers and project catalogue), so here is what "
-                    "public sources say:\n\n" + found["text"] + "\n\nSources: "
-                    + "; ".join(f"[{title}]({url})" for title, url in sources))
+            # No "Sources:" line in the answer (product decision); the judge still gets them as evidence below.
+            text = ("This isn't in our platform records, so the details below come from public information online "
+                    "and are not verified by ACOT:\n\n" + found["text"])
             with capture_evidence() as receipts:
                 record_evidence("public_web_search", {
                     "question_searched": asked, "answer_from_web_search": found["text"], "cited_sources": sources,
@@ -11666,6 +11672,13 @@ async def _public_search_turn(question, memory, working, language, status, answe
         logging.getLogger("acot.validation").info("public_search_rejected reason=%s", (review or {}).get("reason", "")[:300])
         return None
     logging.getLogger("acot.validation").info("public_search_answer was=%s now=%s", status.get("verdict"), review["verdict"])
+    # The web answer's text carries no links (web_context._parse strips them), so a PDF it cited (a brochure) goes out
+    # as a card.
+    def pdf_title(url):
+        name = re.sub(r"[-_]+", " ", url.split("?")[0].rsplit("/", 1)[-1][:-4]).strip()
+        return name if re.search(r"[a-z]{3}", name, re.I) and not re.fullmatch(r"[0-9a-f ]{12,}", name, re.I) else "PDF document"
+    prepared["documents"] = [{"document_title": pdf_title(url), "document_type": "public_document", "document_url": url}
+                             for _, url in sources if url.split("?")[0].lower().endswith(".pdf")]
     return {**_fast_answer(question, text), **prepared}, text, {**status, "verdict": review["verdict"],
                                                               "resolution": "public_web_search"}
 
@@ -11734,6 +11747,9 @@ async def _grade_and_correct_once(question, components, original_context, prepar
     payload = validation.evaluation_payload(question, original_context, prepared, answer, language)
     first = await validation.review(payload, structured)
     trail["first"] = first
+    if first and first["verdict"] not in validation.ACCEPTED:
+        logging.getLogger("acot.validation").info("judge_first verdict=%s stage=%s kind=%s reason=%r", first["verdict"],
+                                                  first.get("stage"), prepared.get("advice_kind"), str(first.get("reason"))[:300])
     if first and first["verdict"] in validation.ACCEPTED:
         return prepared, answer, working, {"verdict": first["verdict"], "initial": first["verdict"]}
     verified = validation.verified_template_verdict(prepared, answer, payload, first)
@@ -11815,9 +11831,11 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
             except Exception as exc:
                 logging.getLogger("acot.validation").warning("Validated chat stopped (%s)", type(exc).__name__)
                 prepared, answer, working, status = {}, None, {}, {"verdict": "UNAVAILABLE"}
-            if (rescued := await _dld_query_rescue(question, memory, working, language, status, answer)):
+            # An answer carrying our own brochure / floor-plan cards is never swapped for a web or DLD answer.
+            ours = any(d.get("document_type") == "official_document" for d in (prepared or {}).get("documents") or [])
+            if not ours and (rescued := await _dld_query_rescue(question, memory, working, language, status, answer)):
                 prepared, answer, status = rescued
-            if (searched := await _public_search_turn(question, memory, working, language, status, answer)):
+            if not ours and (searched := await _public_search_turn(question, memory, working, language, status, answer)):
                 prepared, answer, status = searched
         logging.getLogger("acot.validation").info(
             "answer_review initial=%s stage=%s final=%s repair=%s elapsed_ms=%s",

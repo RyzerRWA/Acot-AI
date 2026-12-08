@@ -1275,6 +1275,11 @@ def build_frontend_response(
         answer = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)",
                         lambda m: m[1] if m[2].split("?")[0] in doc_paths else m[0], answer)
 
+    # No "Source: …" sentence in what the user reads (product decision, 8 Dec); caveats after it on the line stay.
+    if isinstance(answer, str) and re.search(r"(?im)^[ \t]*\**sources?\**[ \t]*:", answer):
+        answer = re.sub(r"(?im)^[ \t]*\**sources?\**[ \t]*:[^\n]*?(?:\.(?=[ \t])|\.$|$)[ \t]*", "", answer)
+        answer = re.sub(r"\n{3,}", "\n\n", answer).strip()
+
     formatted_listings = [
         _format_listing_card(listing)
         for listing in (structured_summary.get("listings") or [])

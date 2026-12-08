@@ -660,7 +660,10 @@ def school_access_note(question: str, *, admission_check=False) -> str | None:
 # An ask FOR a document; "the brochure says 900 sq ft" is not one (ACOT QA AI-099).
 _DOCUMENT = re.compile(
     r"\b(?:find|show|send|get|share|open|download|need|want|link|where(?:'s| is| can i find))\b[\s\S]{0,40}?\b(?:brochures?|floor[\s-]?plans?)\b"
-    r"|\b(?:brochures?|floor[\s-]?plans?)\s+(?:for|of)\b",
+    r"|\b(?:brochures?|floor[\s-]?plans?)\s+(?:for|of)\b"
+    # "damac sun city brochure pls": the document is the last thing asked for
+    r"|\b(?:brochures?|floor[\s-]?plans?)(?:\s+(?:and|&)\s+(?:brochures?|floor[\s-]?plans?))?(?:\s+pdfs?)?"
+    r"(?:\s+(?:pls|plz|please))?[\s.?!]*$",
     re.I,
 )
 
@@ -712,6 +715,12 @@ def _document_label(doc: dict) -> str:
     return doc["kind"] + (f" {doc['n']} of {doc['of']}" if doc["of"] > 1 else "")
 
 
+def _file_type(doc: dict) -> str:
+    """Floor plans are often WEBP/JPG images, not PDFs (the judge failed answers that called them PDFs)."""
+    ext = str(doc.get("url") or "").split("?")[0].rsplit(".", 1)[-1].lower()
+    return "PDF" if ext == "pdf" else "image" if ext in {"webp", "jpg", "jpeg", "png"} else "file"
+
+
 def documents_block(info: dict | None, question: str = "") -> str | None:
     """The official documents for a brochure / floor-plan ask (ACOT QA R06, AI-013). The files themselves go out as
     download cards (document_cards): a signed link in the text loses its signature when the response judge
@@ -719,17 +728,34 @@ def documents_block(info: dict | None, question: str = "") -> str | None:
     docs = (info or {}).get("documents") or []
     if not docs:
         return None
-    bits = [b for b in (info.get("community"), f"developer {info['developer'].title()}" if info.get("developer") else None,
-                        info.get("status"), f"completion {info['completion']}" if info.get("completion") else None) if b]
+    bits = _project_bits(info)
     lines = [f"**Official documents for {info['project']}**" + (f" ({', '.join(bits)})" if bits else "") + ":", ""]
-    lines += [f"- {_document_label(doc)} (PDF)" for doc in docs]
+    lines += [f"- {_document_label(doc)} ({_file_type(doc)})" for doc in docs]
+    plans = [doc for doc in docs if doc["kind"] == "Floor plans"]
+    if re.search(r"\bpdfs?\b", question, re.I) and plans and all(_file_type(doc) == "image" for doc in plans):
+        lines.append("- The floor plans are on file as image files, not as a PDF.")
     if re.search(r"\bphase\b", question, re.I):
         phase = info.get("phase")
         lines.append(f"- Phase: {phase}." if phase else "- The exact phase is unverified in these documents.")
-    lines += ["", "Download them from the files below. Floor plans are filed per building; "
-              "ACOT cannot read page numbers inside the files, so open the floor plans to find the layout you need. "
-              "Download links stay valid for about an hour; ask again for fresh ones."]
+    lines += ["", "Download them from the files below."]
+    if re.search(r"\bpages?\b", question, re.I):  # the judge rejects this line as unsupported when nobody asked
+        lines.append("ACOT cannot read page numbers inside the files, so open them to find the layout you need.")
     return "\n".join(lines)
+
+
+def _project_bits(info: dict) -> list[str]:
+    return [b for b in (info.get("community"), f"developer {info['developer'].title()}" if info.get("developer") else None,
+                        info.get("status"), f"completion {info['completion']}" if info.get("completion") else None) if b]
+
+
+def documents_missing(info: dict | None) -> str | None:
+    """The project is on file but has no brochure or floor plans: say so with what we do know (the judge failed the
+    old "I can't confirm the developer" wording when the record names the developer)."""
+    if not info or info.get("documents"):
+        return None
+    bits = _project_bits(info)
+    return (f"I couldn’t find an official brochure or floor plan for **{info['project']}**"
+            + (f" ({', '.join(bits)})" if bits else "") + " in ACOT’s records. Ask the developer for the current brochure.")
 
 
 def document_cards(info: dict | None) -> list[dict]:
