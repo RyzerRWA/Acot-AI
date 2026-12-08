@@ -1365,12 +1365,12 @@ def format_recorded_sales_comparison(projects: list[dict], metric: str) -> tuple
         price, count = row.get("price"), row.get("sales_count")
         if row.get("price_kind") == "recent_sale" and type(price) is int and price > 0 and type(count) is int and count > 0:
             evidence.append((row, price, count))
-            lines.append(f"| {name} | AED {price:,} | {count:,} |")
+            lines.append(f"| {name} | **AED {price:,}** | {count:,} |")
         else:
             lines.append(f"| {name} | Unverified | Unverified |")
     if len(evidence) != len(projects):
-        lines += ["", "I don’t have comparable prices and sales counts for every project, so I can’t rank the full list."]
-        return "\n".join(lines), {}
+        lead = "Comparable sale prices and counts are missing for part of this list, so I can’t rank every project."
+        return "\n".join([lead, "", *lines]), {}
 
     low = min(evidence, key=lambda item: (item[1], -item[2]))
     active = min(evidence, key=lambda item: (-item[2], item[1]))
@@ -1379,23 +1379,24 @@ def format_recorded_sales_comparison(projects: list[dict], metric: str) -> tuple
         cheapest = [row["name"] for row, candidate_price, _ in evidence if candidate_price == price]
         lead = f"**{', '.join(cheapest)}** {'had' if len(cheapest) == 1 else 'tied for'} the lowest recorded median at **AED {price:,}**."
         recommendation = {"name": cheapest[0], "id": low[0].get("id")} if len(cheapest) == 1 else {"tied": cheapest}
-        return "\n".join([lead, "", *lines]), recommendation
+        return "\n".join([lead, "", *lines, "",
+                          "Use these past sale prices to compare budgets. Check current asking prices for comparable homes."]), recommendation
     activity_first = metric in {"sale_count", "sales_activity", "recent_sales_activity"}
     winner, price, count = active if activity_first else low
     tied = [row["name"] for row, candidate_price, candidate_count in evidence
             if (candidate_price, candidate_count) == (price, count)]
     basis = "sales activity first, then recorded price" if activity_first else "recorded price first, then sales activity"
     if len(tied) > 1:
-        lines += ["", "**Joint pick:** " + ", ".join(tied) + f", using {basis}."]
+        lead = "**Joint pick:** " + ", ".join(tied) + f", using {basis}."
         recommendation = {"tied": tied}
     else:
-        lines += ["", f"**My pick is {winner['name']}**, using {basis}. Its median was AED {price:,} across {count:,} sales."]
+        lead = f"**My pick is {winner['name']}**, using {basis}. Its median was **AED {price:,}** across **{count:,} sales**."
         recommendation = {"name": winner["name"], "id": winner.get("id")}
     alternative, other_price, other_count = low if activity_first else active
     if alternative is not winner:
         lines.append(f"**Trade-off:** {alternative['name']} had {other_count:,} sales at a median of AED {other_price:,}.")
     lines.append("These are historical project-level figures. Check comparable units and current asking prices before choosing.")
-    return "\n".join(lines), recommendation
+    return "\n".join([lead, "", *lines]), recommendation
 
 
 def format_compare_table(projects: list[dict], result: dict) -> str:

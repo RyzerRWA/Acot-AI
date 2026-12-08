@@ -1868,10 +1868,10 @@ def test_two_area_comparison_is_built_without_a_model(monkeypatch):
     monkeypatch.setattr(ac, "_facts", fake_facts)
     answer = ac.build_area_comparison("Dubai Marina", "Business Bay")
     assert "| Factor | Dubai Marina | Business Bay |" in answer
-    assert "| Starting prices | from AED 21,132,340 | from AED 650,000 (median AED 2,828,000) |" in answer
-    assert "Business Bay has more projects for sale (15 against 1)" in answer
+    assert "| Starting prices | **from AED 21,132,340** | **from AED 650,000 (median AED 2,828,000)** |" in answer
+    assert answer.startswith("**Business Bay** has more projects for sale (15 against 1)")
     assert "%" not in answer  # The fixture has no matched price-and-rent cohort for yield.
-    assert "Summary:" in answer
+    assert "- The better choice depends on your budget" in answer
 
 
 def _broker_rows():

@@ -8331,10 +8331,10 @@ async def _contextual_analysis_turn(question, components, decision):
     from app.answers.analytical_context import (
         NET_METRICS, REFERENCE, active_analysis, wants_scoped_comparison,
         scope_from_state, edited_scope, sales_comparison_rows, render_sales_comparison,
-        make_analysis, scope_label,
+        make_analysis, scope_label, is_explicit_area_sales_comparison, explain_sales_comparison, is_saved_sales_filter_edit,
     )
     from app.answers.area_comparison import areas_in
-    from app.retrieval.propai_catalog import exact_catalog_area, latest_sales
+    from app.retrieval.propai_catalog import exact_catalog_area, known_dubai_label, latest_sales
 
     memory = components.get("conversation_memory")
     if not hasattr(memory, "get_dialogue_state"):
@@ -8343,6 +8343,26 @@ async def _contextual_analysis_turn(question, components, decision):
     decision = decision or {}
     action, metric = decision.get("requested_action"), decision.get("requested_metric")
     prior = active_analysis(state)
+    if action == "area_comparison" and metric == "explain_comparison" and decision.get("information_source") == "conversation":
+        if not (prior and prior.get("status") == "verified" and prior.get("latest_kind") == "sales"
+                and prior.get("sales_rows") and decision.get("task_relation") in {"review", "continue"}):
+            return _analytical_reply(question, "I don’t have a verified sales comparison to explain. Which communities would you like me to compare?")
+        if decision.get("actions") or decision.get("secondary_actions"):
+            return None
+        try:
+            changed = edited_scope(prior["scope"], decision) != prior["scope"]
+        except (ValueError, TypeError, KeyError):
+            changed = True
+        def area_label(name):
+            return (known_dubai_label(name) or name).casefold()
+
+        known = {area_label(row["name"]) for row in prior["areas"]}
+        new_area = any(row.get("kind") == "area" and area_label(row.get("name") or "") not in known
+                       for row in decision.get("entities") or [])
+        if changed or new_area or decision.get("project") or decision.get("developer"):
+            return _analytical_reply(question, "The new filters or subjects need a fresh comparison before I can explain the results.")
+        record_evidence("contextual_sales_comparison", prior)
+        return _analytical_reply(question, explain_sales_comparison(prior), verified=True)
     if prior and action == "chart":
         # A new place or changed filter needs fresh evidence rather than cached figures.
         try:
@@ -8416,22 +8436,23 @@ async def _contextual_analysis_turn(question, components, decision):
         _store_analytical_result(memory, question, context)
         record_evidence("contextual_rent_comparison", {"scope": scope, "rows": rows,
                         "basis": "registered annual leases, same bedroom count; price cap matched to projects with completed-flat sales if supplied", "net_income_verified": False})
-        lines = [f"**{areas[0][0]} vs {areas[1][0]} — rental income**", "",
-                 "I can compare recorded gross annual rent, but actual net income requires unit-specific costs.",
-                 f"Rental scope: {scope_label(scope, rental=True)}.", "",
+        lead = "The available registered leases do not establish a comparable gross-rent lead."
+        limits = ["Calculating actual net income requires unit-specific costs."]
+        lines = [f"Rental scope: {scope_label(scope, rental=True)}.", "",
                  "| Community | Registered leases | Median annual rent (gross) |", "|---|---:|---:|"]
         for row in rows:
             rent = row["median_annual_rent"]
-            lines.append(f"| {row['area']} | {row['lease_count']:,} | {f'AED {rent:,.0f}' if rent is not None else 'Unavailable'} |")
+            lines.append(f"| {row['area']} | {row['lease_count']:,} | {f'**AED {rent:,.0f}**' if rent is not None else 'Unavailable'} |")
         if all(r["median_annual_rent"] is not None for r in rows):
             winner, other = sorted(rows, key=lambda r: r["median_annual_rent"], reverse=True)
             gap = winner["median_annual_rent"] - other["median_annual_rent"]
             if gap > 0:
-                lines += ["", f"**{winner['area']}** leads on sample gross annual rent by AED {gap:,.0f}. At full rent collection, that lead reverses if its annual owner costs exceed {other['area']}'s by more than that amount. With vacancy, compare the gap in collected rent instead."]
+                lead = f"**{winner['area']}** had a higher median gross annual rent by **AED {gap:,.0f}**."
+                limits.append(f"With full rent collection, that lead reverses if annual owner costs exceed {other['area']}'s by more than that amount. If a unit is vacant for part of the year, compare the rent actually collected.")
             else:
-                lines += ["", "The sample median rents are equal. Lower vacancy and owner costs would decide the net-income ranking."]
-        else:
-            lines += ["", "The available registered leases do not establish a comparable gross-rent lead."]
+                lead = "The two communities had the same median gross annual rent."
+                limits.append("Lower vacancy and owner costs would decide the net-income ranking.")
+        lines = [lead, "", *lines, "", *(f"- {limit}" for limit in limits)]
         if cap:
             lines += ["", "With the price cap, leases are matched to projects with qualifying completed-flat sales, not individual units."]
         else:
@@ -8442,24 +8463,53 @@ async def _contextual_analysis_turn(question, components, decision):
         if metric == "net_yield":
             lines.append("Net yield also requires each property's verified purchase cost.")
         return _analytical_reply(question, "\n".join(lines))
-    if not wants_scoped_comparison(question, state, decision):
+    explicit = is_explicit_area_sales_comparison(decision)
+    saved_edit = is_saved_sales_filter_edit(decision, prior)
+    if not (explicit or saved_edit or wants_scoped_comparison(question, state, decision)):
         return None
     from app.answers.plan_scope import comparison_names, resolve_sales_comparison_area
     from app.retrieval import propai_catalog as _catalog
     aliases = getattr(_catalog, "_REGISTERED_SALE_MASTERS", {})
     named = comparison_names(question, decision, await asyncio.to_thread(areas_in, question), aliases)
-    # Only carry forward the verified previous area, not the previous operation.
-    requested = list(dict.fromkeys([state["place"], *named])) if len(named) == 1 else named
-    if len(requested) != 2:
+    if saved_edit:
+        scopes = [(row["name"], row["level"]) for row in prior["areas"]]
+        def canonical_area(name):
+            return (known_dubai_label(name) or name).casefold()
+
+        known = {canonical_area(name) for name, _ in scopes}
+        if named and {canonical_area(name) for name in named} != known:
+            return None
+        targets = [item.get("name") for item in decision.get("entities") or ()
+                   if item.get("kind") == "area" and item.get("name")]
+        if decision.get("place"):
+            targets.append(decision["place"])
+        if any(canonical_area(name) not in known for name in targets):
+            return None
+        requested = [name for name, _ in scopes]
+    else:
+        # Only carry forward the verified previous area, not the previous operation.
+        requested = list(dict.fromkeys([state["place"], *named])) if not explicit and len(named) == 1 else named
+    if explicit and len(requested) < 2:
+        return None
+    if not (explicit or saved_edit) and len(requested) != 2:
         if not named:
             return _fast_answer(question, f"Which other community should I compare with {state['place']} using the same sales filters?")
         return _fast_answer(question, "Please specify two distinct communities for the same-filter comparison.")
-    scopes = await asyncio.gather(*(asyncio.to_thread(resolve_sales_comparison_area, name, exact_catalog_area, aliases) for name in requested))
-    if any(scope is None for scope in scopes) or scopes[0] == scopes[1]:
-        return _fast_answer(question, "I couldn’t verify two distinct community labels for this comparison.")
+    if not saved_edit:
+        scopes = await asyncio.gather(*(asyncio.to_thread(resolve_sales_comparison_area, name, exact_catalog_area, aliases) for name in requested))
+    if any(scope is None for scope in scopes):
+        return _fast_answer(question, "I couldn’t verify distinct community labels for this comparison.")
+    if explicit:
+        scopes = list(dict.fromkeys(scopes))
+    if len(scopes) < 2 or len(set(scopes)) != len(scopes):
+        return _fast_answer(question, "I couldn’t verify distinct community labels for this comparison.")
     try:
         from app.answers.plan_scope import comparison_date_decision
-        scope = edited_scope(scope_from_state(state), comparison_date_decision(question, decision, state))
+        base_state = {} if explicit else state
+        base_scope = prior["scope"] if saved_edit else scope_from_state(base_state)
+        scope = edited_scope(base_scope, comparison_date_decision(question, decision, base_state))
+        if explicit and not (scope.get("year") or scope.get("months") or scope["sales_scope"].get("date_from")):
+            scope["months"] = 12
     except (ValueError, TypeError, KeyError) as exc:
         return _fast_answer(question, str(exc))
     # Clear stale evidence even if a new comparison fails; keep its intended pair.
@@ -8469,13 +8519,13 @@ async def _contextual_analysis_turn(question, components, decision):
     except Exception:
         logging.getLogger("acot.chat").exception("Same-cohort sales comparison unavailable")
         _store_analytical_result(memory, question, context)
-        turn = _analytical_reply(question, "I couldn’t load comparable sales aggregates for both communities. I won’t substitute a recent transaction sample.")
+        turn = _analytical_reply(question, "I couldn’t load comparable sale figures for the requested communities. A sample of recent transactions would not answer this comparison.")
         turn["timing_ms"] = {"evidence_lookup_error": True}
         return turn
     context = make_analysis(scopes, scope, rows)
     _store_analytical_result(memory, question, context)
     record_evidence("contextual_sales_comparison", context)
-    answer = render_sales_comparison(rows, scope)
+    answer = render_sales_comparison(rows, scope, include_source=not saved_edit)
     for name in requested:
         if registered := aliases.get(name.casefold()):
             answer += f"\n\n{name} uses the recorded sales master label {registered}."
@@ -8566,6 +8616,24 @@ def _focused_project_reference(memory, decision, question):
             and identity.get("verified_sale_key")):
         return identity
     return None
+
+
+def _project_market_comparison_lead(projects, figures, field, label, *, currency):
+    values = [row.get(field) for row in figures]
+    if any(value is None for value in values):
+        if all(value is None for value in values):
+            return f"I couldn’t verify {label} for these projects under the selected filters."
+        return f"There isn’t enough evidence to compare {label} across all these projects."
+    highest = max(values)
+    lowest = min(values)
+    if highest == lowest:
+        value = _aed(highest) if currency else f"{highest:,}"
+        return f"These projects had the same {label} (**{value}**)."
+    leaders = " and ".join(project["name"] for project, value in zip(projects, values) if value == highest)
+    others = " and ".join(project["name"] for project, value in zip(projects, values) if value == lowest)
+    high = _aed(highest) if currency else f"{highest:,}"
+    low = _aed(lowest) if currency else f"{lowest:,}"
+    return f"**{leaders}** had the highest {label} (**{high}**). **{others}** had the lowest (**{low}**)."
 
 
 async def _scoped_project_market_comparison(question, memory, decision, *, pending=None, verified_project=None):
@@ -8794,7 +8862,12 @@ async def _scoped_project_market_comparison(question, memory, decision, *, pendi
                 mean = (row.get("statistics") or {}).get("mean")
                 values_row.append(_aed(mean) if mean is not None else "Unavailable")
     table = ["| " + " | ".join(header) + " |", "| " + " | ".join(["---"] * len(header)) + " |"]
-    table.extend("| " + " | ".join([project["name"].replace("|", "\\|"), *row]) + " |" for project, row in zip(projects, values))
+    for project, row in zip(projects, values):
+        cells = [project["name"].replace("|", "\\|")]
+        for column, cell in zip(header[1:], row):
+            highlight = cell.startswith("AED ") or (column in {"Latest sale", "Latest lease start"} and cell != "Unavailable")
+            cells.append(f"**{cell}**" if len(projects) > 1 and highlight else cell)
+        table.append("| " + " | ".join(cells) + " |")
     scope = f"{_bed_label(beds)}, " if beds is not None else ""
     scope += f"{home}, " if home else ""
     period = f"{start} to {(date.fromisoformat(end) - timedelta(days=1)).isoformat()}"
@@ -8830,6 +8903,33 @@ async def _scoped_project_market_comparison(question, memory, decision, *, pendi
         plain_method = "Each registered contract for one unit is counted once, and rents are shown per year."
         answer = f"{lead}\n\n" + "\n".join(line for line in details if line) + f"\n\n{meaning} {plain_method}"
     else:
+        if len(projects) > 1:
+            if not (income or newest):
+                rent_metrics = {"registered_rent", "median_rent", "annual_median_rent", "median_annual_rent",
+                                "rent_count", "rental_contract_count", "latest_lease_date"}
+                if leases and (not sales or metric in rent_metrics) and metric != "latest_lease_date":
+                    by_count = metric in {"rent_count", "rental_contract_count"}
+                    field, label = ("count", "registered rental contract count") if by_count else ("median", "median annual rent")
+                    compared = ([{"count": row.get("count", 0) if key else None} for key, row in zip(keys, figures)]
+                                if by_count else figures)
+                    lead = _project_market_comparison_lead(projects, compared, field, label, currency=not by_count)
+                elif sales:
+                    by_count = metric in {"sales_count", "sale_count", "transaction_count"} or action == "sales_count"
+                    field, label = ("count", "recorded sales count") if by_count else ("value", "median recorded sale price")
+                    compared = ([{"count": row.get("count", 0) if key else None} for key, row in zip(keys, sale_figures)]
+                                if by_count else sale_figures)
+                    if metric == "mean_sale_price":
+                        field, label = "mean", "average recorded sale price"
+                        compared = [row.get("statistics") or {} for row in sale_figures]
+                    lead = _project_market_comparison_lead(projects, compared, field, label, currency=not by_count)
+            if sale_figures and leases:
+                method += " Sale prices and annual rents are historical figures. Use comparable units when checking today's asking prices."
+            elif sale_figures:
+                method += " Use recorded prices as a guide when comparing current asking prices for similar homes."
+            elif leases:
+                method += " These are past registered rents. Current asking rents may differ."
+            if any(cell in {"Unavailable", "Unverified"} for row in values for cell in row):
+                method += " An unavailable figure means the records did not establish it under these filters."
         answer = f"{lead}\n\n" + "\n".join(table) + f"\n\n- **Scope:** {scope}{period}.\n- {method}"
     turn = _fast_answer(question, answer, projects=projects, question_type="comparison")
     turn["structured_summary"]["comparison"] = True

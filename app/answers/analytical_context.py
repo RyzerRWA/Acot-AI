@@ -16,6 +16,10 @@ SALES_METRICS = {None, "", "sale_statistics", "sales_statistics", "sale_count", 
                  "sale_volume", "transaction_count", "recorded_sale_price", "sale_price",
                  "median_sale_price", "median_price", "average_sale_price", "sales", "recent_sales", "market_activity"}
 NET_METRICS = {"net_income", "net_rental_income", "net_operating_income", "net_yield", "annual_net_income", "annual_net_rental_income"}
+AREA_SALE_COMPARISON_METRICS = {
+    "sale_statistics", "sales_statistics", "sale_count", "sales_count", "sale_volume", "transaction_count",
+    "recorded_sale_price", "sale_price", "median_sale_price", "median_price",
+}
 REFERENCE = re.compile(r"\b(?:those|these|that|same|previous|earlier|them|both|it|there)\b", re.I)
 COMPARE = re.compile(r"\b(?:compar\w*|versus|vs\.?|difference between)\b", re.I)
 
@@ -23,6 +27,36 @@ COMPARE = re.compile(r"\b(?:compar\w*|versus|vs\.?|difference between)\b", re.I)
 def active_analysis(state):
     value = state.get("analysis_context")
     return value if state.get("action") == "area_comparison" and isinstance(value, dict) else None
+
+
+def _is_area_sales_comparison(decision):
+    metrics = {decision.get("requested_metric"), *(decision.get("requested_metrics") or [])} - {None, ""}
+    return (decision.get("requested_action") == "area_comparison"
+            and decision.get("information_source") == "market"
+            and decision.get("subject") not in {"named_project", "shown_projects"}
+            and not (decision.get("project") or decision.get("developer") or decision.get("metric"))
+            and not (decision.get("actions") or decision.get("secondary_actions"))
+            and bool(metrics) and metrics <= AREA_SALE_COMPARISON_METRICS
+            and decision.get("stat") not in {"average", "mean"}
+            and set(decision.get("evidence_sources") or ()) <= {"sales", "catalog"})
+
+
+def is_explicit_area_sales_comparison(decision):
+    """Admit typed sale aggregates without requiring an earlier sales turn."""
+    return decision.get("task_relation") == "new" and _is_area_sales_comparison(decision)
+
+
+def is_saved_sales_filter_edit(decision, prior):
+    """Apply a typed filter edit to the previous verified group of communities."""
+    if not (prior and prior.get("latest_kind") == "sales" and prior.get("status") == "verified"
+            and decision.get("task_relation") == "continue" and _is_area_sales_comparison(decision)):
+        return False
+    edits = [item for item in decision.get("constraints") or () if item["operation"] != "keep"]
+    if (decision.get("areas_add") or decision.get("areas_remove") or any(item["field"] == "area" for item in edits)
+            or decision.get("result_positions") or decision.get("result_page")
+            or any(item.get("role") in {"replace", "exclude"} for item in decision.get("entities") or ())):
+        return False
+    return bool(edits or (decision.get("beds") is not None and decision["beds"] != prior["scope"].get("bedrooms")))
 
 
 def wants_scoped_comparison(question, state, decision):
@@ -179,6 +213,10 @@ def _number(value):
     return None
 
 
+def _sale_amount(amount):
+    return f"AED {Decimal(str(amount)).normalize():,f}"
+
+
 def sales_comparison_rows(areas, scope, reader):
     """One aggregate query per area, same filters for count AND median; no page limit."""
     rows = []
@@ -193,32 +231,71 @@ def sales_comparison_rows(areas, scope, reader):
     return rows
 
 
-def render_sales_comparison(rows, scope):
-    lines = ["**Comparable recorded sales**", "", f"Same filters: {scope_label(scope)}.", "",
+def render_sales_comparison(rows, scope, *, include_source=True):
+    findings = []
+    lines = [f"Same filters: {scope_label(scope)}.", "",
              "| Community | Recorded sales | Median sale price |", "|---|---:|---:|"]
     for row in rows:
         price = row["median_sale_price"]
-        lines.append(f"| {row['area']} | {row['sales_count']:,} | {f'AED {price:,.0f}' if price is not None else 'Unavailable'} |")
+        lines.append(f"| {row['area']} | {row['sales_count']:,} | {f'**{_sale_amount(price)}**' if price is not None else 'Unavailable'} |")
     if len(rows) == 2:
         a, b = rows
         if a["sales_count"] != b["sales_count"]:
             leader = max(rows, key=lambda row: row["sales_count"])
-            lines += ["", f"**{leader['area']}** has more recorded sales in this cohort. Volume is not the same as liquidity."]
+            findings.append(f"**{leader['area']}** had more recorded sales under these filters.")
         if all(row["median_sale_price"] is not None for row in rows):
             leader = max(rows, key=lambda row: row["median_sale_price"])
-            gap = abs(a["median_sale_price"] - b["median_sale_price"])
+            gap = abs(Decimal(str(a["median_sale_price"])) - Decimal(str(b["median_sale_price"])))
             if gap:
-                lines.append(f"**{leader['area']}** has the higher median recorded price by AED {gap:,.0f}.")
+                findings.append(f"**{leader['area']}** had the higher median recorded price by **{_sale_amount(gap)}**.")
+            else:
+                findings.append("The two communities had the same median recorded sale price.")
+    elif len(rows) > 2:
+        findings.append(_sale_price_takeaway(rows))
+    if any(row["median_sale_price"] is None for row in rows):
+        lines += ["", "A price comparison is incomplete where a median sale price is unavailable."]
+    if len({row["sales_count"] for row in rows}) > 1:
+        lines += ["", "The sales count shows how many transactions were recorded. It does not tell you how quickly a home will sell."]
     if (scope.get("sales_scope") or {}).get("repeat_sales") is True:
         lines += ["", "Repeat sales require a recorded earlier sale and at least two sales in the record history; this is not a complete measure of owner resales or live listings."]
-    lines += ["", "Source: Dubai Land Department sale records. Counts cover the full matching cohort, not the displayed sample; a median is not a valuation of a specific apartment."]
-    return "\n".join(lines)
+    lines += ["", "Counts include all recorded sales that matched the filters. The median is the middle sale price and can help you set a budget for similar homes. Check the current asking price for the specific apartment."]
+    if include_source:
+        lines += ["", "Source: Dubai Land Department sale records."]
+    return "\n".join([" ".join(findings) or "Here are the recorded sales under the same filters.", "", *lines])
 
 
 def make_analysis(areas, scope, rows, *, kind="sales", status="verified", rental_rows=None):
     return {"areas": [{"name": a, "level": l} for a, l in areas], "scope": deepcopy(scope),
             "sales_rows": deepcopy(rows), "latest_kind": kind, "status": status,
             "rental_rows": deepcopy(rental_rows or [])}
+
+
+def _sale_price_takeaway(rows):
+    priced = [row for row in rows if row["median_sale_price"] is not None]
+    lead = "The records don’t give a typical sale price for every community, so the full price comparison is incomplete."
+    if len(priced) == len(rows):
+        low = min(row["median_sale_price"] for row in priced)
+        high = max(row["median_sale_price"] for row in priced)
+        if low == high:
+            lead = f"The typical recorded sale price was the same in all these communities: **{_sale_amount(low)}**."
+        else:
+            cheapest = " and ".join(row["area"] for row in priced if row["median_sale_price"] == low)
+            highest = " and ".join(row["area"] for row in priced if row["median_sale_price"] == high)
+            lead = (f"**{cheapest}** had the lowest typical recorded sale price (**{_sale_amount(low)}**). "
+                    f"**{highest}** had the highest (**{_sale_amount(high)}**).")
+    return lead
+
+
+def explain_sales_comparison(context):
+    """Explain the saved, same-filter results without retrieving or quoting a prior answer."""
+    rows = context["sales_rows"]
+    details = []
+    for row in rows:
+        price = row["median_sale_price"]
+        value = f"**{_sale_amount(price)}**" if price is not None else "typical price unavailable"
+        details.append(f"- **{row['area']}:** {value}, {row['sales_count']:,} recorded sales.")
+    return "\n".join([_sale_price_takeaway(rows), "", *details, "", f"Same filters: {scope_label(context['scope'])}.",
+                      "The typical price is the middle recorded sale price. Use it as a budget guide and check what sellers are asking today."])
 
 
 def analysis_chart(context, metric=None):
