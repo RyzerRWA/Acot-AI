@@ -1268,6 +1268,12 @@ def build_frontend_response(
         for document in documents
         if isinstance(document, dict)
     ]
+    # The download cards carry the signed links. A copy in the text has lost its signature (the response judge strips
+    # query strings before a rewrite) and would 403, so only its label stays.
+    doc_paths = {d["url"].split("?")[0] for d in formatted_documents if d.get("type") == "official_document" and d.get("url")}
+    if doc_paths and isinstance(answer, str):
+        answer = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)",
+                        lambda m: m[1] if m[2].split("?")[0] in doc_paths else m[0], answer)
 
     formatted_listings = [
         _format_listing_card(listing)

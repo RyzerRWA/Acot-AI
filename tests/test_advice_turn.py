@@ -170,13 +170,31 @@ def test_calculations_come_from_code_not_the_model():
 
 def test_documents_block_lists_official_files():
     # R06 / AI-013: Surf's brochure and floor plans are on file and must be linked, not reported missing.
-    from app.answers.advice_turn import documents_block
+    from app.answers.advice_turn import document_cards, documents_block
 
     info = {"project": "Creek Beach - Surf", "community": "Dubai Creek Harbour", "developer": "DUBAI CREEK HARBOUR L.L.C",
             "status": "Secondary Ready", "completion": "Q1 2023", "documents": [
-                {"kind": "Official brochure", "url": "https://x/a.pdf", "file": "SURF DCH BROCHURE EN", "n": 1, "of": 1},
+                {"kind": "Official brochure", "url": "https://x/a.pdf?X-Amz-Signature=s", "file": "SURF DCH BROCHURE EN", "n": 1, "of": 1},
                 {"kind": "Floor plans", "url": "https://x/b1.pdf", "file": "SURF B1", "n": 1, "of": 2}]}
     text = documents_block(info)
-    assert "Official documents for Creek Beach - Surf" in text and "[SURF DCH BROCHURE EN](https://x/a.pdf)" in text
-    assert "Floor plans 1 of 2" in text
-    assert documents_block({"documents": []}) is None
+    assert "Official documents for Creek Beach - Surf" in text and "Floor plans 1 of 2" in text
+    # Signed links go out as download cards, never in the text the response judge can rewrite.
+    assert "https://" not in text
+    cards = document_cards(info)
+    assert cards[0] == {"document_title": "Official brochure · Creek Beach - Surf", "document_type": "official_document",
+                        "document_url": "https://x/a.pdf?X-Amz-Signature=s"}
+    assert len(cards) == 2
+    assert documents_block({"documents": []}) is None and document_cards(None) == []
+
+
+def test_document_links_in_text_keep_only_their_label():
+    # The judge's rewrite put back the unsigned brochure link (403); the card holds the signed one.
+    from app.answers.structured_answer import build_frontend_response
+
+    url = "https://b.s3.amazonaws.com/X/brochure.pdf"
+    answer = f"Download the [official brochure (PDF)]({url}). See [DLD](https://dubailand.gov.ae/x)."
+    docs = [{"document_title": "Official brochure · X", "document_type": "official_document",
+             "document_url": url + "?X-Amz-Signature=s"}]
+    response = build_frontend_response("q", "q", answer, "general", {}, docs)
+    assert response["answer"] == "Download the official brochure (PDF). See [DLD](https://dubailand.gov.ae/x)."
+    assert response["data"]["documents"][0]["url"].endswith("X-Amz-Signature=s")

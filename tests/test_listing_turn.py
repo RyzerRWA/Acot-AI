@@ -63,7 +63,7 @@ def test_extract_from_text_parses_uploaded_pdf_brochure(monkeypatch):
 
     def fake_complete(prompt, max_tokens=4000):
         captured["prompt"] = prompt
-        return '{"projectName": "Aura Gardens", "ownership": "freehold", "developerName": "Majid Al Futtaim"}'
+        return '{"projectName": "Aura Gardens", "ownership": "buy", "developerName": "Majid Al Futtaim"}'
 
     monkeypatch.setattr(extract_mod, "_complete_any", fake_complete)
     pdf_b64 = base64.b64encode(b"%PDF-1.4 sample brochure").decode("ascii")

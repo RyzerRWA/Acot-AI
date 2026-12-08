@@ -86,7 +86,7 @@ async def capture(url: str, timeout_ms: int = 45_000) -> dict:
                 if len(await page.inner_text("body")) > 500:
                     break
                 await page.wait_for_timeout(3_000)
-            if len(await page.inner_text("body")) <= 500 or re.search(r"security check|request blocked|access denied|incapsula|captcha", await page.title() + (await page.inner_text("body"))[:500], re.I):
+            if len(await page.inner_text("body")) <= 500 or re.search(r"security check|request blocked|access denied|incapsula|captcha|you have been blocked|attention required|just a moment", await page.title() + (await page.inner_text("body"))[:500], re.I):
                 raise PageCaptureError("This site blocks automatic reading, so ACOT can't import from it. Fill the form by hand.")
             # Galleries, lazy-loaded images and price widgets often load on scroll.
             for y in (1200, 2600, 4200):
@@ -186,6 +186,7 @@ async def capture(url: str, timeout_ms: int = 45_000) -> dict:
         finally:
             await browser.close()
 
+    embedded = [e for e in embedded if e]  # JSON.stringify gives undefined (None) for functions on window
     ld = [e for e in embedded if '"@context"' in e or '"@type"' in e]
     state = sorted((e for e in embedded if e not in ld and _score(e)), key=_score, reverse=True)
     api = [body for _, body in sorted(network, key=lambda x: x[0], reverse=True)]
