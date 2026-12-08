@@ -257,6 +257,13 @@ async def resolve_contextual_turn(question, memory, llm_generate, *, review=None
             "projects": [row["name"] for row in pending_sales["choices"]],
             "request": pending_sales["question"][:400],
         }
+    pending_information = getattr(memory, "pending_project_information", None)
+    if pending_information and pending_information["question"] == getattr(memory, "last_user_question", None):
+        context["pending_project_information"] = {
+            "request": pending_information["question"],
+            "projects": [row["name"] for row in pending_information["projects"]],
+            "missing": "Which project information the user wants",
+        }
     if attempted := {i: turn["intent_attempt"] for i, turn in enumerate(recent, 1) if turn.get("intent_attempt")}:
         context["prior_attempts"] = attempted
     if shown := [{k: p[k] for k in ("id", "key", "name") if p.get(k)} for p in _shown_projects(memory)[:8]]:

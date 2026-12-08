@@ -28,7 +28,7 @@ def sales_window(question: str | None, *, default_recent=True, reference_date=No
         if len(matched) == 1:
             month = matched.pop()
             return {"month": month, "year": reference_date.year - (month > reference_date.month)}
-    if default_recent and re.search(r"\b(?:recent(?:ly)?|lately|latest|newest|last year|past year)\b", text, re.I):
+    if default_recent and re.search(r"\b(?:recent(?:ly)?|lately|latest|newest|last year|past year|last Day)\b", text, re.I):
         return {"months": 12}
     return {}
 

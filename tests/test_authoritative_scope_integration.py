@@ -30,6 +30,48 @@ def setup(monkeypatch, run):
     return propai_catalog
 
 
+def test_multi_area_purchase_keeps_exact_scopes_and_pages_by_project_identity(monkeypatch):
+    import run
+    from app.memory.conversation_memory import ConversationMemory
+
+    catalog = setup(monkeypatch, run)
+    monkeypatch.setattr(catalog, "exact_catalog_area", lambda name: (name, {"The Greens": "master", "Al Safa": "area"}[name]))
+    monkeypatch.setattr(catalog, "developers_in_question", lambda question: [])
+    memory = ConversationMemory(None)
+    memory.buyer_context = {"location": {"value": "The Greens or Al Safa"}}
+    rows = [
+        {"name": "Garden Court", "id": "green", "key": "GREEN", "location_key": "GREENS_GARDEN COURT",
+         "price": 990_000, "price_kind": "recent_sale", "bedroom_min": 1, "bedroom_max": 1},
+        {"name": "Garden Court", "id": "safa", "key": "SAFA", "location_key": "SAFA_GARDEN COURT",
+         "price": 1_100_000, "price_kind": "recent_sale", "bedroom_min": 1, "bedroom_max": 1},
+    ]
+    calls = []
+
+    def browse(filters, *, limit, sort, skip_names):
+        calls.append((filters, limit, sort, skip_names))
+        return [row for row in rows if row["location_key"] not in (skip_names or ())][:limit], len(rows), None
+
+    monkeypatch.setattr(catalog, "browse_projects_near_budget", browse)
+    search = decision("search", subject="unspecified", task_relation="new", beds=1, budget_aed=1_200_000,
+                      ready=True, home_type="apartment", record_limit=1,
+                      entities=[{"kind": "area", "name": name, "role": "target"} for name in ("The Greens", "Al Safa")],
+                      constraints=[{"field": "budget_aed", "operation": "lt", "value": "1200000"}])
+    components = {"conversation_memory": memory}
+    first = asyncio.run(run._execute_plan_action("Show apartments based on my budget", components, search))
+    more = asyncio.run(run._execute_plan_action("Show the next one", components,
+                                               decision("page_next", subject="shown_projects")))
+    assert [project["id"] for project in first["structured_summary"]["projects"]] == ["green"]
+    assert [project["id"] for project in more["structured_summary"]["projects"]] == ["safa"]
+    filters, limit, sort, skip = calls[0]
+    assert filters["catalog_area_targets"] == (("The Greens", "master"), ("Al Safa", "area"))
+    assert filters["bedrooms"] == 1 and filters["property_types"] == ["apartment"] and filters["ready_only"]
+    assert filters["max_price"] == 1_200_000 and filters["exclusive_max_price"] and filters["strict_budget"]
+    assert filters["verify_recommendation_scope"] and (limit, sort, skip) == (1, "cheapest", None)
+    assert calls[1] == (filters, 1, sort, [rows[0]["location_key"]])
+    assert run._execute_multi_area_budget_search("Search in The Greens only", memory, search,
+                                                 "Search in The Greens only") is None
+
+
 def test_dependent_comparison_uses_exact_search_rows_and_keeps_its_cursor(monkeypatch):
     import run
     from app.memory.conversation_memory import ConversationMemory

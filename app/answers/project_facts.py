@@ -152,7 +152,7 @@ def unverified_price_reference(question: str, prior_question: str | None) -> str
     return None
 
 
-def project_choice(question: str, candidates: list[dict]) -> tuple[dict | None, str | None, list[str]]:
+def project_choice(question: str, candidates: list[dict], *, community: str | None = None) -> tuple[dict | None, str | None, list[str]]:
     """Use an explicitly named community to distinguish identical project names."""
     from app.retrieval.place_lock import norm_place
     from app.retrieval.propai_catalog import place_named
@@ -160,7 +160,7 @@ def project_choice(question: str, candidates: list[dict]) -> tuple[dict | None, 
     outside_name = question
     for name in {str(item["name"]) for item in candidates}:
         outside_name = re.sub(rf"(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])", " ", outside_name, flags=re.I)
-    area = place_named(outside_name)
+    area = (place_named(community) or community) if community else place_named(outside_name)
     if area and area.casefold() != "dubai":
         allowed = norm_place(area)
         within = [row for row in candidates if any(

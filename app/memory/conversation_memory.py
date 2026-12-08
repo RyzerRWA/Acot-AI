@@ -105,6 +105,7 @@ class ConversationMemory:
         self.pending_project_choice: Optional[Dict[str, Any]] = None
         self.pending_project_sales: Optional[Dict[str, Any]] = None
         self.pending_project_comparison: Optional[Dict[str, Any]] = None
+        self.pending_project_information: Optional[Dict[str, Any]] = None
         self.buyer_brief: Optional[Dict[str, Any]] = None
         self.buyer_context: Dict[str, Any] = {}
         self.finance_scenario: Optional[Dict[str, Any]] = None
@@ -1501,6 +1502,8 @@ Rules:
         self.last_standalone_question = (
             standalone_question
         )
+        if self.pending_project_information and self.pending_project_information["question"] != user_question:
+            self.pending_project_information = None
 
         # ---------------------------------------------------------
         # Resolve active entity.
@@ -1828,6 +1831,12 @@ Rules:
                 turn["buyer_statements"] = buyer_statements
             if intent_attempt := retrieval_result.get("_intent_attempt"):
                 turn["intent_attempt"] = intent_attempt
+            if project_identity := retrieval_result.get("_project_identity"):
+                turn["project_identity"] = dict(project_identity)
+                previous_sale_key = self.dialogue_state.get("sale_project_key")
+                if previous_sale_key and previous_sale_key != project_identity.get("verified_sale_key"):
+                    self.set_dialogue_state({"action": "general"})
+                    self.last_sale_projects = []
             if sales_scope := retrieval_result.get("_sales_search_scope"):
                 turn["sales_search_scope"] = sales_scope
             if sale_projects := retrieval_result.get("_displayed_sale_projects"):
@@ -1882,6 +1891,7 @@ Rules:
         self.pending_project_choice = None
         self.pending_project_sales = None
         self.pending_project_comparison = None
+        self.pending_project_information = None
         self.buyer_brief = None
         self.buyer_context = {}
         self.finance_scenario = None

@@ -838,6 +838,7 @@ def _order_projects(
     skip_names=None,
     rng=None,
     prefer_bedrooms=None,
+    skip_field="name",
 ) -> list[dict]:
     skip = {
         str(name).strip().lower()
@@ -846,7 +847,7 @@ def _order_projects(
     }
     remaining = [
         project for project in projects
-        if str(project.get("name") or "").strip().lower() not in skip
+        if str(project.get(skip_field) or "").strip().lower() not in skip
     ]
     if prefer_bedrooms is not None:
         wanted = int(prefer_bedrooms)
@@ -1003,18 +1004,29 @@ def agent_projects(
     if filters.get("key"):
         parts.append("key = %s")
         params.append(filters["key"])
+    area_targets = filters.get("catalog_area_targets") or ()
     communities = _expanded(filters.get("communities"))
     if communities:
         level = filters.get("catalog_place_level")
-        if level in {"master", "area"}:
-            keys = asked_keys(communities)
-            labels = keys + [
-                f"{name.upper()} ({alias.upper()})" for alias, name in ALIASES.items()
-                if alias.isalpha() and len(alias) <= 5 and name.upper() in keys
-            ]
-            column = "coalesce(nullif(btrim(master_project), ''), area)" if level == "master" else "area"
-            parts.append(f"upper(btrim({column})) = any(%s::text[])")
-            params.append(labels)
+        if area_targets or level in {"master", "area"}:
+            exact_groups = {}
+            for label, target_level in area_targets:
+                if target_level not in {"master", "area"}:
+                    return [], 0
+                exact_groups.setdefault(target_level, []).append(label)
+            if not area_targets:
+                exact_groups[level] = communities
+            clauses = []
+            for target_level, labels in exact_groups.items():
+                keys = asked_keys(_expanded(labels) if area_targets else labels)
+                aliases = [
+                    f"{name.upper()} ({alias.upper()})" for alias, name in ALIASES.items()
+                    if alias.isalpha() and len(alias) <= 5 and name.upper() in keys
+                ]
+                column = "coalesce(nullif(btrim(master_project), ''), area)" if target_level == "master" else "area"
+                clauses.append(f"upper(btrim({column})) = any(%s::text[])")
+                params.append(keys + aliases)
+            parts.append("(" + " or ".join(clauses) + ")" if area_targets else clauses[0])
         else:
             clause, extra = contains_place_sql(["master_project", "area", "name"], communities)
             parts.append(clause)
@@ -1119,19 +1131,20 @@ def agent_projects(
             ranked = "band_price desc nulls last, name"
         elif sort == "cheapest":
             ranked = "band_price asc nulls last, name"
+    distinct_project = "upper(location_key)" if area_targets else "upper(name)"
     rows = fetch(
         f"""
         select key, location_key, name, developer, area, master_project, offplan_status, end_date, description,
                agent_price_from, agent_bed_min, agent_bed_max, agent_handover
         from (
-            select distinct on (upper(name))
+            select distinct on ({distinct_project})
                    key, location_key, name, developer, area, master_project, offplan_status, end_date,
                    left(description, 400) as description,
                    agent_price_from, agent_bed_min, agent_bed_max, agent_handover{band_select}
             from {_UNIFIED_CATALOG_FROM}
             {band_join}
             where {where}
-            order by upper(name),
+            order by {distinct_project},
                      (key like 'agent_project_%%' or exists (select 1 from propai_project_images i where i.project_key = propai_projects.key)) desc,
                      (developer is not null) desc, name
         ) unique_projects
@@ -1147,13 +1160,13 @@ def agent_projects(
         total = len(rows)
     elif band_join:
         count = fetch(
-            f"select count(distinct upper(name))::int as n from {_UNIFIED_CATALOG_FROM} {band_join} where {where}",
+            f"select count(distinct {distinct_project})::int as n from {_UNIFIED_CATALOG_FROM} {band_join} where {where}",
             tuple([*band_params, *params]),
         )
         total = count[0]["n"] if count else len(rows)
     else:
         count = fetch(
-            f"select count(distinct upper(name))::int as n from {_UNIFIED_CATALOG_FROM} where {where}",
+            f"select count(distinct {distinct_project})::int as n from {_UNIFIED_CATALOG_FROM} where {where}",
             tuple(params),
         )
         total = count[0]["n"] if count else len(rows)
@@ -1276,6 +1289,7 @@ def agent_projects(
         limit,
         skip_names=skip_names,
         prefer_bedrooms=filters.get("bedrooms"),
+        skip_field="location_key" if area_targets else "name",
     )
     _attach_photos(projects)
     _attach_brochures(projects)

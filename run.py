@@ -1809,7 +1809,7 @@ def _relax_offer(payload, beds, place):
 
 
 def _execute_search_from_state(question, conversation_memory, *, more: bool = False, constraint_note=None,
-                               page_size=None):
+                               page_size=None, catalog_areas=()):
     """Re-run project browse from dialogue_state slots."""
     from app.answers.query_rewrite import has_exclusive_price_cap, is_fresh_filtered_browse, requires_developer_match
     from app.retrieval.propai_catalog import RECENT_SALE_MONTHS, browse_projects_near_budget
@@ -1822,7 +1822,14 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
     beds = state.get("beds")
     budget = state.get("budget_aed")
     payload: dict = {}
-    if place and str(place).strip().lower() != "dubai":
+    browse = getattr(conversation_memory, "project_browse", None) if more else None
+    saved_scope = (browse or {}).get("scope") or {}
+    if more and state.get("action") == "search" and place == saved_scope.get("place"):
+        catalog_areas = saved_scope.get("catalog_areas") or ()
+    if catalog_areas:
+        payload.update(communities=[name for name, _ in catalog_areas],
+                       catalog_area_targets=catalog_areas, verify_recommendation_scope=True)
+    elif place and str(place).strip().lower() != "dubai":
         payload["communities"] = [place]
         if state.get("catalog_place_level"):
             payload["catalog_place_level"] = state["catalog_place_level"]
@@ -1872,7 +1879,9 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
     if state.get("ready_only"):
         payload["ready_only"] = True
     skip = list(state.get("exclude_names") or [])
-    if more:
+    if more and catalog_areas:
+        skip = [row["location_key"] for page in browse["pages"] for row in page if row.get("location_key")]
+    elif more:
         items = getattr(conversation_memory, "active_candidates", None) or []
         skip = list(dict.fromkeys(skip + [
             str(item.get("name") or "").strip()
@@ -1926,9 +1935,12 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
             constraint_note += "\n\nI left out records where the project description or handover date conflicted with your filters."
     shown_fields = ("name", "developer_name", "community", "sub_community", "price", "price_kind", "last_sold_on",
                     "bedroom_min", "bedroom_max", "status", "handover_time")
+    cohort = " for the requested bedroom category" if catalog_areas and beds is not None else ""
+    if catalog_areas:
+        shown_fields += ("id", "key", "location_key", "sale_evidence_scoped")
     record_evidence("project_search_scope", {
         "filters": payload, "matches": total,
-        "price_basis": f"price = median recorded sale price per project over the last {RECENT_SALE_MONTHS} months; "
+        "price_basis": f"price = median recorded sale price per project{cohort} over the last {RECENT_SALE_MONTHS} months; "
                        "last_sold_on = that project's latest recorded sale",
         "sales_window_months": RECENT_SALE_MONTHS, "live_availability_checked": False,
         # The rows on screen, after ranking: the raw SQL sample is name-ordered and can miss them.
@@ -1936,6 +1948,16 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
     })
     if not rows:
         where = place or "Dubai"
+        if catalog_areas and not more:
+            filters = ", ".join(_applied_filters(payload, beds, place))
+            return _fast_answer(
+                question,
+                f"I found no projects in {where} that match all these filters: {filters}. "
+                f"The budget check used median recorded sales over the last {RECENT_SALE_MONTHS} months"
+                + (" for the requested bedroom category" if beds is not None else "")
+                + ". Current asking prices and availability were not checked.",
+                question_type="search",
+            )
         return {
             "question": question,
             "standalone_question": question,
@@ -1990,7 +2012,9 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
         summary["project_total"] = len(rows)
     else:
         summary["project_total"] = total or len(rows)
-    shown = skip + [str(row.get("name") or "").strip() for row in rows if row.get("name")]
+    shown = (list(state.get("exclude_names") or []) if catalog_areas else skip) + [
+        str(row.get("name") or "").strip() for row in rows if row.get("name")
+    ]
     saved = _set_dialogue_state(
         conversation_memory,
         {
@@ -2006,7 +2030,8 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
     if conversation_memory is not None and saved and not summary.get("budget_miss"):
         previous_browse = getattr(conversation_memory, "project_browse", None)
         pages = previous_browse["pages"] if more and previous_browse else []
-        conversation_memory.project_browse = {"scope": saved, "pages": [*pages, [dict(row) for row in rows]]}
+        browse_scope = {**saved, "catalog_areas": catalog_areas} if catalog_areas else saved
+        conversation_memory.project_browse = {"scope": browse_scope, "pages": [*pages, [dict(row) for row in rows]]}
     return {
         "question": question,
         "standalone_question": question,
@@ -2277,6 +2302,16 @@ def _verified_project_reply(question, answer, project):
     return _fast_answer(question, answer, projects=[_verified_project_card(project)], question_type="search")
 
 
+def _with_project_identity(turn, project):
+    if project and project.get("key"):
+        identity = {**_verified_project_card(project), "verified_sale_key": project["key"]}
+        turn["retrieval_result"]["_project_identity"] = identity
+        for rows in (turn["structured_summary"]["projects"], turn["retrieval_result"]["structured_data"]["projects"]):
+            if not rows:
+                rows.append(dict(identity))
+    return turn
+
+
 def _catalog_only_project_turn(question, name):
     from app.answers.project_facts import project_choice
     from app.retrieval.propai_catalog import catalog_only_project_candidates, community_qualified_project_candidates, latest_sales
@@ -2413,7 +2448,7 @@ async def _knowledge_turn(question, conversation_memory, components=None):
     return turn
 
 
-async def _named_project_turn(question, conversation_memory, components=None):
+async def _named_project_turn(question, conversation_memory, components=None, *, decision=None):
     """A question that names one project, or asks amenities of the projects on screen.
 
     Runs before the on-screen / follow-up handlers so "starting price of Serenz by Danube" answers
@@ -2437,7 +2472,12 @@ async def _named_project_turn(question, conversation_memory, components=None):
     sale_projects = getattr(conversation_memory, "last_sale_projects", None) or []
     project_name = sale_projects[0].get("name") if len(sale_projects) == 1 else entities.get("project")
     text = resolve_project_fact_reference(question or "", project_name)
-    asked_name = explicit_fact_subject(text)
+    decision = decision or {}
+    planned_name = decision.get("project") if (decision.get("subject") == "named_project"
+                                                or decision.get("requested_action") == "search") else None
+    focus = _focused_project_reference(conversation_memory, decision, text)
+    use_plan = planned_name and (planned_name.casefold() in text.casefold() or focus)
+    asked_name = planned_name if use_plan else explicit_fact_subject(text)
     if _PROJECT_TURN_SKIP.search(text) or (not asked_name and comparison_pair(text)):
         return None
     llm_generate = _llm_generate_from(conversation_memory, components)
@@ -2445,7 +2485,9 @@ async def _named_project_turn(question, conversation_memory, components=None):
     if llm_generate is None and not asked_name and not content_lookup and not _DEFINITIONAL_ASK.match(text):
         return None
     try:
-        candidates = await asyncio.to_thread(project_mention_candidates, text)
+        candidates = await asyncio.to_thread(exact_project_candidates, asked_name) if use_plan else []
+        if not candidates and not focus:
+            candidates = await asyncio.to_thread(project_mention_candidates, text)
     except Exception:
         if asked_name:
             return _fast_answer(text, "I couldn’t verify that project right now. Please try again.")
@@ -2458,14 +2500,18 @@ async def _named_project_turn(question, conversation_memory, components=None):
         }
         candidates = [candidate for candidate in candidates
                       if re.sub(r"[^a-z0-9]+", "", candidate["name"].casefold()) in exact_names]
-        if not candidates:
+        if not candidates and not focus:
             try:
                 candidates = await asyncio.to_thread(exact_project_candidates, bare_name)
             except Exception:
                 return _fast_answer(text, "I couldn’t check that project right now. Please try again.")
     project = None
+    if focus:
+        candidates = [row for row in candidates if row.get("key") == focus["verified_sale_key"]]
     if candidates:
-        project, clarify, communities = await asyncio.to_thread(project_choice, text, candidates)
+        community = _explicit_project_community(decision, text) if use_plan else None
+        choice_scope = {"community": community} if community else {}
+        project, clarify, communities = await asyncio.to_thread(project_choice, text, candidates, **choice_scope)
         if clarify:
             if communities and conversation_memory is not None:
                 conversation_memory.pending_project_choice = {"question": text, "communities": communities}
@@ -2501,7 +2547,7 @@ async def _named_project_turn(question, conversation_memory, components=None):
     if project and asked_name and not re.search(r"\b(?:starting price|amenit(?:y|ies)|have|offer\w*|layouts?)\b", text, re.I):
         answer = verified_fact_answer(text, project, {})
         if answer:
-            return _verified_project_reply(text, answer, project)
+            return _with_project_identity(_verified_project_reply(text, answer, project), project)
 
     if llm_generate is None and not (project and (asked_name or content_lookup)):
         if project:
@@ -2523,8 +2569,8 @@ async def _named_project_turn(question, conversation_memory, components=None):
             )
             if turn and turn["structured_summary"].get("projects"):
                 turn["fast_answer"] = overview
-                return turn
-            return _verified_project_reply(text, overview, project)
+                return _with_project_identity(turn, project)
+            return _with_project_identity(_verified_project_reply(text, overview, project), project)
         verified = verified_fact_answer(text, project, sheet) if asked_name else None
         if content_lookup and not (verified and has_direct_amenity_evidence(text, sheet)):
             retriever = (components or {}).get("pgvector_retriever")
@@ -2532,11 +2578,11 @@ async def _named_project_turn(question, conversation_memory, components=None):
             if evidence:
                 record_evidence("project_document_passages", evidence)
                 answer = format_project_text_evidence(text, project["name"], evidence)
-                return _verified_project_reply(text, answer, project)
+                return _with_project_identity(_verified_project_reply(text, answer, project), project)
             if not verified:
                 verified = f"I couldn’t verify that detail for **{project['name']}** from the available project descriptions."
         if verified:
-            return _verified_project_reply(text, verified, project)
+            return _with_project_identity(_verified_project_reply(text, verified, project), project)
     subject = targets[0][0] if len(targets) == 1 else "the projects on screen"
     if llm_generate is None:
         return _fast_answer(text, f"I don’t have confirmed details to answer that about **{subject}**.")
@@ -2556,7 +2602,7 @@ async def _named_project_turn(question, conversation_memory, components=None):
             turn = await asyncio.to_thread(_project_detail_turn, text, conversation_memory, targets[0][0], project.get("catalog_key"))
             if turn is not None:
                 turn["fast_answer"] = missing
-                return turn
+                return _with_project_identity(turn, project)
         return _verified_project_reply(text, missing, project) if project else _fast_answer(text, missing)
     if len(targets) == 1:
         turn = await asyncio.to_thread(_project_detail_turn, text, conversation_memory, targets[0][0],
@@ -2564,7 +2610,7 @@ async def _named_project_turn(question, conversation_memory, components=None):
         if turn is None:
             turn = _fast_answer(text, answer, question_type="search")
         turn["fast_answer"] = answer
-        return turn
+        return _with_project_identity(turn, project)
     return _fast_answer(text, answer, projects=_active_projects(conversation_memory)[:8], question_type="search")
 
 
@@ -7669,7 +7715,7 @@ async def _route_market_turn(question, components, timing_ms, ask_started, *, de
 
     named_checked = explicit_fact_subject(question) is not None or is_project_content_question(question)
     if named_checked:
-        named = await _named_project_turn(question, conversation_memory, components)
+        named = await _named_project_turn(question, conversation_memory, components, decision=decision)
         if named is not None:
             named.update(timing_ms=timing_ms, ask_started=ask_started, rag_chain=rag_chain,
                          conversation_memory=conversation_memory)
@@ -7727,7 +7773,7 @@ async def _route_market_turn(question, components, timing_ms, ask_started, *, de
     # A named project ("starting price of Serenz by Danube", "What is Sartoria") or amenities of the
     # cards on screen: answer that project from its own facts, never re-list the last browse. Before the
     # place-inheritance rewrite below, which turns "recent sale of Gallery Villas" into a Sports City browse.
-    named_project = None if named_checked else await _named_project_turn(question, conversation_memory, components)
+    named_project = None if named_checked else await _named_project_turn(question, conversation_memory, components, decision=decision)
     if named_project is not None:
         named_project["timing_ms"] = timing_ms
         named_project["ask_started"] = ask_started
@@ -8433,7 +8479,40 @@ def _records_for_displayed_project(displayed, records):
     }]
 
 
-async def _scoped_project_market_comparison(question, memory, decision, *, pending=None):
+def _explicit_project_community(decision, question):
+    project = str(decision.get("project") or "").casefold()
+    places = [decision.get("place"), *(item.get("name") for item in decision.get("entities") or ()
+                                      if item.get("kind") == "area" and item.get("role") in {"target", "replace", "reference"})]
+    return next((place for place in places if place and place.casefold() != project
+                 and place.casefold() in question.casefold()), None)
+
+
+def _focused_project_reference(memory, decision, question):
+    """Use the last verified project key for an implicit, singular project reference."""
+    name = decision.get("project")
+    if (decision.get("subject") != "named_project" or not name
+            or decision.get("task_relation") not in {"continue", "switch", "review"}
+            or decision.get("result_positions") or decision.get("result_page")
+            or name.casefold() in question.casefold() or _explicit_project_community(decision, question)):
+        return None
+    turns = getattr(memory, "turns", None) or ()
+    previous = turns[-1] if turns else {}
+    identity = previous.get("project_identity")
+    if not identity:
+        scope = previous.get("sales_search_scope") or {}
+        if scope.get("sale_project_key"):
+            identity = {"name": scope.get("place"), "verified_sale_key": scope["sale_project_key"]}
+        else:
+            compared = (previous.get("project_market_comparison") or {}).get("projects") or ()
+            if len(compared) == 1:
+                identity = compared[0]
+    if (identity and (identity.get("name") or "").casefold() == name.casefold()
+            and identity.get("verified_sale_key")):
+        return identity
+    return None
+
+
+async def _scoped_project_market_comparison(question, memory, decision, *, pending=None, verified_project=None):
     from calendar import monthrange
     from datetime import date, timedelta
 
@@ -8465,23 +8544,31 @@ async def _scoped_project_market_comparison(question, memory, decision, *, pendi
     ordinal_limit = _shown_compare_limit(question)
     subject = decision.get("subject")
     named = decision.get("project")
+    focus = verified_project or (None if pending else _focused_project_reference(memory, decision, question))
+    if focus and action in {"sales_list", "sales_stat", "sales_count"} and not leases:
+        return None  # The named sales executor keeps the verified key and its own filters.
     referenced_card = (subject == "named_project" and named and decision.get("task_relation") in {"continue", "switch"}
+                       and not _explicit_project_community(decision, question)
                        and any(named.casefold() == row["name"].casefold() for row in _active_projects(memory)))
     shown = (subject == "shown_projects" or bool(decision.get("result_positions")) or bool(decision.get("result_page"))
              or referenced_card)
-    named_rent = not shown and subject == "named_project" and (leases or action in {"rent_stat", "registered_rents"})
+    named_rent = ((focus is not None or not shown) and subject == "named_project"
+                  and (leases or action in {"rent_stat", "registered_rents"}))
     named_options = []
     if named_rent:
         from app.answers.project_facts import project_choice
 
         name = decision.get("project") or getattr(memory, "active_entities", {}).get("project")
-        matches = await asyncio.to_thread(exact_project_candidates, name) if name else []
-        chosen, clarification, _ = await asyncio.to_thread(project_choice, question, matches) if matches else (None, None, [])
-        if not chosen:
-            turn = _fast_answer(question, clarification or "Which exact project should I use for the registered leases?")
-            turn["action_status"] = "clarification"
-            return turn
-        named_options = [{**_verified_project_card(chosen), "verified_sale_key": chosen["key"]}]
+        if focus:
+            named_options = [focus]
+        else:
+            matches = await asyncio.to_thread(exact_project_candidates, name) if name else []
+            chosen, clarification, _ = await asyncio.to_thread(project_choice, question, matches) if matches else (None, None, [])
+            if not chosen:
+                turn = _fast_answer(question, clarification or "Which exact project should I use for the registered leases?")
+                turn["action_status"] = "clarification"
+                return turn
+            named_options = [{**_verified_project_card(chosen), "verified_sale_key": chosen["key"]}]
         leases = True
     if not (shown or named_rent) or action not in {"project_comparison", "area_comparison", "sales_list", "sales_stat", "sales_count",
                                   "rent_stat", "registered_rents", "recommend", "data_freshness", "market_evidence"}:
@@ -8602,6 +8689,8 @@ async def _scoped_project_market_comparison(question, memory, decision, *, pendi
         evidence = await asyncio.to_thread(project_lease_comparison, valid, bedrooms=beds, property_type=home,
                                            date_from=start, date_to=end) if valid else {}
         figures = [evidence.get(key) or {} for key in keys]
+        if verified_project and valid and not figures[0]:
+            figures[0] = {"count": 0, "median": None}
         header = ["Project", "Median annual rent", "Registered contracts"]
         values = [[_aed(row["median"]) if row.get("median") is not None else "Unavailable",
                    str(row.get("count", 0)) if key else "Unverified"] for key, row in zip(keys, figures)]
@@ -8610,6 +8699,9 @@ async def _scoped_project_market_comparison(question, memory, decision, *, pendi
             for values_row, row in zip(values, figures):
                 values_row.append(str(row.get("latest") or "Unavailable"))
         lead = "Here’s how the projects compare on registered leases."
+        if verified_project:
+            lead = ("Here is the registered lease evidence for this project." if figures[0].get("count")
+                    else "No qualifying registered leases were found for this project in the period shown.")
         if income:
             priced = [index for index, row in enumerate(figures) if row.get("median") is not None]
             if len(priced) == len(projects):
@@ -8658,7 +8750,8 @@ async def _scoped_project_market_comparison(question, memory, decision, *, pendi
     turn["retrieval_result"]["_project_market_comparison"] = receipt
     turn["project_market_comparison"] = {**receipt, "leases": bool(leases or income), "addresses_income": income,
                                        "latest_sale": newest, "figures": figures}
-    turn["action_status"] = "verified" if all(row.get("count") for row in [*figures, *sale_figures]) else "unverified"
+    turn["action_status"] = ("verified" if (verified_project and leases and valid)
+                             or all(row.get("count") for row in [*figures, *sale_figures]) else "unverified")
     record_evidence("scoped_project_market_comparison", {"scope": receipt, "figures": figures, "sales": sale_figures})
     return turn
 
@@ -8827,6 +8920,94 @@ async def _displayed_space_value(question, memory, decision):
     return _fast_answer(question, f"{lead}\n\n" + "\n".join(rows) + f"\n\nScope: {cohort} sales, {label}." + explanation)
 
 
+def _execute_multi_area_budget_search(question, memory, decision, raw_request):
+    """Use exact catalog scopes for one purchase search across several communities."""
+    from app.answers.buyer_context import contains_span, property_type_value
+    from app.answers.query_rewrite import has_exclusive_price_cap
+    from app.retrieval.propai_catalog import developers_in_question, exact_catalog_area, known_dubai_label
+
+    if (decision.get("subject") not in {None, "area", "unspecified"} or decision.get("project")
+            or decision.get("actions") or decision.get("secondary_actions")
+            or decision.get("buyer_context_hypothetical") or not hasattr(memory, "get_dialogue_state")):
+        return None
+    edits = decision.get("constraints") or ()
+    names = list(dict.fromkeys(
+        [item["name"] for item in decision.get("entities") or ()
+         if item.get("kind") == "area" and item.get("role") in {"target", "replace"} and item.get("name")]
+        + [item["value"] for item in edits if item.get("field") == "area"
+           and item.get("operation") in {"set", "add", "replace"} and item.get("value")]
+    ))
+    if len(names) < 2 or decision.get("budget_aed") is None:
+        return None
+
+    def clarify(message):
+        turn = _fast_answer(question, message)
+        turn["action_status"] = "clarification"
+        return turn
+
+    def area_key(name):
+        return (known_dubai_label(name) or name).casefold()
+
+    def mentioned_in(source):
+        grounded = {area_key(name) for name in names if contains_span(source, name)}
+        if len(grounded) < len({area_key(name) for name in names}):
+            from app.answers.area_comparison import areas_in
+
+            grounded.update(area_key(name) for name in areas_in(source))
+        return grounded
+
+    requested = {area_key(name) for name in names}
+    current = mentioned_in(raw_request)
+    if not requested <= current:
+        location = ((getattr(memory, "buyer_context", None) or {}).get("location") or {}).get("value")
+        # A named area in the current request takes precedence over older buyer preferences.
+        if current or not location or not requested <= mentioned_in(location):
+            return None
+    resolved = {name: exact_catalog_area(name) for name in names}
+    if missing := [name for name, area in resolved.items() if not area]:
+        return clarify(f"I couldn't verify these communities for your search: {', '.join(missing)}. Could you confirm their names?")
+    catalog_areas = tuple(dict.fromkeys(resolved.values()))
+    if len(catalog_areas) < 2:
+        return None
+
+    supported = {
+        "area": {"set", "add", "replace"}, "bedrooms": {"set", "clear"},
+        "budget_aed": {"set", "lt", "lte"}, "ready": {"set", "clear"},
+        "property_type": {"set", "clear"}, "developer": {"set", "clear"},
+        "record_limit": {"set"},
+    }
+    if decision.get("months") or decision.get("month") or decision.get("year") or any(
+        item.get("operation") != "keep" and item.get("operation") not in supported.get(item.get("field"), ())
+        for item in edits
+    ):
+        return clarify("I can search the selected communities together using the purchase budget and property filters. Could you confirm the additional filter for that search?")
+    constraints = {item["field"]: item for item in edits}
+    home_type = decision.get("home_type")
+    if home_type == "studio":
+        home_type = "apartment"
+    elif home_type and home_type != "any" and not property_type_value(home_type):
+        return clarify("Which property type should I use for the search across these communities?")
+    developer = constraints.get("developer") or {}
+    developers = []
+    if developer.get("operation") != "clear" and (developer.get("value") or decision.get("developer")):
+        developers = developers_in_question(f"projects by {developer.get('value') or decision['developer']}")
+        if not developers:
+            return clarify("Which developer should I use for the search across these communities?")
+
+    budget_operator = constraints.get("budget_aed", {}).get("operation")
+    exclusive = budget_operator == "lt" or (budget_operator != "lte" and has_exclusive_price_cap(raw_request))
+    place = " or ".join(name for name, _ in catalog_areas)
+    _reset_market_references(memory, place)
+    _set_dialogue_state(memory, {
+        "action": "search", "place": place, "budget_aed": decision["budget_aed"],
+        "strict_budget": True, "search_budget_operator": "lt" if exclusive else "lte",
+        "beds": 0 if decision.get("home_type") == "studio" else decision.get("beds"),
+        "ready_only": decision.get("ready") is True, "search_property_type": property_type_value(home_type),
+        "search_developers": developers, "source_question": raw_request, "limit": decision.get("record_limit"),
+    }, replace=True)
+    return _execute_search_from_state(question, memory, catalog_areas=catalog_areas)
+
+
 async def _execute_plan_action(question, components, decision, *, input_question=None):
     """Run a validated action directly when its existing executor accepts the scope."""
     from app.answers.intent_route import _property_type_from_text
@@ -8885,6 +9066,10 @@ async def _execute_plan_action(question, components, decision, *, input_question
 
         decision = bind_purchase_context(decision, memory, memory.get_dialogue_state(), raw_request)
     action = decision.get("requested_action")
+    if action == "search":
+        multiple_areas = await asyncio.to_thread(_execute_multi_area_budget_search, question, memory, decision, raw_request)
+        if multiple_areas is not None:
+            return multiple_areas
     if action in {"recommend", "search"}:
         brief = await asyncio.to_thread(_recommend_from_buyer_requirements, raw_request, memory, decision)
         if brief is not None:
@@ -9094,14 +9279,15 @@ async def _execute_plan_action(question, components, decision, *, input_question
             turn = await _two_area_analysis_turn(question, memory, components, decision=decision)
             if turn is not None:
                 return turn
-        if action in {"project_detail", "attribute"} and decision.get("subject") == "named_project":
+        if (action == "search" and decision.get("project")) or (
+                action in {"project_detail", "attribute"} and decision.get("subject") == "named_project"):
             from app.retrieval.project_hyde import is_project_content_question
 
             project = decision.get("project")
             if (isinstance(project, str) and project.strip()
-                    and project.casefold() in question.casefold()
-                    and (action == "project_detail" or is_project_content_question(question))):
-                turn = await _named_project_turn(question, memory, components)
+                    and (project.casefold() in question.casefold() or _focused_project_reference(memory, decision, raw_request))
+                    and (action in {"project_detail", "search"} or is_project_content_question(question))):
+                turn = await _named_project_turn(question, memory, components, decision=decision)
                 if turn is not None:
                     return turn
                 if action == "project_detail":
@@ -9544,6 +9730,8 @@ def _planned_project_sales(question, memory, decision, *, statistic=None, statis
     from app.retrieval.propai_catalog import catalog_only_project_candidates, exact_project_candidates
 
     previous = memory.get_dialogue_state()
+    if selection is None and (focus := _focused_project_reference(memory, decision, question)):
+        selection = [{"name": focus["name"], "key": focus["verified_sale_key"]}]
     entity = getattr(memory, "active_entities", {}).get("project") or (
         previous.get("place") if previous.get("sale_project_key") else None
     )
@@ -9801,6 +9989,194 @@ async def _compare_search_results(question, decision, search_result):
     return turn
 
 
+_PROJECT_INFORMATION_LABELS = {
+    "project_detail": "Project details", "sales_list": "Recorded sales", "registered_rents": "Registered rents",
+}
+
+
+def _pending_project_information(memory):
+    pending = getattr(memory, "pending_project_information", None)
+    if pending and pending["question"] == getattr(memory, "last_user_question", None):
+        return pending
+    return None
+
+
+def _project_information_choices(question):
+    """Decode short replies to the existing project-information clarification."""
+    options = {
+        "project_detail": r"(?:projects?(?: details?)?|details?|overview)",
+        "sales_list": r"(?:(?:recent |recorded |registered )?(?:sales|sale transactions|transactions))",
+        "registered_rents": r"(?:(?:recorded |registered |recent )?(?:rents?|rentals?|leases?))",
+    }
+    reply = re.sub(r"^(?:please\s+)?(?:(?:show|give)\s+me\s+)?(?:just\s+|only\s+)?", "", question.strip(" .?!").casefold())
+    choices = []
+    for part in re.split(r"\s+(?:and|plus|as well as)\s+|\s*[,;&+]\s*", reply):
+        part = re.sub(r"^(?:just|only)\s+|\s+only$", "", part.strip())
+        action = next((key for key, pattern in options.items() if re.fullmatch(pattern, part)), None)
+        if action is None:
+            return []
+        choices.append(action)
+    return list(dict.fromkeys(choices))
+
+
+def _information_project_names(plan):
+    names = [item["name"] for item in plan.get("entities") or () if item.get("kind") == "project"
+             and item.get("role") in {"target", "reference", "replace"} and item.get("name")]
+    return list(dict.fromkeys(names)) if names else ([plan["project"]] if plan.get("project") else [])
+
+
+def _shared_project_information_scope(question, projects):
+    """Identify a trailing project list shared by all preceding information clauses."""
+    names = [row["name"].casefold() for row in projects]
+    prefix, separator, suffix = question.casefold().strip(" .?!").rpartition(" for ")
+    if not separator or any(name in prefix for name in names):
+        return False
+    targets = re.split(r"\s+and\s+|\s*,\s*", suffix)
+    return set(targets) == set(names)
+
+
+def _ground_project_information_actions(question, plan, issues):
+    """Accept separately typed project targets on a shared, verbatim information request."""
+    from app.answers.semantic_contract import plan_contract_issues
+    from app.answers.turn_resolve import _CONTEXT_ROUTES, _SEMANTIC_ACTIONS
+
+    actions = (plan or {}).get("actions") or []
+    if (not issues or set(issues) - {"conflicting_duplicate_subactions", "ungrounded_subaction_quote"}
+            or any(item.get("depends_on") is not None or item.get("requested_action") not in _PROJECT_INFORMATION_LABELS
+                   for item in actions)):
+        return []
+    asked = " ".join(question.casefold().split())
+    names = {name.casefold() for item in actions for name in _information_project_names(item)}
+    if len(names) < 2 or any(name not in asked for name in names):
+        return []
+    grounded = []
+    for item in actions:
+        quote = " ".join((item.get("quote") or "").split())
+        if quote.casefold() not in asked:
+            for name in _information_project_names(item):
+                suffix = f" for {name}"
+                if quote.casefold().endswith(suffix.casefold()):
+                    quote = quote[:-len(suffix)]
+                    break
+        if not quote or quote.casefold() not in asked:
+            return []
+        grounded.append({**item, "quote": quote})
+    remaining = plan_contract_issues(question, {**plan, "actions": grounded}, _SEMANTIC_ACTIONS, _CONTEXT_ROUTES)
+    return grounded if not set(remaining) - {"conflicting_duplicate_subactions"} else []
+
+
+async def _execute_verified_project_information(question, action, project):
+    """Run each existing handler with just its own verified project and filters."""
+    from app.answers.project_facts import verified_project_overview
+    from app.memory.conversation_memory import ConversationMemory
+    from app.retrieval.propai_catalog import project_fact_sheet
+
+    kind = action["requested_action"]
+    if kind == "project_detail":
+        sheet = await asyncio.to_thread(project_fact_sheet, project["key"]) or {}
+        sales = sheet.get("sales") or {}
+        record_evidence("project_information_overview", {
+            "catalog": {field: project.get(field) for field in
+                        ("master_project", "area", "developer", "status_group", "offplan_status", "end_date")},
+            "delivery_status": sheet.get("delivery_status"), "amenities": sheet.get("amenities"),
+            "layout_bedrooms": [row.get("Number of Bedrooms") for row in sheet.get("layouts") or []],
+            "recorded_sales_bedrooms_12m": [row.get("bedrooms") for row in sales.get("by_bedrooms_12m") or []],
+            "median_recorded_sale_12m": sales.get("median_12m"), "latest_recorded_sale": sales.get("latest"),
+        })
+        answer = verified_project_overview(f"Tell me about {project['name']}", project, sheet)
+        turn = _verified_project_reply(question, answer or "I couldn’t verify further project details.", project)
+        turn["action_status"] = "verified" if answer else "unverified"
+        return turn
+    if kind == "sales_list":
+        return await asyncio.to_thread(_planned_project_sales, question, ConversationMemory(None),
+                                       action, selection=[project])
+    return await _scoped_project_market_comparison(
+        question, ConversationMemory(None), action,
+        verified_project={**_verified_project_card(project), "verified_sale_key": project["key"]},
+    )
+
+
+async def _multi_project_information(question, components, plan, actions):
+    """Scope a clarification or a compound request using the existing project catalog."""
+    from app.answers.project_facts import project_choice
+    from app.retrieval.propai_catalog import exact_project_candidates
+
+    memory = components["conversation_memory"]
+    pending = _pending_project_information(memory)
+    if getattr(memory, "pending_project_information", None):
+        memory.pending_project_information = None
+    plan = plan or {}
+    asked = question.casefold()
+    plan_names = list(dict.fromkeys(name for item in [plan, *actions] for name in _information_project_names(item)))
+    explicit = [name for name in plan_names if name.casefold() in asked]
+    choices = _project_information_choices(question) if pending else []
+    proposed = actions or [plan]
+    supported = bool(proposed) and all(item.get("requested_action") in _PROJECT_INFORMATION_LABELS for item in proposed)
+    resume = pending and not explicit and (choices or (supported and plan_names and plan.get("subject") != "area"
+                         and not _explicit_project_community(plan, question) and plan.get("task_relation") in {"continue", "switch"}
+                         and {n.casefold() for n in plan_names} <= {row["name"].casefold() for row in pending["projects"]}))
+    if resume:
+        projects = pending["projects"]
+        if choices:
+            proposed = [{"requested_action": action} for action in choices]
+    else:
+        clarifying = plan.get("requested_action") == "clarify" and not actions
+        if len(explicit) < 2 or (not clarifying and (not supported or len(actions) < 2)):
+            return None
+        projects = []
+        for name, rows in zip(explicit, await asyncio.gather(*(asyncio.to_thread(exact_project_candidates, name) for name in explicit))):
+            if not rows:
+                return None
+            chosen, clarification, _ = await asyncio.to_thread(project_choice, question, rows)
+            if not chosen:
+                turn = _fast_answer(question, clarification)
+                turn.update(advice_kind="project_information_clarification", action_status="clarification")
+                return turn, plan
+            projects.append(chosen)
+        if clarifying:
+            memory.pending_project_information = {"question": question, "projects": projects}
+            record_evidence("pending_project_information", {"projects": [
+                {"name": row["name"], "key": row["key"]} for row in projects
+            ], "missing": "requested project information"})
+            names = " and ".join(f"**{row['name']}**" for row in projects)
+            turn = _fast_answer(question, f"What would you like for {names}: project details, recorded sales, registered rents, or a combination?")
+            turn.update(advice_kind="project_information_clarification", action_status="clarification")
+            return turn, plan
+
+    shared = _shared_project_information_scope(question, projects)
+    expanded = []
+    scopes = {}
+    for item in proposed:
+        kind = item["requested_action"]
+        names = set() if shared else {name.casefold() for name in _information_project_names(item)}
+        scope = {field: item.get(field) for field in ("beds", "home_type", "ready", "budget_aed", "record_limit",
+                 "months", "month", "year", "sale_order", "stat", "requested_metric", "constraints", "qualifiers")}
+        for project in projects:
+            if names and project["name"].casefold() not in names:
+                continue
+            key = (kind, project["key"])
+            if key in scopes:
+                if scopes[key] != scope:
+                    return None
+                continue
+            scopes[key] = scope
+            expanded.append({**item, "route": item.get("route") or "delegate", "subject": "named_project",
+                             "project": project["name"], "task_relation": "new", "quote": _PROJECT_INFORMATION_LABELS[kind],
+                             "record_limit": item.get("record_limit") or (3 if kind == "sales_list" else None),
+                             "_verified_project": project})
+    if not expanded:
+        return None
+    turn = await _execute_compound_plan(question, components, expanded, original_question=question)
+    cards = [_verified_project_card(row) for row in projects]
+    if turn["structured_summary"]["projects"]:
+        turn["structured_summary"]["projects"] = cards
+    turn["retrieval_result"]["structured_data"]["projects"] = cards
+    resolved = {**plan, "requested_action": proposed[0]["requested_action"], "information_source": "market",
+                "entities": [{"kind": "project", "name": row["name"], "role": "target"} for row in projects],
+                "actions": [{"requested_action": item["requested_action"], "project": item["project"]} for item in expanded]}
+    return turn, resolved
+
+
 async def _execute_compound_plan(question, components, actions, *, original_question):
     """Compose actions using verified results from declared same-turn dependencies."""
     from app.answers.chat_language import uses_hindi, validated_english_question
@@ -9835,6 +10211,7 @@ async def _execute_compound_plan(question, components, actions, *, original_ques
     # Use the same session so a later action can refer to the scope just established.
     for index, action in enumerate(actions, 1):
         item = dict(action)
+        project = item.pop("_verified_project", None)
         action_index = item.pop("_action_index", index)
         dependency = item.pop("depends_on", None)
         label = item.pop("quote")
@@ -9845,7 +10222,21 @@ async def _execute_compound_plan(question, components, actions, *, original_ques
         reused = None
         try:
             reused = reuse_record_gap(item, label, prior_record)
-            if reused:
+            if project:
+                from app.retrieval.evidence_capture import capture_evidence
+
+                with capture_evidence() as receipts:
+                    prepared = await _execute_verified_project_information(action_question, item, project)
+                sources = {
+                    "project_detail": {"project_information_overview"},
+                    "sales_list": {"propai_sales", "recorded_sales_page_scope"},
+                    "registered_rents": {"scoped_project_market_comparison", "propai_rents"},
+                }[item["requested_action"]]
+                for receipt in receipts:
+                    if receipt["source"] in sources or receipt["source"] == "property_lookup_error":
+                        record_evidence(receipt["source"], {"project": project["name"], "project_key": project["key"],
+                                                           **receipt["data"]})
+            elif reused:
                 prepared = _fast_answer(action_question, reused)
                 prepared["structured_summary"]["data_freshness"] = dict(prior_record)
                 prepared["action_status"] = "verified"
@@ -9927,7 +10318,8 @@ async def _execute_compound_plan(question, components, actions, *, original_ques
                 sections.append(f"**{label.rstrip(' .?!')}**\n\n{answer}")
                 rendered_gaps.add(receipt_key)
         else:
-            sections.append(f"**{label.rstrip(' .?!')}**\n\n{answer}")
+            heading = f"{project['name']} · {label}" if project else label.rstrip(" .?!")
+            sections.append(f"**{heading}**\n\n{answer}")
             # Do not combine partial freshness fields from different actions.
             # A subsequent age request may reuse only a complete verified receipt.
             candidate = (prepared.get("structured_summary") or {}).get("data_freshness")
@@ -9954,6 +10346,8 @@ async def _execute_compound_plan(question, components, actions, *, original_ques
     result["requested_action_coverage"] = outcomes
     result["compound_execution_failures"] = execution_failures
     result["conversation_memory"] = components["conversation_memory"]
+    if any(item.get("_verified_project") for item in actions):
+        result["retrieval_result"]["structured_data"] = dict(result["structured_summary"])
     return result
 
 
@@ -10303,6 +10697,13 @@ async def _prepare_acot_turn_inner(
     dependency_plan = isinstance((plan or {}).get("actions"), list) and any(
         isinstance(item, dict) and item.get("depends_on") is not None for item in plan["actions"]
     )
+    if scoped_actions := _ground_project_information_actions(source_question, plan, issues):
+        if information := await _multi_project_information(source_question, components, plan, scoped_actions):
+            turn, resolved = information
+            coverage_context.update(decision=resolved, execution_path="multi_project_information")
+            turn.update(timing_ms=timing_ms, ask_started=ask_started, rag_chain=rag_chain,
+                        conversation_memory=conversation_memory)
+            return turn
     if (issues or operand_repair) and not dependency_plan and generate and coverage_context.get("resolved") and not components.get("_judge_staged"):
         # One bounded structural repair with the same configured planner. No new
         # judge, no second execution and no memory mutation before validation.
@@ -10345,6 +10746,13 @@ async def _prepare_acot_turn_inner(
     if plan:
         _record_understanding(source_question, plan, conversation_memory)
     actions = requested_actions(source_question, plan)
+    if not dependency_plan and (information := await _multi_project_information(
+            source_question, components, plan, actions)):
+        turn, resolved = information
+        coverage_context.update(decision=resolved, execution_path="multi_project_information")
+        turn.update(timing_ms=timing_ms, ask_started=ask_started, rag_chain=rag_chain,
+                    conversation_memory=conversation_memory)
+        return turn
     if dependency_plan:
         if len(actions) < 2:
             turn = _fast_answer(question, "I couldn’t verify both parts of the linked request. Please restate the search and what you want to compare.")
@@ -11614,6 +12022,12 @@ async def _review_and_repair(question, components, memory, language, *, streamin
     prepared, answer = await _judged_candidate(question, working, language, streaming=streaming)
     if answer == _NO_ANSWER:
         return prepared, None, working, {"verdict": "UNAVAILABLE"}
+    if (prepared.get("small_talk") == "greeting" and _classify_small_talk(question) == "greeting"
+            and prepared.get("use_fast") and answer and answer == public_answer_text(prepared["fast_answer"])
+            and not any(getattr(memory, field, None) for field in (
+                "pending_place_choice", "pending_project_choice", "pending_project_sales", "pending_project_comparison",
+            )) and not getattr(memory, "get_dialogue_state", lambda: {})().get("pending_action")):
+        return prepared, answer, working, {"verdict": "PASS", "resolution": "deterministic_greeting"}
     if len(answer) > validation.MAX_CANDIDATE:
         return prepared, None, working, {"verdict": "UNAVAILABLE", "reason": "candidate_limit"}
     try:
@@ -11809,6 +12223,7 @@ async def _grade_and_correct_once(question, components, original_context, prepar
     payload = validation.evaluation_payload(question, original_context, prepared, answer, language)
     review_started = time.perf_counter()
     first = await validation.review(payload, structured)
+    review_ms = _elapsed_ms(review_started)
     trail["first"] = first
     if first and first["verdict"] in validation.ACCEPTED:
         return prepared, answer, working, {"verdict": first["verdict"], "initial": first["verdict"]}
@@ -11879,7 +12294,7 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
         reported = None
         if (reported := await _metro_turn(question, memory, language)):  # metro distance from a named place
             working = _stage_judged_turn(components, memory)
-        elif _REPORT_ASK.search(question):  # a market report goes straight to the DLD engine
+        elif _REPORT_ASK.search(question) and not _pending_project_information(memory):
             working = _stage_judged_turn(components, memory)
             reported = await _dld_query_rescue(question, memory, working, language, {"verdict": "UNAVAILABLE"}, None,
                                                direct=True)
@@ -11895,10 +12310,11 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
             except Exception as exc:
                 logging.getLogger("acot.validation").warning("Validated chat stopped (%s)", type(exc).__name__)
                 prepared, answer, working, status = {}, None, {}, {"verdict": "UNAVAILABLE"}
-            if (rescued := await _dld_query_rescue(question, memory, working, language, status, answer)):
-                prepared, answer, status = rescued
-            if (searched := await _public_search_turn(question, memory, working, language, status, answer)):
-                prepared, answer, status = searched
+            if not (answer and prepared.get("advice_kind") == "project_information_clarification"):
+                if (rescued := await _dld_query_rescue(question, memory, working, language, status, answer)):
+                    prepared, answer, status = rescued
+                if (searched := await _public_search_turn(question, memory, working, language, status, answer)):
+                    prepared, answer, status = searched
         logging.getLogger("acot.validation").info(
             "answer_review initial=%s stage=%s final=%s repair=%s elapsed_ms=%s",
             status.get("initial"), status.get("stage"), status["verdict"], bool(status.get("repair_attempted")),

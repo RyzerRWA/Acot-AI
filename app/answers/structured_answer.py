@@ -2218,7 +2218,7 @@ _SMALL_TALK_KINDS = {
 }
 
 _STARTER_CHIPS = (
-    "Show me projects in Jumeirah Village Circle.",
+    "Show me projects in Dubai Marina.",
     "What can you do?",
     "Who are you?",
 )
