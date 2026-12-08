@@ -1843,9 +1843,20 @@ Rules:
                 turn["displayed_sale_projects"] = sale_projects
             if comparison := retrieval_result.get("_project_market_comparison"):
                 turn["project_market_comparison"] = comparison
-            if compared := retrieval_result.get("_compared_projects"):
+            verified_group = retrieval_result.get("_verified_project_group")
+            if verified_group:
+                self.active_candidates = [dict(row) for row in verified_group]
+                for field in ("project", "sub_community", "developer"):
+                    self.active_entities[field] = None
+                communities = {row.get("community") for row in verified_group}
+                self.active_entities["community"] = next(iter(communities)) if len(communities) == 1 else None
+                self.set_dialogue_state({"action": "general"})
+                self.last_sale_projects = []
+                self.transaction_names = None
+                self.transaction_offset = 0
+            if compared := (verified_group or retrieval_result.get("_compared_projects")):
                 turn["compared_projects"] = [{key: row[key] for key in (
-                    "id", "key", "name", "price", "price_kind", "sales_count", "community", "developer"
+                    "id", "key", "name", "price", "price_kind", "sales_count", "community", "developer", "verified_sale_key"
                 ) if key in row} for row in compared if row.get("name")]
 
         # An implicit "chart that" must not reuse an unrelated older analysis.

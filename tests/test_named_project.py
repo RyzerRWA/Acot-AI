@@ -137,6 +137,12 @@ def test_project_information_clarification_resumes_both_exact_keys(monkeypatch):
     monkeypatch.setattr(catalog, "latest_sales", sales)
     monkeypatch.setattr(catalog, "project_fact_sheet", lambda key: reads.append(("details", key)) or {})
 
+    def leases(keys, **filters):
+        reads.append(("leases", keys, filters))
+        return {}
+
+    monkeypatch.setattr(catalog, "project_lease_comparison", leases)
+
     async def prepare(question, working, _language):
         turn, _ = await run._multi_project_information(question, working, plan if question == pending_question else {}, [])
         return turn
@@ -156,6 +162,11 @@ def test_project_information_clarification_resumes_both_exact_keys(monkeypatch):
             _, result = await run._validated_chat_turn(pending_question, components, "en", streaming=True)
         assert "Cove Tower" in result["answer"] and "Park Tower" in result["answer"]
         assert [row["key"] for row in memory.pending_project_information["projects"]] == ["spring-dso", "spring-ar3"]
+        memory.set_dialogue_state({"action": "sales_list", "place": "Earlier Tower", "beds": 3,
+                                   "sale_project_key": "earlier-project"})
+        memory.active_entities["project"] = "Earlier Tower"
+        memory.transaction_names = "earlier-sales"
+        memory.transaction_offset = 8
         combined, _ = await run._multi_project_information("details plus sales", components, {}, [])
         assert reads == [("details", "spring-dso"), ("details", "spring-ar3"),
                          ("sales", "spring-dso"), ("sales", "spring-ar3")]
@@ -163,6 +174,21 @@ def test_project_information_clarification_resumes_both_exact_keys(monkeypatch):
             line.strip("*") for line in combined["fast_answer"].splitlines()
         }
         assert memory.pending_project_information is None
+        assert memory.get_dialogue_state()["sale_project_key"] == "earlier-project"
+        memory.update(user_question="details plus sales", answer=combined["fast_answer"],
+                      retrieval_result=combined["retrieval_result"])
+        assert memory.active_entities["project"] is None
+        assert memory.transaction_offset == 0
+        assert [(row["name"], row["verified_sale_key"]) for row in memory.turns[-1]["compared_projects"]] == [
+            ("Cove Tower", "spring-dso"), ("Park Tower", "spring-ar3"),
+        ]
+        rental = await run._scoped_project_market_comparison("Include registered rents too.", memory, {
+            "requested_action": "registered_rents", "subject": "shown_projects", "task_relation": "continue",
+            "evidence_sources": ["leases"],
+        })
+        assert "Earlier Tower" not in rental["fast_answer"]
+        assert reads[-1][0:2] == ("leases", ["spring-dso", "spring-ar3"])
+        assert reads[-1][2]["bedrooms"] is None
         await run._multi_project_information(pending_question, components, plan, [])
         assert await run._multi_project_information("Show sales in Arjan", components, {
             "requested_action": "sales_list", "subject": "area", "place": "Arjan", "task_relation": "switch",

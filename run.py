@@ -10407,6 +10407,11 @@ async def _multi_project_information(question, components, plan, actions):
     if turn["structured_summary"]["projects"]:
         turn["structured_summary"]["projects"] = cards
     turn["retrieval_result"]["structured_data"]["projects"] = cards
+    if len(projects) > 1:
+        turn["retrieval_result"]["_verified_project_group"] = [
+            {**card, "verified_sale_key": project["key"]}
+            for card, project in zip(cards, projects)
+        ]
     resolved = {**plan, "requested_action": proposed[0]["requested_action"], "information_source": "market",
                 "entities": [{"kind": "project", "name": row["name"], "role": "target"} for row in projects],
                 "actions": [{"requested_action": item["requested_action"], "project": item["project"]} for item in expanded]}
