@@ -183,7 +183,7 @@ def test_browse_only_labels_completion_when_status_supports_it():
     known = lines.index("2. **Known Status**")
     assert "Ready (completed)" not in lines[unknown + 1]
     assert "Price unavailable" in lines[unknown + 1]
-    assert "Ready (completed)" in lines[known + 1]
+    assert "**Ready (completed)**" in lines[known + 2]
 
 
 def test_browse_project_details_are_grouped_under_each_numbered_name():
@@ -196,9 +196,17 @@ def test_browse_project_details_are_grouped_under_each_numbered_name():
     summary.update(project_total=200, catalog_place="Jumeirah Village Circle")
     answer = _build_fast_structured_answer("Show me projects in Jumeirah Village Circle", summary)
     assert "I found 200 projects in Jumeirah Village Circle. Here are 2 of them." in answer
-    assert "1. **First Project** · First Developer\n- Median recorded sale AED 1,191,835" in answer
-    assert "last 12 months; latest sale recorded 2026-12-02) · Studios to 3 bedrooms · Handover December 2099" in answer
-    assert "2. **Second Project** · Second Developer\n- Handover October 2099 · Bedrooms unavailable · Price unavailable" in answer
+    assert (
+        "1. **First Project** · First Developer\n"
+        "- **Median recorded sale AED 1,191,835** (last 12 months; latest sale recorded 2026-12-02)\n"
+        "- **Bedrooms:** Studios to 3 bedrooms · **Handover December 2099**"
+    ) in answer
+    assert (
+        "2. **Second Project** · Second Developer\n"
+        "- Price unavailable\n"
+        "- Bedrooms unavailable · **Handover October 2099**"
+    ) in answer
+    assert "The median is the middle price among sales recorded over the period shown." in answer
 
 
 def test_propai_browse_says_recent_sale_not_starting_price():
@@ -1154,7 +1162,8 @@ def test_transaction_followup_on_listings_says_there_are_none(monkeypatch):
         ["Mayfair Tower", "Mayfair Residency"],
         {
             "sales": [
-                {"project": "Mayfair Tower", "date": "2026-10-19", "price": 1000000, "bedrooms": 1, "size_sqft": 807},
+                {"project": "Mayfair Tower", "date": "2026-10-19", "price": 1000000, "bedrooms": 1,
+                 "size_sqft": 807, "price_per_sqft": 1239.15},
                 {"project": "Mayfair Tower", "date": "2026-08-19", "price": 1100000, "bedrooms": 1, "size_sqft": 807},
                 {"project": "Mayfair Residency", "date": "2026-09-03", "price": 400000, "bedrooms": 1, "size_sqft": 298},
             ],
@@ -1164,7 +1173,10 @@ def test_transaction_followup_on_listings_says_there_are_none(monkeypatch):
     assert "Latest **3 recorded sales** for the Deyaar projects in Business Bay, newest first." in text
     assert "**Mayfair Tower**" in text
     assert "Recent Transactions" not in text
-    assert "- **2026-10-19**: AED 1,000,000, 1 bedroom, 807 sqft" in text
+    assert "| Recorded date | Project | Sale price | Bedrooms | Size (sq ft) | AED per sq ft |" in text
+    assert "| 2026-10-19 | **Mayfair Tower** | **AED 1,000,000** | 1 bedroom | 807 | 1,239.15 |" in text
+    assert "| 2026-09-03 | **Mayfair Residency** | **AED 400,000** | 1 bedroom | 298 | Not recorded |" in text
+    assert "current asking price" in text and "sample, not the total market volume" in text
     assert text.index("2026-09-03") < text.index("2026-08-19")
     # Newest project activity first (Tower 2026-10-19 beats Residency 2026-09-03).
     assert text.index("Mayfair Tower") < text.index("Mayfair Residency")

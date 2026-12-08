@@ -61,6 +61,7 @@ def empty_dialogue_state() -> dict[str, Any]:
         "kind": None,
         "place": None,
         "catalog_place_level": None,
+        "catalog_areas": (),
         "beds": None,
         "preferred_beds": None,
         "search_preferences": {},
@@ -152,6 +153,13 @@ def normalize_dialogue_state(raw: dict[str, Any] | None) -> dict[str, Any]:
                                       if key in {"budget_aed", "ready", "property_type", "developer"}
                                       and isinstance(value, str) and 0 < len(value) <= 120}
     if base["action"] in {"search", "recommend"}:
+        targets = raw.get("catalog_areas")
+        if base["action"] == "search" and isinstance(targets, (tuple, list)):
+            base["catalog_areas"] = tuple(dict.fromkeys(
+                (target[0].strip(), target[1]) for target in targets
+                if isinstance(target, (tuple, list)) and len(target) == 2
+                and isinstance(target[0], str) and target[0].strip() and target[1] in ("area", "master")
+            ))
         if raw.get("search_budget_operator") in {"lt", "lte"}:
             base["search_budget_operator"] = raw["search_budget_operator"]
         if raw.get("search_property_type") in {"apartment", "villa", "townhouse"}:
@@ -219,6 +227,7 @@ def patch_dialogue_state(
         return state
     if updates.get("place") is not None and _clean_text(updates["place"]) != state["place"]:
         state["catalog_place_level"] = None
+        state["catalog_areas"] = ()
     for key, value in updates.items():
         if key not in state:
             continue
@@ -235,6 +244,9 @@ def patch_dialogue_state(
             continue
         if key == "search_developers":
             state[key] = list(value) if isinstance(value, list) else []
+            continue
+        if key == "catalog_areas":
+            state[key] = value
             continue
         if value is None and key not in {
             "ready_only", "prefer_cheaper", "exclude_names", "offset", "limit",

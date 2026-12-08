@@ -1132,6 +1132,11 @@ def agent_projects(
         elif sort == "cheapest":
             ranked = "band_price asc nulls last, name"
     distinct_project = "upper(location_key)" if area_targets else "upper(name)"
+    # A scoped browse must be able to page past the legacy candidate cap.
+    # Keep the existing ranking and use a stable tie-breaker for same-name projects.
+    limit_sql = "" if area_targets else "limit %s"
+    if area_targets:
+        ranked += ", location_key"
     rows = fetch(
         f"""
         select key, location_key, name, developer, area, master_project, offplan_status, end_date, description,
@@ -1149,14 +1154,14 @@ def agent_projects(
                      (developer is not null) desc, name
         ) unique_projects
         order by {ranked}
-        limit %s
+        {limit_sql}
         """,
-        tuple([*band_params, *query_params, fetch_limit]),
+        tuple([*band_params, *query_params] + ([] if area_targets else [fetch_limit])),
     )
     if not rows:
         return [], 0
     # Skip a second count scan when the page is already the full set.
-    if len(rows) < fetch_limit:
+    if area_targets or len(rows) < fetch_limit:
         total = len(rows)
     elif band_join:
         count = fetch(
@@ -1202,7 +1207,7 @@ def agent_projects(
             project["location_key"] = row.get("location_key")
             project["sale_evidence_scoped"] = True
         _add_sale_facts(projects, bedrooms=bedrooms, by_location=True, sale_filters=sale_filters)
-        if verify_scope:
+        if verify_scope and not area_targets:
             _add_rent_yield(projects, bedrooms=bedrooms)
     else:
         _add_sale_facts(projects, bedrooms=bedrooms)
@@ -1291,6 +1296,8 @@ def agent_projects(
         prefer_bedrooms=filters.get("bedrooms"),
         skip_field="location_key" if area_targets else "name",
     )
+    if verify_scope and area_targets:
+        _add_rent_yield(projects, bedrooms=bedrooms)
     _attach_photos(projects)
     _attach_brochures(projects)
     for project in projects:

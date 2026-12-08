@@ -303,8 +303,14 @@ def test_exact_project_overview_uses_verified_facts_and_keeps_project_card(monke
     for value in ("Dubai Silicon Oasis", "DSO Developer", "2027-03-31", "2-bedroom units", "Pool, Gym",
                   "Median recorded sale", "AED 850,000", "2026-11-30"):
         assert value in answer
+    assert answer.startswith("**Spring** is a project in **Dubai Silicon Oasis**")
+    assert "**Project Overview**" in answer and "**Sales Performance**" in answer
+    assert "Actual completion is unconfirmed." in answer
+    assert "current asking prices" in answer
     assert "starting price" not in answer
     assert result["structured_summary"]["projects"][0]["id"] == "spring-card"
+
+
 def test_user_budget_and_rounded_verified_figures_pass(monkeypatch):
     from app.memory.conversation_memory import ConversationMemory
 

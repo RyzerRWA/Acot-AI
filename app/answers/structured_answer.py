@@ -2004,17 +2004,23 @@ def _build_fast_structured_answer(
                 if (page.get("ready_only") if page else re.search(r"\b(?:ready(?:\s+only)?|only\s+ready)\b", q, re.I))
                 else ""
             )
+            page_intro = f"Here are {len(projects)}{more} of them." if len(projects) != 1 else (
+                "Here is one more." if more else "Here is one of them."
+            )
             intro = (
                 f"I found {project_total}{ready_bit} projects{where}{bed_bit}. "
-                f"Here are {len(projects)}{more} of them."
+                f"{page_intro}"
             )
         elif structured_summary.get("budget_miss") and filter_intro:
             intro = filter_intro
-        # Browse lists: facts only — no duplicated Understood / motive block.
-        lines = [intro.rstrip(), ""]
         grouped = []
-        compact_page = (len(projects) > 1 and not structured_summary.get("split_launches")
-                        and not structured_summary.get("budget_miss"))
+        split_launches = bool(structured_summary.get("split_launches"))
+        compact_page = len(projects) > 1 and not split_launches and not structured_summary.get("budget_miss")
+        ready_in_intro = (
+            bool((structured_summary.get("search_page") or {}).get("ready_only"))
+            and isinstance(project_total, int) and project_total > len(projects)
+            and not structured_summary.get("budget_miss")
+        )
 
         for index, project in enumerate(projects, start=1):
             name = project.get("name") or "Unknown project"
@@ -2024,25 +2030,27 @@ def _build_fast_structured_answer(
                 if developer is not None and str(developer).strip()
                 else ""
             )
-            sentence = f"- **{name}**"
-            sentence += f" by {developer_text}." if developer_text else "."
-
             details = []
             price_text = _price_clause(project, sentence=True)
+            price_display = None
             if price_text:
-                details.append(price_text)
+                headline, separator, qualifier = price_text.rstrip(".").partition(" (")
+                price_display = f"**{headline}**{separator}{qualifier}"
 
             bedroom_text = _format_bedroom_phrase(project)
             if bedroom_text:
-                details.append(f"{bedroom_text}.")
+                details.append(f"**Bedrooms:** {bedroom_text}")
+            elif compact_page:
+                details.append("Bedrooms unavailable")
 
             # Ready stock: never lead with decade-old handover years — quote the
             # recorded sale date instead. Upcoming handover stays for off-plan.
             handover_raw = project.get("handover_time")
-            if _handover_is_upcoming(handover_raw):
+            upcoming = _handover_is_upcoming(handover_raw)
+            if upcoming:
                 handover_text = _format_handover_month(handover_raw)
                 if handover_text:
-                    details.append(f"Handover {handover_text}.")
+                    details.append(f"**Handover {handover_text}**")
             else:
                 sold = str(
                     project.get("last_sold_on") or project.get("last_sale") or ""
@@ -2050,16 +2058,21 @@ def _build_fast_structured_answer(
                 if sold and re.match(r"^\d{4}-\d{2}-\d{2}$", sold) and "recorded" not in (
                     price_text or ""
                 ).lower():
-                    details.append(f"Last recorded sale {sold}.")
-                elif not price_text and any(
-                    str(project.get(field) or "").strip().casefold() in {"ready", "secondary ready", "completed", "finished"}
-                    for field in ("project_status", "status")
-                ):
-                    details.append("Ready (completed).")
+                    details.append(f"Last recorded sale {sold}")
+
+            status_labels = {str(project.get(field) or "").strip().casefold().replace("-", " ")
+                             for field in ("project_status", "status")}
+            if status_labels & {"off plan", "secondary off plan"}:
+                details.append("**Off-plan**")
+            elif not upcoming and not ready_in_intro and status_labels & {"ready", "secondary ready", "completed", "finished"}:
+                details.append("**Ready (completed)**")
 
             community = str(project.get("community") or "").strip()
-            if community and len(projects) == 1:
-                details.append(f"In {community}.")
+            named_in_intro = len(projects) == 1 and not split_launches and intro.startswith(f"{name} is ")
+            if community and len(projects) == 1 and not re.search(
+                rf"\bin {re.escape(community)}(?=\.| that\b)", intro, re.I
+            ):
+                details.append(f"**Location:** {community}")
             if len(projects) == 1 and not project.get("sale_evidence_scoped"):
                 try:
                     from app.retrieval.propai_catalog import latest_sale_record
@@ -2087,37 +2100,34 @@ def _build_fast_structured_answer(
                 except (TypeError, ValueError):
                     pass
 
-            if compact_page:
-                heading = f"{index}. **{name}**"
-                if developer_text:
-                    heading += f" · {developer_text}"
-                facts = [detail.rstrip(".") for detail in details]
-                if not bedroom_text:
-                    facts.append("Bedrooms unavailable")
-                if not price_text:
-                    facts.append("Price unavailable")
-                sentence = heading + "\n- " + " · ".join(facts)
-                grouped.append((False, sentence))
-                continue
+            if named_in_intro:
+                intro = f"**{name}**" + intro[len(name):]
+                entry = [f"- **Developer:** {developer_text}"] if developer_text else []
+            else:
+                heading = f"{index}. **{name}**" if compact_page else f"**{name}**"
+                entry = [f"{heading} · {developer_text}" if developer_text else heading]
+            if price_display or compact_page:
+                entry.append(f"- {price_display or 'Price unavailable'}")
+            if len(projects) > 1:
+                entry.extend("- " + " · ".join(details[i:i + 2]) for i in range(0, len(details), 2))
+            else:
+                entry.extend(f"- {detail}" for detail in details)
+            grouped.append((upcoming or "off" in str(project.get("project_status") or project.get("status") or "").lower(),
+                            "\n".join(entry)))
 
-            if details:
-                sentence = f"{sentence} {' '.join(details)}"
-
-            grouped.append((_handover_is_upcoming(handover_raw)
-                            or "off" in str(project.get("project_status") or project.get("status") or "").lower(), sentence))
-
-        if structured_summary.get("split_launches"):
+        lines = [intro.rstrip(), ""]
+        if split_launches:
             # ACOT QA R07 / AI-012: developer launches and resale stock listed apart, each dated by its latest sale.
             launches = [s for up, s in grouped if up]
             resale = [s for up, s in grouped if not up]
             if launches:
-                lines += ["**Developer launches (off-plan, handover still ahead)**", *launches, ""]
+                lines += ["**Developer launches (off-plan, handover still ahead)**", "", "\n\n".join(launches), ""]
             if resale:
-                lines += ["**Resale (ready, completed)**", *resale]
-            lines += ["", "Each price is the median of Dubai Land Department sale registrations in the last 12 months, "
-                      "dated by the latest recorded sale shown on the line. A sale record is not a current listing."]
+                lines += ["**Resale (ready, completed)**", "", "\n\n".join(resale)]
+            lines += ["", "The median is the middle price among Dubai Land Department sales recorded over the "
+                      "period shown. Use recorded prices as a guide and confirm the unit’s current asking price."]
         else:
-            lines += [s for _, s in grouped]
+            lines.append("\n\n".join(entry for _, entry in grouped if entry))
         if structured_summary.get("constraint_note"):
             lines += ["", structured_summary["constraint_note"]]
         elif (structured_summary.get("applied_filters") and not structured_summary.get("budget_miss")
@@ -2138,7 +2148,11 @@ def _build_fast_structured_answer(
 
         results_page = browsing or len(projects) > 1 or (isinstance(project_total, int) and project_total > len(projects))
         if compact_page and any(_recent_sale_row(project) and project.get("price") for project in projects):
-            lines.extend(["", "**Price guide:** Recorded sales help you compare prices. Confirm the asking price for the specific unit you’re considering."])
+            if any(project.get("price_kind") == "recent_sale" and project.get("price") for project in projects):
+                guide = "The median is the middle price among sales recorded over the period shown."
+            else:
+                guide = "Recorded sales show what buyers paid."
+            lines.extend(["", f"**Price guide:** {guide} Confirm the unit’s current asking price before making an offer."])
         elif results_page and not compact_page and not structured_summary.get("split_launches") and not structured_summary.get("budget_miss"):
             notes = []
             if any(_handover_is_upcoming(project.get("handover_time")) for project in projects):

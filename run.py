@@ -1075,22 +1075,55 @@ def _status_bit(state) -> str:
     return {"Off-Plan": "off-plan ", "Existing": "ready-property "}.get((state.get("sales_scope") or {}).get("status"), "")
 
 
+def _sale_entries(sales) -> str:
+    """Present the supplied rows in order, using only figures already on the records."""
+    if len(sales) == 1:
+        sale = sales[0]
+        entries = [f"{_sale_line(sale)} · **{sale.get('project') or 'Project name unavailable'}**"]
+        if (price_per_sqft := sale.get("price_per_sqft")) is not None:
+            value = price_per_sqft if isinstance(price_per_sqft, str) else f"{price_per_sqft:,}"
+            entries.append(f"- **Price per sq ft:** AED {value}")
+    else:
+        show_psf = any(row.get("price_per_sqft") is not None for row in sales)
+        entries = ["| Recorded date | Project | Sale price | Bedrooms | Size (sq ft) |"
+                   + (" AED per sq ft |" if show_psf else ""),
+                   "|---|---|---:|---|---:|" + ("---:|" if show_psf else "")]
+        for sale in sales:
+            date = str(sale.get("date") or "")[:10] or "Not recorded"
+            project = str(sale.get("project") or "Project name unavailable").replace("|", "/")
+            price = f"**AED {int(sale['price']):,}**" if sale.get("price") is not None else "Not recorded"
+            beds = sale.get("bedrooms")
+            bedroom_type = ("Studio" if beds == 0 else "1 bedroom" if beds == 1 else f"{int(beds)} bedrooms"
+                            if beds is not None else "Not recorded")
+            size = f"{int(sale['size_sqft']):,}" if sale.get("size_sqft") else "Not recorded"
+            price_per_sqft = sale.get("price_per_sqft")
+            cells = [date, f"**{project}**", price, bedroom_type, size]
+            if show_psf:
+                value = price_per_sqft if isinstance(price_per_sqft, str) else (
+                    f"{price_per_sqft:,}" if price_per_sqft is not None else "Not recorded"
+                )
+                cells.append(value)
+            entries.append("| " + " | ".join(cells) + " |")
+    bedroom_counts = {sale["bedrooms"] for sale in sales if sale.get("bedrooms") is not None}
+    if len(bedroom_counts) > 1:
+        entries.extend(["", "For a fair comparison, start with sales for the same number of bedrooms. "
+                        "Price per sq ft helps you compare differently sized homes when the figure is available."])
+    entries.extend(["", "Use recorded sale prices as a guide and confirm the unit’s current asking price separately. "
+                    "The sales shown are a sample, not the total market volume for the selected period."])
+    return "\n".join(entries)
+
+
 def _format_transactions(name, payload, label=None, more=False) -> str:
     sales = payload.get("sales") or []
     names = [name] if isinstance(name, str) else list(name or [])
     intro = label or (names[0] if len(names) == 1 else "these projects")
     if not sales:
         if more:
-            return f"There are no more recorded sales for {intro} in the transaction data."
-        return f"There are no recorded sales for {intro} in the transaction data."
+            return f"I found no more recorded sales for {intro} with these filters."
+        return f"I found no recorded sales for {intro} with these filters."
     noun = "sale" if len(sales) == 1 else "sales"
     lead = f"{'Next' if more else 'Latest'} **{len(sales)} recorded {noun}** for {intro}, newest first."
-    entries = [f"{_sale_line(sale)} · **{sale.get('project') or 'Project name unavailable'}**"
-               for sale in sorted(sales, key=lambda row: str(row.get("date") or ""), reverse=True)]
-    bedroom_counts = {sale["bedrooms"] for sale in sales if sale.get("bedrooms") is not None}
-    if len(bedroom_counts) > 1:
-        entries.extend(["", "- **How to compare:** Compare sales with the same bedroom count first. Where sizes are recorded, price per sq ft helps distinguish a higher total price from a larger unit."])
-    return lead + "\n\n" + "\n".join(entries)
+    return lead + "\n\n" + _sale_entries(sorted(sales, key=lambda row: str(row.get("date") or ""), reverse=True))
 
 
 def _remember_sale_projects(conversation_memory, sales) -> list[dict]:
@@ -1581,9 +1614,7 @@ def _execute_sales_from_state(question, conversation_memory, *, more: bool = Fal
         rows = payload.get("sales") or []
         title = "lowest-priced" if price_extreme == "cheapest" else "highest-priced"
         if len(rows) > 1:
-            reply = f"The {len(rows)} {title} recorded matches for {intro}:\n\n" + "\n".join(
-                f"{_sale_line(row)} · {row.get('project') or 'Unnamed project'}" for row in rows
-            )
+            reply = f"The {len(rows)} {title} recorded matches for {intro}:\n\n" + _sale_entries(rows)
         elif rows:
             row = rows[0]
             reply = f"The {title} recorded match for {intro} was **{row.get('project') or 'an unnamed project'}**.\n\n{_sale_line(row)}"
@@ -1624,7 +1655,7 @@ def _execute_sales_from_state(question, conversation_memory, *, more: bool = Fal
     if more and offset > 0 and not (payload.get("sales") or []):
         return _transaction_reply(
             question,
-            f"There are no more recorded sales for {intro} in the transaction data.",
+            f"I found no more recorded sales for {intro} with these filters." + window_note(window) + period_note,
             followup=False,
             conversation_memory=conversation_memory,
         )
@@ -1639,16 +1670,13 @@ def _execute_sales_from_state(question, conversation_memory, *, more: bool = Fal
     if price_order and rows:
         title = "lowest" if price_order == "cheapest" else "highest"
         position = "next " if more and offset > 0 else ""
-        text = f"Here are the {position}{len(rows)} recorded matches for {intro}, ordered from {title} price:\n\n" + "\n".join(
-            f"{_sale_line(row)} · {row.get('project') or 'Unnamed project'}" for row in rows
-        )
+        text = f"Here are the {position}{len(rows)} recorded matches for {intro}, ordered from {title} price:\n\n" + _sale_entries(rows)
     else:
         text = _format_transactions(names, payload, label=intro, more=more and offset > 0)
     turn = _transaction_reply(
         question,
         text + window_note(window) + period_note
         + (f" Property type: **{state['sale_property_type']}**." if strict_scope and state.get("sale_property_type") else "")
-        + (f" These {len(rows)} displayed records are a sample, not the total market volume for the selected period." if rows else "")
         + (" Scope: recorded repeat sales only; not live owner listings." if (state.get("sales_scope") or {}).get("repeat_sales") is True else "")
         + (f" Scope: {_status_bit(state).replace('-property', '').strip()} sales only (DLD registration status)." if _status_bit(state) else ""),
         rows,
@@ -1809,7 +1837,7 @@ def _relax_offer(payload, beds, place):
 
 
 def _execute_search_from_state(question, conversation_memory, *, more: bool = False, constraint_note=None,
-                               page_size=None, catalog_areas=()):
+                               page_size=None, preserve_browse=False):
     """Re-run project browse from dialogue_state slots."""
     from app.answers.query_rewrite import has_exclusive_price_cap, is_fresh_filtered_browse, requires_developer_match
     from app.retrieval.propai_catalog import RECENT_SALE_MONTHS, browse_projects_near_budget
@@ -1822,10 +1850,13 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
     beds = state.get("beds")
     budget = state.get("budget_aed")
     payload: dict = {}
-    browse = getattr(conversation_memory, "project_browse", None) if more else None
+    browse = getattr(conversation_memory, "project_browse", None) if more or preserve_browse else None
     saved_scope = (browse or {}).get("scope") or {}
-    if more and state.get("action") == "search" and place == saved_scope.get("place"):
+    catalog_areas = state.get("catalog_areas") or ()
+    if not catalog_areas and more and state.get("action") == "search" and place == saved_scope.get("place"):
         catalog_areas = saved_scope.get("catalog_areas") or ()
+    pages = (browse or {}).get("pages") or []
+    cursor_start = (browse or {}).get("cursor_start", 0) if more else len(pages)
     if catalog_areas:
         payload.update(communities=[name for name, _ in catalog_areas],
                        catalog_area_targets=catalog_areas, verify_recommendation_scope=True)
@@ -1841,10 +1872,14 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
     filters_question = source if more else question
     preferences = state.get("search_preferences") or {}
     developers = [] if "developer" in preferences else (
-        state.get("search_developers") or developers_in_question(filters_question) or developers_in_question(source)
+        state.get("search_developers") or (
+            [] if catalog_areas else developers_in_question(filters_question) or developers_in_question(source)
+        )
     )
     fresh_filtered = is_fresh_filtered_browse(source)
-    developer_required = "developer" not in preferences and (requires_developer_match(source) or requires_developer_match(filters_question))
+    developer_required = not catalog_areas and "developer" not in preferences and (
+        requires_developer_match(source) or requires_developer_match(filters_question)
+    )
     strict_developer = (fresh_filtered and developer_required) or bool(
         developers and (state.get("search_developers") or fresh_filtered or developer_required or state.get("strict_budget"))
     )
@@ -1854,8 +1889,10 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
         payload["developers"] = developers
     if strict_developer:
         payload["strict_developer"] = True
-    home_types = [] if "property_type" in preferences else (_browse_home_types(filters_question) or _browse_home_types(source)
-        or ([state["search_property_type"]] if state.get("search_property_type") else []))
+    saved_type = [state["search_property_type"]] if state.get("search_property_type") else []
+    home_types = [] if "property_type" in preferences else (
+        saved_type if catalog_areas else _browse_home_types(filters_question) or _browse_home_types(source) or saved_type
+    )
     if home_types:
         payload["property_types"] = home_types
         if state.get("search_property_type") == "apartment":
@@ -1880,8 +1917,8 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
         payload["ready_only"] = True
     skip = list(state.get("exclude_names") or [])
     if more and catalog_areas:
-        skip = [row["location_key"] for page in browse["pages"] for row in page if row.get("location_key")]
-    elif more:
+        skip = [row["location_key"] for page in pages[cursor_start:] for row in page if row.get("location_key")]
+    elif more and "cursor_start" not in (browse or {}):
         items = getattr(conversation_memory, "active_candidates", None) or []
         skip = list(dict.fromkeys(skip + [
             str(item.get("name") or "").strip()
@@ -1940,6 +1977,13 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
         shown_fields += ("id", "key", "location_key", "sale_evidence_scoped")
     record_evidence("project_search_scope", {
         "filters": payload, "matches": total,
+        **({"pagination": {
+            "mode": "first_page_after_filter_change",
+            "excluded_project_keys": [],
+            "previous_pages": cursor_start,
+            "note": "Earlier pages remain available for references. Their cursor exclusions do not apply "
+                    "to the revised search, so previously shown projects can still qualify.",
+        }} if catalog_areas and preserve_browse and not more and cursor_start else {}),
         "price_basis": f"price = median recorded sale price per project{cohort} over the last {RECENT_SALE_MONTHS} months; "
                        "last_sold_on = that project's latest recorded sale",
         "sales_window_months": RECENT_SALE_MONTHS, "live_availability_checked": False,
@@ -1949,6 +1993,7 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
     if not rows:
         where = place or "Dubai"
         if catalog_areas and not more:
+            conversation_memory.project_browse = {"scope": state, "pages": pages, "cursor_start": cursor_start}
             filters = ", ".join(_applied_filters(payload, beds, place))
             return _fast_answer(
                 question,
@@ -2000,6 +2045,11 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
         summary["constraint_note"] = constraint_note or (
             "**Filters for this search:** " + (", ".join(summary["applied_filters"]) or "none") + "."
         )
+    elif catalog_areas and preserve_browse and not more and cursor_start:
+        summary["constraint_note"] = (
+            "This is the first page with the revised filters. Projects that still qualify can appear again. "
+            "The total covers the combined search, and this page may show projects from only some selected communities."
+        )
     if budget_meta and budget_meta.get("budget_miss"):
         summary["budget_miss"] = True
         summary["asked_max_price"] = budget_meta.get("asked_max_price")
@@ -2020,6 +2070,7 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
         {
             **state,
             "action": "search",
+            "catalog_areas": catalog_areas,
             "search_developers": developers if strict_developer else [],
             "exclude_names": [name for name in shown if name],
             "last_result": {"project_total": summary["project_total"]},
@@ -2028,10 +2079,9 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
         replace=True,
     )
     if conversation_memory is not None and saved and not summary.get("budget_miss"):
-        previous_browse = getattr(conversation_memory, "project_browse", None)
-        pages = previous_browse["pages"] if more and previous_browse else []
-        browse_scope = {**saved, "catalog_areas": catalog_areas} if catalog_areas else saved
-        conversation_memory.project_browse = {"scope": browse_scope, "pages": [*pages, [dict(row) for row in rows]]}
+        conversation_memory.project_browse = {"scope": saved, "pages": [*pages, [dict(row) for row in rows]]}
+        if cursor_start:
+            conversation_memory.project_browse["cursor_start"] = cursor_start
     return {
         "question": question,
         "standalone_question": question,
@@ -2268,14 +2318,17 @@ _ON_SCREEN_WORDS = re.compile(r"\b(?:these|those|them|their|each|all|this|it|its
 _PROJECT_FACTS_PROMPT = """You are ACOT, a Dubai property assistant. Answer the buyer's question about {subject} \
 using ONLY the facts below (Prop-AI project details from the developer, and Dubai Land Department sales and \
 rent registrations).
-- Answer exactly what was asked first, in one or two sentences, then a short bulleted list of the most relevant facts.
+- Answer exactly what was asked first. Give a direct sentence for a simple fact, with no extra sections. For a detailed request, introduce the project in one or two short sentences, then group the requested facts into readable sections.
 - Budget, bedroom or size-fit questions: compare the buyer's budget or requirement against `layouts`, `sales.by_bedrooms_12m`, `sales.by_bedrooms_all_time`, `sales.min_12m`–`sales.max_12m`, and `rents.by_bedrooms_12m`. Clearly explain which bedroom types and unit sizes (sq ft) fit their budget using exact recorded figures from the Facts (and note clearly if their budget covers all recorded unit sizes or sits above/below them).
 - "Starting price" means the lowest layout starting_price_from (developer price). Also give the 12-month median recorded sale when present, labelled as recorded sales.
 - Payment plans: list `payment_plans` if present; if absent for a Completed / Secondary Ready project, state that no developer payment plan is on record because the project is completed / secondary ready, and give the recorded price & rent summary instead.
 - Floors, building structure, features or amenities: check `building_description`, `floors`, `amenities`, `highlights`, and `project_details`.
-- Sales or rent questions: use the sales and rents sections (AED, dates as Month YYYY, newest first).
+- Sales or rent questions: use the sales and rents sections (AED, newest first). Keep the day when an exact date is available, and use Month YYYY when only the month is known.
 - If a specific requested field is not in the facts, say that detail is not on record while still sharing the relevant verified project facts you do have. Never invent figures.
-- Markdown bullets, no headings, AED amounts with thousands separators, under 240 words.
+- For detailed replies, use short Markdown headings only where they help, such as Project Overview, Sales Performance, Rental Performance or Payment Plans. Under each heading, use short bullets with bold fact labels. Skip empty sections and avoid repeating figures.
+- Explain verified prices, sales activity and rents in plain words. Make clear whether a price is a historical sale, a developer starting price or a current asking price. For a project under construction, describe the recorded completion date as a target and label any separate estimate as such. State actual completion only when verified. Preserve exact figures, dates, units, source attribution and material limitations.
+- For a full overview, group material gaps in one short note when the facts do not establish items such as layouts, starting prices, amenities or rents.
+- Include a short Key Takeaway only if it adds a practical point supported by the supplied facts. Do not add recommendations the facts cannot support. Use AED amounts with thousands separators. Aim for under 240 words when that covers all requested information.
 
 Facts (JSON):
 {facts}
@@ -8741,7 +8794,40 @@ async def _scoped_project_market_comparison(question, memory, decision, *, pendi
     table.extend("| " + " | ".join([project["name"].replace("|", "\\|"), *row]) + " |" for project, row in zip(projects, values))
     scope = f"{_bed_label(beds)}, " if beds is not None else ""
     scope += f"{home}, " if home else ""
-    answer = f"{lead}\n\n" + "\n".join(table) + f"\n\n- **Scope:** {scope}{start} to {(date.fromisoformat(end) - timedelta(days=1)).isoformat()}.\n- {method}"
+    period = f"{start} to {(date.fromisoformat(end) - timedelta(days=1)).isoformat()}"
+    if len(projects) == 1 and leases and not income and not sales:
+        name = projects[0]["name"]
+        rent, count, *dates = values[0]
+        count_line = f"- **Registered contracts:** {count}"
+        rent_line = f"- **Median annual rent:** {rent}" + (" per year" if rent != "Unavailable" else "")
+        latest_line = f"- **Latest lease start:** {dates[0]}" if dates else None
+        if not keys[0]:
+            lead = f"The registered rent for **{name}** could not be verified for this search."
+        elif not figures[0].get("count"):
+            lead = f"I found no matching registered rental contracts for **{name}** in this period, so there is no median rent to report."
+        else:
+            lead = f"The median registered rent at **{name}** was **{rent} per year**." if rent != "Unavailable" else (
+                f"The median annual rent for **{name}** was unavailable for these registered contracts."
+            )
+        if keys[0] and metric in {"rental_contract_count", "rent_count"}:
+            lead = f"I found **{count} registered rental {'contract' if count == '1' else 'contracts'}** for **{name}** in this period."
+            count_line = None
+        elif metric == "latest_lease_date" and dates and dates[0] != "Unavailable":
+            lead = f"The latest registered lease for **{name}** started on **{dates[0]}**."
+            latest_line = None
+        elif rent != "Unavailable":
+            rent_line = None
+        bedroom_scope = _bed_label(beds) if beds is not None else "All bedroom types"
+        unit_scope = f"{bedroom_scope} ({home})" if home else bedroom_scope
+        details = [count_line, rent_line, latest_line, f"- **Unit type:** {unit_scope}", f"- **Period:** {period}"]
+        meaning = ("The median is the middle yearly rent agreed in these contracts. " if rent != "Unavailable" else "")
+        meaning += "These are past registered rents. Current asking rents may differ." if rent != "Unavailable" else (
+            "This search does not establish current asking rents or rental income."
+        )
+        plain_method = "Each registered contract for one unit is counted once, and rents are shown per year."
+        answer = f"{lead}\n\n" + "\n".join(line for line in details if line) + f"\n\n{meaning} {plain_method}"
+    else:
+        answer = f"{lead}\n\n" + "\n".join(table) + f"\n\n- **Scope:** {scope}{period}.\n- {method}"
     turn = _fast_answer(question, answer, projects=projects, question_type="comparison")
     turn["structured_summary"]["comparison"] = True
     turn["shown_comparison"] = {"compared_count": len(projects), "recorded_sales_basis": bool(sales and not leases and not income)}
@@ -8920,6 +9006,127 @@ async def _displayed_space_value(question, memory, decision):
     return _fast_answer(question, f"{lead}\n\n" + "\n".join(rows) + f"\n\nScope: {cohort} sales, {label}." + explanation)
 
 
+def _edit_catalog_purchase_search(question, memory, decision, raw_request, prior):
+    """Apply the typed edits to the current verified purchase scope."""
+    from app.answers.buyer_context import contains_span, property_type_value
+    from app.answers.query_rewrite import has_exclusive_price_cap
+    from app.retrieval.propai_catalog import developers_in_question, exact_catalog_area, known_dubai_label
+
+    def clarify(message):
+        turn = _fast_answer(question, message)
+        turn["action_status"] = "clarification"
+        return turn
+
+    def area_key(name):
+        return (known_dubai_label(name) or name).casefold()
+
+    area_edits = []
+    filters = {}
+    supported = {
+        "budget_aed": {"set", "lt", "lte", "increase", "decrease", "clear"},
+        "bedrooms": {"set", "clear"}, "ready": {"set", "clear"},
+        "property_type": {"set", "clear"}, "developer": {"set", "clear"}, "record_limit": {"set"},
+    }
+    for item in decision.get("constraints") or ():
+        field, op = item["field"], item["operation"]
+        if op == "keep":
+            continue
+        if field == "project" and op == "exclude" and not contains_span(raw_request, item.get("value")):
+            continue  # A copied pagination exclusion belongs to the previous scope.
+        if field == "area" and op in {"set", "add", "remove", "exclude"}:
+            area_edits.append((op, item["value"]))
+        elif op in supported.get(field, ()):
+            filters[field] = item
+        else:
+            return clarify(f"Could you confirm how the {field.replace('_', ' ')} filter should change?")
+
+    for op, field in (("remove", "areas_remove"), ("add", "areas_add")):
+        area_edits.extend((op, name) for name in decision.get(field) or () if (op, name) not in area_edits)
+    if "budget_aed" not in filters and decision.get("budget_aed") is not None:
+        if parse_budget_aed(raw_request) == decision["budget_aed"]:
+            filters["budget_aed"] = {"operation": "set"}
+    if "bedrooms" not in filters and decision.get("beds") is not None:
+        if parse_bedrooms(raw_request) == [decision["beds"]]:
+            filters["bedrooms"] = {"operation": "set"}
+    if not area_edits and decision.get("replace_areas"):
+        area_edits = [("set", item["name"]) for item in decision.get("entities") or ()
+                      if item.get("kind") == "area" and item.get("role") in {"target", "replace"}]
+    if not area_edits:
+        named = [item["name"] for item in decision.get("entities") or ()
+                 if item.get("kind") == "area" and item.get("role") in {"target", "replace"}
+                 and contains_span(raw_request, item["name"])]
+        if named:
+            area_edits = [("set", name) for name in dict.fromkeys(named)]
+
+    areas = {area_key(label): (label, level) for label, level in prior["catalog_areas"]}
+    if area_edits:
+        from app.answers.area_comparison import areas_in
+
+        mentioned = {area_key(name) for name in areas_in(raw_request)}
+        if any(not name or (not contains_span(raw_request, name) and area_key(name) not in mentioned)
+               for _, name in area_edits):
+            return clarify("Which communities would you like to add, remove or replace?")
+        removals = {area_key(name) for op, name in area_edits if op in {"remove", "exclude"}}
+        if decision.get("replace_areas") or (not removals and any(op == "set" for op, _ in area_edits)):
+            areas.clear()
+        else:
+            for name in removals:
+                areas.pop(name, None)
+        for op, name in area_edits:
+            if op in {"set", "add"}:
+                target = exact_catalog_area(name)
+                if not target:
+                    return clarify(f"I couldn't verify **{name}** as a community. Could you confirm its name?")
+                areas[area_key(target[0])] = target
+        if not areas:
+            return clarify("Which community should I use for the revised search?")
+
+    updates = dict(prior)
+    preferences = dict(prior.get("search_preferences") or {})
+    for field, (slot, value) in {
+        "bedrooms": ("beds", decision.get("beds")),
+        "ready": ("ready_only", decision.get("ready") is True),
+        "property_type": ("search_property_type", property_type_value(decision.get("home_type"))),
+    }.items():
+        if field in filters:
+            if field == "property_type" and filters[field]["operation"] == "set" and not value:
+                return clarify("Which property type should I use for the revised search?")
+            updates[slot] = value
+            preferences.pop(field, None)
+    if "developer" in filters:
+        edit = filters["developer"]
+        developers = developers_in_question(f"projects by {edit['value']}") if edit["operation"] == "set" else []
+        if edit["operation"] == "set" and not developers:
+            return clarify("Which developer should I use for the revised search?")
+        updates["search_developers"] = developers
+        preferences.pop("developer", None)
+    if "budget_aed" in filters:
+        edit = filters["budget_aed"]
+        op = edit["operation"]
+        cap = decision.get("budget_aed")
+        if op in {"increase", "decrease"}:
+            delta = parse_budget_aed(raw_request)
+            if not delta or str(delta) != str(edit["value"]) or not prior.get("budget_aed"):
+                return clarify("What purchase-price cap should I use for the revised search?")
+            cap = prior["budget_aed"] + (delta if op == "increase" else -delta)
+        if op != "clear" and (type(cap) is not int or cap <= 0):
+            return clarify("What purchase-price cap should I use for the revised search?")
+        explicit_operator = ("lt" if has_exclusive_price_cap(raw_request) else "lte" if re.search(
+            r"\b(?:at or below|at most|up to|inclusive|no more than|maximum)\b", raw_request, re.I
+        ) else None)
+        operator = explicit_operator or prior.get("search_budget_operator") or (op if op in {"lt", "lte"} else "lte")
+        updates.update(budget_aed=cap, strict_budget=cap is not None, search_budget_operator=operator if cap is not None else None)
+        preferences.pop("budget_aed", None)
+    if decision.get("record_limit") is not None:
+        updates["limit"] = decision.get("record_limit")
+    targets = tuple(areas.values())
+    updates.update(place=" or ".join(name for name, _ in targets), catalog_areas=targets,
+                   catalog_place_level=None, search_preferences=preferences, exclude_names=[], offset=0,
+                   last_result=None, source_question=raw_request)
+    _set_dialogue_state(memory, updates, replace=True)
+    return _execute_search_from_state(question, memory, preserve_browse=True)
+
+
 def _execute_multi_area_budget_search(question, memory, decision, raw_request):
     """Use exact catalog scopes for one purchase search across several communities."""
     from app.answers.buyer_context import contains_span, property_type_value
@@ -8931,6 +9138,17 @@ def _execute_multi_area_budget_search(question, memory, decision, raw_request):
             or decision.get("buyer_context_hypothetical") or not hasattr(memory, "get_dialogue_state")):
         return None
     edits = decision.get("constraints") or ()
+    prior = memory.get_dialogue_state()
+    continuing = decision.get("task_relation") == "continue" or (
+        decision.get("task_relation") == "switch" and decision.get("result_mode") == "reuse"
+    )
+    if continuing and prior.get("action") == "search":
+        if not prior.get("catalog_areas") and prior.get("catalog_place_level") and any(
+            item.get("field") == "area" and item.get("operation") == "add" for item in edits
+        ):
+            prior = {**prior, "catalog_areas": ((prior["place"], prior["catalog_place_level"]),)}
+        if prior.get("catalog_areas"):
+            return _edit_catalog_purchase_search(question, memory, decision, raw_request, prior)
     names = list(dict.fromkeys(
         [item["name"] for item in decision.get("entities") or ()
          if item.get("kind") == "area" and item.get("role") in {"target", "replace"} and item.get("name")]
@@ -8995,17 +9213,17 @@ def _execute_multi_area_budget_search(question, memory, decision, raw_request):
             return clarify("Which developer should I use for the search across these communities?")
 
     budget_operator = constraints.get("budget_aed", {}).get("operation")
-    exclusive = budget_operator == "lt" or (budget_operator != "lte" and has_exclusive_price_cap(raw_request))
+    exclusive = has_exclusive_price_cap(raw_request) or budget_operator == "lt"
     place = " or ".join(name for name, _ in catalog_areas)
     _reset_market_references(memory, place)
     _set_dialogue_state(memory, {
-        "action": "search", "place": place, "budget_aed": decision["budget_aed"],
+        "action": "search", "place": place, "catalog_areas": catalog_areas, "budget_aed": decision["budget_aed"],
         "strict_budget": True, "search_budget_operator": "lt" if exclusive else "lte",
         "beds": 0 if decision.get("home_type") == "studio" else decision.get("beds"),
         "ready_only": decision.get("ready") is True, "search_property_type": property_type_value(home_type),
         "search_developers": developers, "source_question": raw_request, "limit": decision.get("record_limit"),
     }, replace=True)
-    return _execute_search_from_state(question, memory, catalog_areas=catalog_areas)
+    return _execute_search_from_state(question, memory)
 
 
 async def _execute_plan_action(question, components, decision, *, input_question=None):
@@ -9066,6 +9284,14 @@ async def _execute_plan_action(question, components, decision, *, input_question
 
         decision = bind_purchase_context(decision, memory, memory.get_dialogue_state(), raw_request)
     action = decision.get("requested_action")
+    if action == "page_next" and decision.get("task_relation") == "continue":
+        prior = memory.get_dialogue_state()
+        area_edit = decision.get("areas_add") or decision.get("areas_remove") or any(
+            item["field"] == "area" and item["operation"] in {"add", "remove", "exclude"}
+            for item in decision.get("constraints") or ()
+        )
+        if prior.get("action") == "search" and prior.get("catalog_areas") and area_edit:
+            return await asyncio.to_thread(_edit_catalog_purchase_search, question, memory, decision, raw_request, prior)
     if action == "search":
         multiple_areas = await asyncio.to_thread(_execute_multi_area_budget_search, question, memory, decision, raw_request)
         if multiple_areas is not None:
@@ -9131,6 +9357,13 @@ async def _execute_plan_action(question, components, decision, *, input_question
     from app.answers.compound_inputs import supplied_scenario, covers_action
 
     browse = getattr(memory, "project_browse", None)
+    if browse and action == "page_next" and hasattr(memory, "get_dialogue_state"):
+        current = memory.get_dialogue_state()
+        saved = browse["scope"]
+        if current.get("action") == "search" and saved.get("catalog_areas") and (
+            current.get("place"), current.get("catalog_areas")
+        ) != (saved.get("place"), saved["catalog_areas"]):
+            browse = None
     excluded_projects = [item.get("name") for item in decision.get("entities") or ()
                          if item.get("kind") == "project" and item.get("role") == "exclude" and item.get("name")]
     active_project_search = (action == "search" and decision.get("task_relation") == "continue"
@@ -10417,6 +10650,13 @@ async def _buyer_context_turn(question, memory, plan):
     from app.answers.buyer_context import context_action, render_context, guidance
     if not plan or plan.get("secondary_actions") or plan.get("actions"):
         return None
+    get_state = getattr(memory, "get_dialogue_state", lambda: {})
+    prior = get_state()
+    if (prior.get("catalog_areas") and plan.get("task_relation") == "continue"
+            and plan.get("requested_action") == "brief_update" and plan.get("buyer_context_action") == "update"
+            and plan.get("buyer_updates") and {item["field"] for item in plan["buyer_updates"]} == {"budget_aed"}
+            and not getattr(memory, "buyer_brief", None)):
+        plan = {**plan, "route": "buyer_statement", "requested_action": "acknowledge"}
     state, mode, error = context_action(memory, question, plan)
     if mode is None:
         return None
@@ -10431,6 +10671,13 @@ async def _buyer_context_turn(question, memory, plan):
         turn = _fast_answer(question, f"{error}\n\n{render_context(state)}" if state else error)
         turn.update(action_status="clarification", advice_kind="buyer_context")
         return turn
+    current = get_state()
+    if (mode == "update" and plan.get("task_relation") == "continue" and prior.get("catalog_areas")
+            and current.get("catalog_areas") == prior["catalog_areas"]
+            and current.get("budget_aed") is not None and prior.get("budget_aed") != current["budget_aed"]):
+        search = await asyncio.to_thread(_execute_search_from_state, question, memory, preserve_browse=True)
+        if search is not None:
+            return search
     if mode in {"update", "recall"}:
         text = render_context(state, budget_only=bool(plan.get("budget_only") or set(plan.get("recall_fields") or []) == {"budget"}))
     else:
@@ -11858,6 +12105,16 @@ async def _prepare_chat_turn(question, components, language, *, repair_decision=
     prepared = await _prepare_chat_turn_once(question, components, language, repair_decision=repair_decision)
     if snapshot is None or not _repeats_previous_answer(question, prepared, memory):
         return prepared
+    previous = snapshot.get("dialogue_state") or {}
+    current = memory.get_dialogue_state() if hasattr(memory, "get_dialogue_state") else {}
+    filters = ("catalog_areas", "budget_aed", "search_budget_operator", "beds", "ready_only",
+               "search_property_type", "search_developers")
+    if (previous.get("catalog_areas") and current.get("catalog_areas")
+            and (prepared.get("structured_summary") or {}).get("search_page")
+            and any(current.get(field) != previous.get(field) for field in filters)):
+        # A verified filter change may leave the same projects eligible.
+        # Retrying without the purchase scope would discard the requested edit.
+        return prepared
     logging.getLogger("acot.repeat").warning("Repeated answer to a new question; retrying without follow-up state")
     vars(memory).update(snapshot)
     memory.set_dialogue_state({"action": "general"})
@@ -12129,9 +12386,9 @@ async def _public_search_turn(question, memory, working, language, status, answe
                 logging.getLogger("acot.validation").info("public_search_none question=%r", asked)
                 return None
             sources = found.get("sources") or []
-            text = ("This isn't in our platform records (DLD registers and project catalogue), so here is what "
-                    "public sources say:\n\n" + found["text"] + "\n\nSources: "
-                    + "; ".join(f"[{title}]({url})" for title, url in sources))
+            source_heading = "सार्वजनिक स्रोत" if language == "hi" else "Public sources"
+            source_links = "\n".join(f"- [{title}]({url})" for title, url in sources)
+            text = f"{found['text']}\n\n**{source_heading}**\n\n{source_links}"
             with capture_evidence() as receipts:
                 record_evidence("public_web_search", {
                     "question_searched": asked, "answer_from_web_search": found["text"], "cited_sources": sources,
