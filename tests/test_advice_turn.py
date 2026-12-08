@@ -198,3 +198,44 @@ def test_document_links_in_text_keep_only_their_label():
     response = build_frontend_response("q", "q", answer, "general", {}, docs)
     assert response["answer"] == "Download the official brochure (PDF). See [DLD](https://dubailand.gov.ae/x)."
     assert response["data"]["documents"][0]["url"].endswith("X-Amz-Signature=s")
+
+
+def test_short_brochure_asks_and_place_suffix():
+    # 100-question run (8 Dec): "damac sun city brochure pls" skipped our catalogue and went to web search.
+    from app.answers.advice_turn import _file_type
+    from app.answers.project_facts import document_subject
+
+    for q in ["damac sun city brochure pls", "rabdan gardens brochure", "binghatti twilight brochure and floor plans",
+              "azra floor plan pdf"]:
+        assert document_note(q, None), q
+    for q in ["the brochure says 900 sq ft, is that right?", "is the brochure accurate?", "Recent sales in Surf"]:
+        assert document_note(q, None) is None, q
+    assert document_subject("brochure of lia residences in dubai islands") == "lia residences"
+    assert document_subject("floor plans for waada - altura 2") == "waada - altura 2"
+    # Floor plans are often images; the judge failed answers that called them PDFs.
+    assert _file_type({"url": "https://b/x/plan.webp?X-Amz-Signature=s"}) == "image"
+    assert _file_type({"url": "https://b/x/brochure.pdf?X-Amz-Signature=s"}) == "PDF"
+
+
+def test_source_lines_are_not_shown():
+    from app.answers.structured_answer import build_frontend_response
+
+    answer = ("Median **AED 826,668**.\n\nSource: Dubai Land Department registered sales. Counts are registered "
+              "transactions, not unique properties.\n\nSources: [Site](https://x.com/a); [B](https://y.ae)\n"
+              "Open source data is not used.")
+    out = build_frontend_response("q", "q", answer, "general", {}, [])["answer"]
+    assert out == ("Median **AED 826,668**.\n\nCounts are registered transactions, not unique properties.\n\n"
+                   "Open source data is not used.")
+
+
+def test_floor_plan_images_and_missing_documents():
+    from app.answers.advice_turn import documents_block, documents_missing
+
+    info = {"project": "Azra Residence", "community": "Dubai Land", "developer": "ENAAM", "documents": [
+        {"kind": "Official brochure", "url": "https://b/a.pdf?s", "file": "A", "n": 1, "of": 1},
+        {"kind": "Floor plans", "url": "https://b/p1.webp?s", "file": "P1", "n": 1, "of": 1}]}
+    assert "image files, not as a PDF" in documents_block(info, "share the floor plan pdf of azra residence")
+    assert "image files" not in documents_block(info, "floor plans for azra residence")
+    missing = documents_missing({"project": "Phoenix Tower", "developer": "X DEV", "completion": "Q2 2009", "documents": []})
+    assert "find an official brochure or floor plan for **Phoenix Tower**" in missing and "X Dev" in missing
+    assert documents_missing(info) is None and documents_missing(None) is None

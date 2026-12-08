@@ -3048,6 +3048,22 @@ def sale_summary(communities) -> dict | None:
 # Named project: everything on record for one project (details, sales, rents)
 # ---------------------------------------------------------------------------
 
+_NAME_LEAD_WORDS = {
+    "a", "an", "the", "of", "in", "at", "on", "for", "from", "to", "about", "is", "are", "was", "and", "or", "vs",
+    "versus", "with", "near", "me", "show", "tell", "give", "send", "find", "get", "compare", "does", "do", "did",
+    "where", "what", "when", "who", "which", "how", "whats", "s", "buy", "rent", "like", "called", "named", "project",
+    "building", "tower", "units", "apartments", "villas", "flats", "price", "prices", "sales", "brochure", "details",
+    "info", "detail", "by", "than", "into", "inside", "between", "any", "all", "my", "your", "our", "this", "that",
+}
+
+
+_NAME_TAIL_WORDS = _NAME_LEAD_WORDS | {
+    "brochure", "brochures", "floor", "floorplan", "floorplans", "plan", "plans", "pdf", "pls", "plz", "please",
+    "located", "location", "developer", "completion", "completing", "handover", "amenities", "payment", "off",
+    "ready", "launch", "layout", "layouts", "photos", "pics", "sales", "transactions", "rent", "rents", "yield",
+}
+
+
 def project_mention_candidates(question: str | None) -> list[dict]:
     """Resolve whole project names while retaining duplicate names for clarification.
 
@@ -3080,6 +3096,9 @@ def project_mention_candidates(question: str | None) -> list[dict]:
             continue  # A complete phase name wins over a name inside it.
         if re.match(r"\s+(?:phase\s+|tower\s+|building\s+)?(?:[1-9]\d?|II|III|IV|V)\b(?![.,]\d|\s*[- ]?(?:bed|br|bhk|million|m\b|k\b))", text[match.end():], re.I):
             continue  # A missing numbered phase cannot silently become its namesake.
+        before = re.search(r"([a-z]+)\W*$", text[:match.start()], re.I)
+        if " " not in name.strip() and before and before[1].lower() not in _NAME_LEAD_WORDS:
+            continue  # "ambergate vista" is an unknown name, not the project "Vista" (100-question run, 8 Dec).
         if not any(existing["key"] == row["key"] for _, _, existing in matches):
             matches.append((*match.span(), row))
     return [row for _, _, row in matches]
@@ -3411,24 +3430,41 @@ def project_documents_for_question(question: str | None, *, exact_name: str | No
     ACOT QA R06 / AI-013: the brochure is on file for 1,400+ projects but was never shown. Prop-AI links are signed
     for one hour, so they are fetched live; "Creek Beach Surf" must match "Creek Beach - Surf".
     """
-    text = re.sub(r"[^A-Z0-9]", "", (exact_name or question or "").upper())
+    text = re.sub(r"[^A-Z0-9]", "", re.sub(r"^\s*THE\s+", "", (exact_name or question or "").upper()))
     if len(text) < 5:
         return None
+    # "the aspirz" must find "Aspirz by Danube": the name without its "by <developer>" part also matches (5+ chars).
     rows = fetch(
         """
         select name, location_key as key, master_project, area, developer
-        from propai_projects
-        where coalesce(name, '') <> '' and length(name) >= 5 and not is_plot
-          and case when %s then regexp_replace(upper(name), '[^A-Z0-9]', '', 'g') = %s
-                   else position(regexp_replace(upper(name), '[^A-Z0-9]', '', 'g') in %s) > 0 end
-        order by length(name) desc limit 5
+        from (select *, regexp_replace(upper(name), '[^A-Z0-9]', '', 'g') as full_key,
+                     regexp_replace(regexp_replace(upper(name), '\\s+BY\\s+.*$', ''), '[^A-Z0-9]', '', 'g') as core_key
+              from propai_projects
+              where coalesce(name, '') <> '' and length(name) >= 5 and not is_plot) p
+        where case when %s then %s in (full_key, core_key)
+                   else position(full_key in %s) > 0
+                        or (length(core_key) >= 5 and core_key <> full_key and position(core_key in %s) > 0) end
+        order by greatest(case when position(full_key in %s) > 0 then length(full_key) else 0 end,
+                          case when length(core_key) >= 5 and position(core_key in %s) > 0 then length(core_key) else 0 end) desc,
+                 length(name) desc, location_key is null limit 5
         """,
-        (bool(exact_name), text, text),
+        (bool(exact_name), text, text, text, text, text),
     )
-    row = next((r for r in rows or [] if not known_dubai_label(r.get("name"))), None)
+    def whole_name(name: str) -> bool:
+        """"coral lantern residences" is an unknown project, not "Residences" nor "Coral By Vision"."""
+        core = re.sub(r"\s+by\s+.*$", "", name.strip(), flags=re.I)
+        if exact_name or " " in core:
+            return True
+        found = re.search(rf"(?:([a-z]+)\W+)?{re.escape(core)}(?:\W+([a-z]+))?", question or "", re.I)
+        if not found:
+            return True  # matched only with punctuation removed; leave it
+        before, after = (found[1] or "").lower(), (found[2] or "").lower()
+        return (not before or before in _NAME_LEAD_WORDS) and (not after or after in _NAME_TAIL_WORDS)
+
+    row = next((r for r in rows or [] if not known_dubai_label(r.get("name")) and whole_name(r["name"])), None)
     if not row:
         return None
-    details = _live_project_details(row["key"]) or {}
+    details = (_live_project_details(row["key"]) if row["key"] else None) or {}  # 390 rows have no Prop-AI key
     docs = []
     for field, label in _DOC_KINDS:
         links = _doc_links(details.get(field) or (details.get("dosc_masterplan") if field == "docs_masterplan" else None))
