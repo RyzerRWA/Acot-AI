@@ -123,7 +123,7 @@ def resolve_project_fact_reference(question: str, project_name: str | None) -> s
 
 def document_subject(question: str) -> str | None:
     if match := _DOCUMENT_SUBJECT.search(question):
-        subject = match[1].strip(" \"'")
+        subject = re.sub(r"\s+(?:in|at)\s+[a-z][\w\s'-]*$", "", match[1].strip(" \"'"), flags=re.I)  # "… in Dubai Islands"
         if len(subject) >= 3 and not (_REFERENCE.search(subject) or _TOWER_REF.fullmatch(subject)):
             return subject
     return None

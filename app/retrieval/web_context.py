@@ -138,8 +138,10 @@ _PUBLIC_PROMPT = (
     "You are ACOT, a Dubai real estate assistant. Our own platform data (DLD registers and our project catalogue) "
     "could not answer this question, so search the web and answer it from public sources: {question}\n"
     "Answer first in one direct sentence, then up to 5 short bullets with real names and specifics. Under 160 words. "
-    "For every figure say where it comes from in words (developer website, RTA, a named portal listing) and its "
-    "date when known. Advertised or asking prices are not registered sale prices: say so. Prefer official sources "
+    "Give each figure's date when known and say only whether it comes from the developer, a government body or an "
+    "advertised listing. Never name websites, portals, domains or URLs and never list sources in the text. The reader "
+    "cannot click anything in your text: never write link text such as 'here', 'Download' or 'Open the PDF'; if a "
+    "brochure PDF exists, say it is attached below and cite the PDF itself. Advertised or asking prices are not registered sale prices: say so. Prefer official sources "
     "(Dubai Land Department, RTA, u.ae, developer websites). Reply in the language of the question. Support your "
     "answer with relevant web citations. If the question is not about Dubai or you cannot verify it, reply only: UNKNOWN"
 )
@@ -150,4 +152,4 @@ def public_answer(question: str) -> dict | None:
     text = re.sub(r"[^a-z0-9 ]+", "", str(question or "").lower()).strip()
     if not text:
         return None
-    return _search(f"P1:{' '.join(text.split())}", _PUBLIC_PROMPT.format(question=question), 86400)
+    return _search(f"P3:{' '.join(text.split())}", _PUBLIC_PROMPT.format(question=question), 86400)
