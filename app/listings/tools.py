@@ -1443,6 +1443,12 @@ def latest_sale_date() -> str | None:
 # ---------------------------------------------------------------- user profile
 
 PROFILE_GOALS = ("buy_to_live", "invest", "rent_out", "holiday_home", "other")
+# What the user picked under "What you're interested in" (app Settings), as words the model reads.
+PROFILE_INTERESTS = {
+    "residential": "residential investment", "commercial": "commercial investment", "off-plan": "off-plan projects",
+    "rental": "rental intelligence", "market": "market research", "community": "community analysis",
+    "developer": "developer research", "valuation": "price checks",
+}
 
 
 def clean_profile(raw: Any) -> dict:
@@ -1469,6 +1475,12 @@ def clean_profile(raw: Any) -> dict:
     areas = _strings(a, "preferred_areas")
     if areas:
         out["preferred_areas"] = areas
+    # Known values only, so no free text reaches the prompt; an unknown one is dropped, not fatal to the profile.
+    raw_interests = a.get("interests")
+    interests = [PROFILE_INTERESTS[v] for v in (raw_interests if isinstance(raw_interests, list) else [])
+                 if isinstance(v, str) and v in PROFILE_INTERESTS]
+    if interests:
+        out["interests"] = interests
     notes = re.sub(r"\s+", " ", str(a.get("notes") or "")).strip()[:MAX_PROFILE_NOTE]
     if notes:
         out["notes"] = notes
@@ -1560,8 +1572,9 @@ def run_tool(name: str, raw_args: Any, pgvector=None, profile=None) -> ToolResul
     function = TOOL_FUNCTIONS.get(name)
     if function is None:
         raise ToolInputError(f"Unknown tool: {name}")
+    # Named calls, not `function(...)`: the type checker can't tell which tool a dict lookup returns.
     if name == "search_brochures":
-        return function(raw_args, pgvector=pgvector)
+        return search_brochures(raw_args, pgvector=pgvector)
     if name == "update_profile":
-        return function(raw_args, profile=profile)
+        return update_profile(raw_args, profile=profile)
     return function(raw_args)
