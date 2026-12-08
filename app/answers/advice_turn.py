@@ -708,21 +708,31 @@ def scope_note(question: str | None, answer: str | None) -> str | None:
     )
 
 
+def _document_label(doc: dict) -> str:
+    return doc["kind"] + (f" {doc['n']} of {doc['of']}" if doc["of"] > 1 else "")
+
+
 def documents_block(info: dict | None, question: str = "") -> str | None:
-    """The official documents for a brochure / floor-plan ask, as links (ACOT QA R06, AI-013)."""
+    """The official documents for a brochure / floor-plan ask (ACOT QA R06, AI-013). The files themselves go out as
+    download cards (document_cards): a signed link in the text loses its signature when the response judge
+    rewrites the answer, and the user gets a 403."""
     docs = (info or {}).get("documents") or []
     if not docs:
         return None
     bits = [b for b in (info.get("community"), f"developer {info['developer'].title()}" if info.get("developer") else None,
                         info.get("status"), f"completion {info['completion']}" if info.get("completion") else None) if b]
     lines = [f"**Official documents for {info['project']}**" + (f" ({', '.join(bits)})" if bits else "") + ":", ""]
-    for doc in docs:
-        label = doc["kind"] + (f" {doc['n']} of {doc['of']}" if doc["of"] > 1 else "")
-        lines.append(f"- {label}: [{doc['file']}]({doc['url']})")
+    lines += [f"- {_document_label(doc)} (PDF)" for doc in docs]
     if re.search(r"\bphase\b", question, re.I):
         phase = info.get("phase")
         lines.append(f"- Phase: {phase}." if phase else "- The exact phase is unverified in these documents.")
-    lines += ["", "Floor plans are filed per building; "
+    lines += ["", "Download them from the files below. Floor plans are filed per building; "
               "ACOT cannot read page numbers inside the files, so open the floor plans to find the layout you need. "
-              "Links are valid for about an hour; ask again for a fresh link."]
+              "Download links stay valid for about an hour; ask again for fresh ones."]
     return "\n".join(lines)
+
+
+def document_cards(info: dict | None) -> list[dict]:
+    """The official files as data.documents rows, which the app shows as download cards."""
+    return [{"document_title": f"{_document_label(doc)} · {info['project']}", "document_type": "official_document",
+             "document_url": doc["url"]} for doc in (info or {}).get("documents") or []]

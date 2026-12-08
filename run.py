@@ -7563,11 +7563,14 @@ async def _prepare_acot_turn(question, components, *, semantic_decision=None, in
 
     doc_note = None if prepared.get("advice_kind") else document_note(question, prepared.get("documents"))
     if doc_note:
-        from app.answers.advice_turn import documents_block
+        from app.answers.advice_turn import document_cards, documents_block
         from app.retrieval.propai_catalog import project_documents_for_question
 
         try:
-            found = documents_block(project_documents_for_question(question), question)
+            info = project_documents_for_question(question)
+            found = documents_block(info, question)
+            if found:
+                prepared["documents"] = document_cards(info)
         except Exception as exc:
             print(f"project documents unavailable: {exc}")
             found = None
@@ -10410,7 +10413,7 @@ async def _prepare_acot_turn_inner(
 
     # Calculations on the buyer's own numbers, laws, privacy/trust worries, "check your math" and "what have I
     # told you" are questions to answer, not searches: before every search path (ACOT QA R03/R04/R08-R10/R25).
-    from app.answers.advice_turn import advice_answer, advice_kind, document_note, documents_block, live_vacancy_answer, verified_guidance
+    from app.answers.advice_turn import advice_answer, advice_kind, document_cards, document_note, documents_block, live_vacancy_answer, verified_guidance
     from app.answers.buyer_brief import answer_buyer_brief, apply_brief_resolution, is_brief_area_edit
     from app.answers.finance_calc import VerifiedCalculation, verified_finance_answer, verify_buyer_calculation
     from app.answers.net_income_comparison import answer_net_income_comparison
@@ -10434,6 +10437,7 @@ async def _prepare_acot_turn_inner(
         )
         kind = "project_registration"
     requested_document = document_note(question, None)
+    doc_cards = []
     if not answer_text and requested_document and not re.search(r"\b(?:transactions?|recent sales|under AED|compare|recommend)\b", question, re.I):
         from app.retrieval.propai_catalog import project_documents_for_question
 
@@ -10443,6 +10447,7 @@ async def _prepare_acot_turn_inner(
                 evidence = await asyncio.to_thread(project_documents_for_question, question, exact_name=subject)
                 record_evidence("project_documents", evidence)
                 answer_text = documents_block(evidence, question)
+                doc_cards = document_cards(evidence)
                 if not answer_text:
                     status = "a matching project and official document" if not evidence else "an official document"
                     answer_text = (
@@ -10454,6 +10459,7 @@ async def _prepare_acot_turn_inner(
                 evidence = await asyncio.to_thread(project_documents_for_question, question)
                 record_evidence("project_documents", evidence)
                 answer_text = documents_block(evidence, question)
+                doc_cards = document_cards(evidence)
         except Exception as exc:
             print(f"project documents unavailable: {type(exc).__name__}")
             timing_ms["evidence_lookup_error"] = True
@@ -10656,6 +10662,8 @@ async def _prepare_acot_turn_inner(
             "timing_ms": timing_ms, "ask_started": ask_started, "rag_chain": rag_chain,
             "conversation_memory": conversation_memory, "advice_kind": kind,
         })
+        if doc_cards:
+            advice["documents"] = doc_cards  # shown as download cards; the signed links stay out of the text
         return advice
 
     from app.answers.query_rewrite import rewrite_market_scope, validate_rewrite
