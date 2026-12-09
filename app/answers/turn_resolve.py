@@ -228,7 +228,7 @@ async def resolve_contextual_turn(question, memory, llm_generate, *, review=None
     analytical = state.get("analysis_context")
     if state.get("action") == "area_comparison" and isinstance(analytical, dict):
         context["analytical_context"] = {key: analytical.get(key) for key in (
-            "areas", "scope", "latest_kind", "status", "sales_rows", "rental_rows"
+            "areas", "scope", "latest_kind", "status", "sales_rows", "rental_rows", "market_metric", "market_measures"
         )}
     history = buyer_messages(memory)
     if last and last[:650] not in history.values():
@@ -244,7 +244,7 @@ async def resolve_contextual_turn(question, memory, llm_generate, *, review=None
     if scoped_comparison := (recent[-1].get("project_market_comparison") if recent else None):
         context["last_project_cohort"] = {
             "projects": [row["name"] for row in scoped_comparison["projects"]],
-            **{key: scoped_comparison.get(key) for key in ("bedrooms", "home_type", "date_from", "date_to")},
+            **{key: scoped_comparison.get(key) for key in ("bedrooms", "bedroom_groups", "home_type", "date_from", "date_to", "sales", "leases", "metric", "metrics")},
         }
     if pending := getattr(memory, "pending_project_comparison", None):
         context["pending_project_comparison"] = {
@@ -448,6 +448,10 @@ Name requested_metric independently of the action or proxy. Use stable English s
 sale_count, recorded_sale_price, registered_rent, net_income, net_yield, gross_yield, stock_share, time_on_market,
 unit_availability, handover, service_charge, commute_time for rush-hour route feasibility,
 or resale_price_growth for appreciation comparisons.
+For a ranking of Dubai areas by rental yield or annual rent as a share of purchase price, use area_rank,
+kind=best_yield, requested_metric=gross_yield and evidence_sources=[sales, leases]. Leave place as Dubai
+or null for a citywide request. Preserve explicit filters. Ranking by the number of rental contracts is a separate
+request and uses rental_contract_count. Do not interpret yield after expenses as gross yield.
 An open request for the best properties to buy is a purchase recommendation. Use requested_action=recommend
 and a null metric unless the buyer specifies a ranking metric. Use top_projects only when the current message
 explicitly asks for a ranking by recorded sales or gives that criterion. Buying a property does not imply that criterion.
@@ -488,6 +492,16 @@ use area_comparison with task_relation=continue and information_source=market. U
 (median_sale_price or sale_statistics for a typical-price comparison). Set the changed filter in
 constraints and leave unchanged filters and dates to the saved comparison. This needs a fresh read
 of sales under the edited filters. Do not treat it as a new project search or a recap.
+An investment comparison across named communities uses area_comparison with requested_metric=investment_performance
+and evidence_sources=[sales, leases] when no more specific investment measure is named. Use the actual metric
+for a focused comparison. A side-by-side comparison of registered sales and leases across named developments is a
+single project_comparison with all exact project targets and evidence_sources=[sales, leases]. Do not convert it to
+an individual sale list or ask the buyer to choose projects they already named. When the buyer edits dates or unit
+filters within a comparison, keep its verified targets and metrics and set task_relation=continue and result_mode=reuse.
+For several requested bedroom counts in the same comparison, include an individual bedrooms=set constraint for each
+count and leave beds null. This requests a separate row for each bedroom and target, with the same metrics and dates.
+A request to show the projects after last_project_cohort refers to those developments unless the current message
+names a new scope. Use search with subject=shown_projects and result_mode=reuse. Do not copy older area targets.
 When comparing rental income after expenses for those subjects, use area_comparison and requested_metric=net_income;
 use net_yield only if return relative to purchase price is requested. Do not invent purchase price or expenses.
 A chart referring to the latest analytical comparison is a chart action, not a sales_list action. Use null metric
@@ -724,7 +738,20 @@ Conversation input:
     result = normalize_item(result, question if not result.get("actions") else "")
     if isinstance(result.get("actions"), list):
         result["actions"] = [normalize_item(item, item.get("quote") or "") if isinstance(item, dict) else item for item in result["actions"]]
+    from app.answers.analytical_context import coalesce_area_comparison
+
+    result = coalesce_area_comparison(result)
     action = result.get("requested_action")
+    if action in {"area_comparison", "project_comparison"}:
+        targets = {kind: {row["name"].casefold() for row in result.get("entities") or []
+                          if row.get("kind") == kind and row.get("role") in {"target", "replace"} and row.get("name")}
+                   for kind in ("area", "project")}
+        if len(targets["area"]) >= 2 and not targets["project"] and result.get("subject") not in {"named_project", "shown_projects"}:
+            action = "area_comparison"
+            result.update(requested_action=action, subject="area")
+        elif len(targets["project"]) >= 2 and not targets["area"]:
+            action = "project_comparison"
+            result["requested_action"] = action
     if (action == "search" and result.get("task_relation") == "continue"
             and state.get("action") in {"sales_list", "sales_count", "sales_stat"}
             and any(item.get("field") in {"month", "year", "months", "from_date", "to_date", "bedrooms", "budget_aed", "area"}

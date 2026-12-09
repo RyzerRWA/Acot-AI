@@ -195,7 +195,7 @@ def normalize_dialogue_state(raw: dict[str, Any] | None) -> dict[str, Any]:
         base["sales_window"] = {key: _clean_int(window[key]) for key in ("months", "year", "month") if window.get(key) is not None}
     if isinstance(scope, dict):
         base["sales_scope"] = {key: scope[key] for key in (
-            "date_from", "date_to", "apartments", "status", "metric", "repeat_sales",
+            "date_from", "date_to", "apartments", "status", "metric", "repeat_sales", "building_name",
         ) if key in scope}
     base["source_question"] = _clean_text(raw.get("source_question"))
     focus = raw.get("focus")

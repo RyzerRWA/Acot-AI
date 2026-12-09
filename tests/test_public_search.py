@@ -21,13 +21,14 @@ def test_public_search_can_be_switched_off(monkeypatch):
     assert asyncio.run(run._public_search_turn("q", None, {}, "en", {"verdict": "FAIL"}, None)) is None
 
 
-@pytest.mark.parametrize(("language", "body", "heading"), [
-    ("en", "The developer lists **2 pools**. Current operating hours are unconfirmed.", "Public sources"),
-    ("hi", "डेवलपर ने **2 पूल** बताए हैं। खुलने के समय की पुष्टि नहीं हुई है।", "सार्वजनिक स्रोत"),
+@pytest.mark.parametrize(("language", "body"), [
+    ("en", "The developer lists **2 pools**. Current operating hours are unconfirmed."),
+    ("hi", "डेवलपर ने **2 पूल** बताए हैं। खुलने के समय की पुष्टि नहीं हुई है।"),
 ])
-def test_public_reply_leads_with_answer_and_preserves_cited_evidence(monkeypatch, language, body, heading):
+def test_public_reply_leads_with_answer_and_preserves_cited_evidence(monkeypatch, language, body):
     monkeypatch.setenv("ACOT_PUBLIC_SEARCH", "1")
-    sources = [["Developer guide", "https://example.com/guide"], ["Project page", "https://example.com/project"]]
+    pdf_url = "https://example.com/developer-guide.pdf"
+    sources = [["Developer guide", pdf_url], ["Project page", "https://example.com/project"]]
     lookup_calls, judge_calls = [], []
 
     def lookup(question):
@@ -44,15 +45,13 @@ def test_public_reply_leads_with_answer_and_preserves_cited_evidence(monkeypatch
     prepared, answer, status = asyncio.run(
         run._public_search_turn("What amenities are listed?", memory, {}, language, {"verdict": "FAIL"}, None)
     )
-    expected = (
-        f"{body}\n\n**{heading}**\n\n"
-        "- [Developer guide](https://example.com/guide)\n"
-        "- [Project page](https://example.com/project)"
-    )
-    assert answer == prepared["fast_answer"] == expected
+    assert answer == prepared["fast_answer"] == body
+    assert prepared["documents"] == [
+        {"document_title": "developer guide", "document_type": "public_document", "document_url": pdf_url}
+    ]
     assert lookup_calls == ["Project amenities"]
     assert len(judge_calls) == 1
-    assert judge_calls[0]["candidate"] == expected
+    assert judge_calls[0]["candidate"] == body
     assert judge_calls[0]["language"] == language
     receipt = prepared["response_judge_evidence"]["retrieval_receipts"][0]["data"]
     assert receipt["answer_from_web_search"] == body

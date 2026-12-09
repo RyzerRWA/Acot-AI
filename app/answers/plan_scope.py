@@ -11,7 +11,9 @@ _MONTHS = {n.lower(): i for i,n in enumerate(month_name) if i}
 _MONTHS.update({n[:3]:i for n,i in list(_MONTHS.items())})
 _M = '|'.join(sorted(_MONTHS,key=len,reverse=True))
 _RANGE = re.compile(rf'\b(?:between|from)\s+({_M})\s*(?:(\d{{4}})\s*)?(?:and|to|through|until|[-–])\s+({_M})\s+(\d{{4}})\b',re.I)
+_NAMED_WINDOW = re.compile(rf'\b({_M})\s+(?:(\d{{4}})\s+)?(?:to|through)\s+({_M})\s+(\d{{4}})\b', re.I)
 _ISO = re.compile(r'\b(?:between|from)\s+(\d{4}-\d{2}-\d{2})\s+(?:and|to|through|until)\s+(\d{4}-\d{2}-\d{2})\b', re.I)
+_HALF_YEAR = re.compile(r"\b(?:(first|second)\s+half\s+(?:of\s+)?|h([12])\s+)(20\d{2})\b", re.I)
 _SALES = {'sales_list','sales_count','sales_stat'}
 
 
@@ -20,10 +22,14 @@ def explicit_date_range(text):
     text = text or ''
     if m := _ISO.search(text):
         a,b=map(date.fromisoformat,m.groups())
-    elif m := _RANGE.search(text):
+    elif m := (_RANGE.search(text) or _NAMED_WINDOW.search(text)):
         first,y1,last,y2=m.groups(); y2=int(y2); y1=int(y1 or y2)
         a=date(y1,_MONTHS[first.lower()],1)
         month=_MONTHS[last.lower()]; b=date(y2,month,monthrange(y2,month)[1])
+    elif m := _HALF_YEAR.search(text):
+        year = int(m[3])
+        first = (m[1] or "").lower() == "first" or m[2] == "1"
+        a, b = (date(year, 1, 1), date(year, 6, 30)) if first else (date(year, 7, 1), date(year, 12, 31))
     else:
         return None
     if a>b: raise ValueError('Please confirm the start and end dates in chronological order.')

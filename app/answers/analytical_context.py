@@ -6,6 +6,7 @@ Only the current, verified numerical result may be used for an implicit chart.
 from __future__ import annotations
 
 from copy import deepcopy
+from calendar import monthrange
 from datetime import date, timedelta
 from decimal import Decimal
 import math
@@ -20,6 +21,286 @@ AREA_SALE_COMPARISON_METRICS = {
     "sale_statistics", "sales_statistics", "sale_count", "sales_count", "sale_volume", "transaction_count",
     "recorded_sale_price", "sale_price", "median_sale_price", "median_price",
 }
+AREA_RENT_COMPARISON_METRICS = {
+    "registered_rent", "median_rent", "median_annual_rent", "annual_median_rent",
+    "rental_contract_count", "rent_count", "latest_lease_date",
+}
+AREA_INVESTMENT_METRICS = {"investment_performance", "investment_comparison", "investment", "gross_yield", "gross_rental_yield"}
+SALE_COMPARISON_FIELDS = AREA_SALE_COMPARISON_METRICS - {None, ""} | {
+    "mean_sale_price", "latest_sale_date", "sale_statistics", "sales_statistics",
+}
+RENT_COMPARISON_FIELDS = AREA_RENT_COMPARISON_METRICS | {"annual_rent", "registered_annual_rent", "lease_count"}
+
+
+def comparison_bedrooms(question):
+    """Handle coordinated counts that share one bedroom suffix, including 'one- and two-bedroom'."""
+    from app.answers.intent_route import _BED_NAMED_VALUES, parse_bedrooms
+
+    counts = parse_bedrooms(question)
+    number = r"(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)"
+    coordinated = re.compile(
+        rf"\b({number}(?:\s*-?\s*(?:,\s*(?:and\s+)?|\band\s+|&\s*){number})+)"
+        r"\s*-?\s*(?:bed(?:room)?s?|br|bhk)\b", re.I,
+    )
+    for match in coordinated.finditer(question or ""):
+        leading = [_BED_NAMED_VALUES.get(value, int(value) if value.isdecimal() else -1)
+                   for value in re.findall(number, match[1].casefold())]
+        counts = list(dict.fromkeys([*(value for value in leading if 0 <= value <= 20), *counts]))
+    return counts
+
+
+def coalesce_area_comparison(decision):
+    """Keep one plan when a single subaction repeats the primary community comparison."""
+    if decision.get("requested_action") != "area_comparison":
+        return decision
+    secondary = decision.get("secondary_actions") or []
+    actions = decision.get("actions") or []
+    if any(action != "area_comparison" for action in secondary) or len(actions) != 1:
+        return decision
+    comparison = actions[0]
+    if not isinstance(comparison, dict) or comparison.get("requested_action") != "area_comparison" or comparison.get("depends_on") is not None:
+        return decision
+
+    def fields(plan, field, keys):
+        return {tuple(item.get(key) for key in keys) for item in plan.get(field) or []}
+
+    if any(comparison.get(field) != decision.get(field) for field in (
+        "information_source", "subject", "place", "requested_metric", "metric", "beds", "home_type", "budget_aed",
+        "ready", "stat", "project", "developer", "task_relation",
+    )):
+        return decision
+    if (fields(comparison, "entities", ("kind", "name", "role")) != fields(decision, "entities", ("kind", "name", "role"))
+            or fields(comparison, "constraints", ("field", "operation", "value")) != fields(decision, "constraints", ("field", "operation", "value"))
+            or set(comparison.get("requested_metrics") or []) != set(decision.get("requested_metrics") or [])
+            or set(comparison.get("evidence_sources") or []) != set(decision.get("evidence_sources") or [])):
+        return decision
+    dates = {item["field"] for item in decision.get("constraints") or [] if item.get("operation") == "set"}
+    if not {"from_date", "to_date"} <= dates and any(comparison.get(field) != decision.get(field) for field in ("year", "month", "months")):
+        return decision
+    if any(comparison.get(field) or decision.get(field) for field in ("qualifiers", "operands", "areas_add", "areas_remove")):
+        return decision
+    deliverables = list(decision.get("deliverables") or [])
+    deliverables.extend(item for item in comparison.get("deliverables") or [] if item not in deliverables)
+    return {**decision, "actions": [], "secondary_actions": [], "deliverables": deliverables}
+
+
+def area_market_measures(decision, prior):
+    """Opt in typed community requests for lease evidence or investment benchmarks."""
+    if (decision.get("requested_action") != "area_comparison"
+            or decision.get("information_source") != "market"
+            or decision.get("subject") not in {None, "area", "unspecified"}
+            or decision.get("project") or decision.get("developer")
+            or decision.get("actions") or decision.get("secondary_actions")):
+        return set()
+    metrics = {decision.get("requested_metric"), *(decision.get("requested_metrics") or [])} - {None, ""}
+    sources = set(decision.get("evidence_sources") or ())
+    rent = bool(metrics & RENT_COMPARISON_FIELDS)
+    investment = bool(metrics & AREA_INVESTMENT_METRICS)
+    if metrics and metrics <= AREA_SALE_COMPARISON_METRICS and "leases" not in sources:
+        return set()
+    if decision.get("metric") == "unit_comparison" or metrics & NET_METRICS:
+        return set()
+    if decision.get("task_relation") == "continue" and prior and prior.get("market_measures") and not metrics:
+        return set(prior["market_measures"])
+    if not (rent or investment or "leases" in sources):
+        return set()
+    if not metrics <= RENT_COMPARISON_FIELDS | SALE_COMPARISON_FIELDS | AREA_INVESTMENT_METRICS | {
+        "sales_and_rent", "sales_and_rental_data", "market_comparison", "market_performance",
+        "median_sale_price_and_median_annual_rent", "median_sale_price_and_registered_annual_rent",
+    }:
+        return set()
+    measures = {"leases"}
+    if investment or "sales" in sources or metrics & (AREA_SALE_COMPARISON_METRICS | {"mean_sale_price"}):
+        measures.add("sales")
+    if investment:
+        measures.add("yield")
+    if metrics & {"mean_sale_price", "average_sale_price"} or decision.get("stat") in {"mean", "average"}:
+        measures.add("mean")
+    if "latest_lease_date" in metrics:
+        measures.add("latest_lease")
+    return measures
+
+
+def coalesce_market_comparison(decision, actions):
+    """Keep sale and lease aggregates together when all grounded clauses share the same scope."""
+    if not decision or not actions or decision.get("requested_action") not in {"area_comparison", "project_comparison"}:
+        return None
+    fields = ("place", "project", "developer", "beds", "home_type", "budget_aed", "ready",
+              "months", "month", "year", "result_positions", "result_page")
+    valid_actions = {decision["requested_action"], "sales_stat", "sales_count", "registered_rents", "rent_stat"}
+    if not set(decision.get("secondary_actions") or ()) <= valid_actions:
+        return None
+    metrics = set(decision.get("requested_metrics") or ())
+    sources = set(decision.get("evidence_sources") or ())
+    for item in actions:
+        if (item.get("requested_action") not in valid_actions or item.get("depends_on") is not None
+                or any(item.get(field) is not None and item[field] != decision.get(field)
+                       for field in fields if field != "result_positions")
+                or item.get("result_positions") and item["result_positions"] != decision.get("result_positions")
+                or any(value not in (decision.get(field) or ()) for field in ("entities", "constraints", "qualifiers")
+                       for value in item.get(field) or ())
+                or item.get("requested_metric") and item["requested_metric"] not in
+                SALE_COMPARISON_FIELDS | RENT_COMPARISON_FIELDS | {decision.get("requested_metric")}):
+            return None
+        metrics.update(item.get("requested_metrics") or ())
+        sources.update(item.get("evidence_sources") or ())
+    if not ("sales" in sources and "leases" in sources):
+        return None
+    return {**decision, "actions": [], "secondary_actions": [],
+            "requested_metrics": sorted(metrics), "evidence_sources": sorted(sources)}
+
+
+def comparison_bounds(scope, today):
+    """Convert a shared comparison period to half-open SQL date bounds."""
+    dates = scope.get("sales_scope") or {}
+    if dates.get("date_from") and dates.get("date_to"):
+        return dates["date_from"], dates["date_to"]
+    if scope.get("year"):
+        year, month = scope["year"], scope.get("month")
+        start = date(year, month or 1, 1)
+        month = month or 12
+        end = date(year, month, monthrange(year, month)[1]) + timedelta(days=1)
+    else:
+        year, month = divmod(today.year * 12 + today.month - 1 - (scope.get("months") or 12), 12)
+        start = date(year, month + 1, min(today.day, monthrange(year, month + 1)[1]))
+        end = today + timedelta(days=1)
+    return start.isoformat(), end.isoformat()
+
+
+def area_median_yields(sales, leases):
+    """Use one indicative method for every community when matched yields are incomplete."""
+    if not sales or sales.keys() != leases.keys():
+        return {}
+    result = {}
+    for name, sale in sales.items():
+        price = _number(sale.get("median_sale_price"))
+        rent = _number(leases[name].get("median_annual_rent"))
+        if not price or price <= 0 or not rent or rent <= 0:
+            return {}
+        result[name] = {"yield": float(100 * Decimal(str(rent)) / Decimal(str(price)))}
+    return result
+
+
+def area_comparison_evidence(context):
+    """Label SQL boundaries separately from the period shown to the customer."""
+    evidence = {key: value for key, value in context.items() if key not in {"date_from", "date_to"}}
+    if context.get("date_from") and context.get("date_to"):
+        end = date.fromisoformat(context["date_to"])
+        evidence["comparison_period"] = {
+            "first_day_included": context["date_from"],
+            "last_day_included": (end - timedelta(days=1)).isoformat(),
+            "sql_end_exclusive": end.isoformat(),
+        }
+    return evidence
+
+
+def render_area_market_comparison(context, *, explanation=False):
+    scope = context["scope"]
+    measures = set(context["market_measures"])
+    sales = {row["area"]: row for row in context["sales_rows"]}
+    leases = {row["area"]: row for row in context["rental_rows"]}
+    yields = context["yield_rows"]
+    median_ratio = (context.get("yield_method") or {}).get("reported_statistic") == "ratio of area medians"
+    yield_precision = 2 if median_ratio else 1
+    method = ("Indicative gross yield divides each area's median annual rent by its median sale price. "
+              "The medians come from separate sets of homes that meet the same filters."
+              if median_ratio else
+              "The yield estimate matches ready sales and leases by project and bedroom count, then compares the middle of those ratios.")
+    names = [area["name"] for area in context["areas"]]
+    def currency(value):
+        return _sale_amount(value) if value is not None else "Unavailable"
+
+    def count(row, field):
+        return f"{row[field]:,}" if row.get(field) is not None else "Unavailable"
+
+    columns = ["Community"]
+    if "sales" in measures:
+        columns += ["Recorded sales", "Median sale price"]
+    if "mean" in measures:
+        columns += ["Average sale price"]
+    columns += ["Registered leases", "Median annual registered rent"]
+    if "latest_lease" in measures:
+        columns += ["Latest lease start"]
+    if "yield" in measures:
+        columns += ["Indicative gross yield"]
+    contents = []
+    for name in names:
+        sale, lease = sales.get(name, {}), leases.get(name, {})
+        cells = [name.replace("|", "\\|")]
+        if "sales" in measures:
+            cells += [count(sale, "sales_count"), currency(sale.get("median_sale_price"))]
+        if "mean" in measures:
+            cells += [currency(sale.get("mean_sale_price"))]
+        cells += [count(lease, "lease_count"), currency(lease.get("median_annual_rent"))]
+        if "latest_lease" in measures:
+            cells += [str(lease.get("latest_lease") or "Unavailable")]
+        if "yield" in measures:
+            cells += [f"{yields[name]['yield']:.{yield_precision}f}%" if (yields.get(name) or {}).get("yield") is not None else "Unavailable"]
+        contents.append(cells)
+    complete_sale = len(sales) == len(names) and all(row.get("median_sale_price") is not None for row in sales.values())
+    findings = [_sale_price_takeaway(list(sales.values()))] if complete_sale else []
+    if len(leases) == len(names) and all(row.get("median_annual_rent") is not None for row in leases.values()):
+        highest = max(row["median_annual_rent"] for row in leases.values())
+        lowest = min(row["median_annual_rent"] for row in leases.values())
+        leaders = " and ".join(name for name in names if leases[name]["median_annual_rent"] == highest)
+        if highest > lowest:
+            findings.append(f"**{leaders}** had the highest typical yearly rent (**{currency(highest)}**).")
+        else:
+            findings.append(f"The typical yearly rent was the same across these communities (**{currency(highest)}**).")
+    if "yield" in measures and all((yields.get(name) or {}).get("yield") is not None for name in names):
+        best = max(yields[name]["yield"] for name in names)
+        shown_best = f"{best:.{yield_precision}f}"
+        leaders = " and ".join(name for name in names if f"{yields[name]['yield']:.{yield_precision}f}" == shown_best)
+        findings.insert(0, f"**{leaders}** led on indicative gross yield (**{shown_best}%**), before vacancy and costs.")
+    if context.get("market_metric") in {"rental_contract_count", "rent_count"} and all(
+        (leases.get(name) or {}).get("lease_count") is not None for name in names
+    ):
+        best = max(leases[name]["lease_count"] for name in names)
+        leaders = " and ".join(name for name in names if leases[name]["lease_count"] == best)
+        findings.insert(0, f"**{leaders}** recorded the most matching leases (**{best:,}**).")
+    lead = findings[0] if findings else "Here’s what the recorded figures show for these communities."
+    if explanation:
+        if "yield" in measures:
+            details = []
+            if complete_sale:
+                low = min(row["median_sale_price"] for row in sales.values())
+                cheapest = " and ".join(name for name in names if sales[name]["median_sale_price"] == low)
+                details.append(f"- **Lower entry price:** {cheapest} had the lowest median recorded sale price (**{currency(low)}**).")
+            details.extend(f"- {item}" for item in findings if item != lead and not (
+                complete_sale and "typical recorded sale price" in item
+            ))
+            details.append("- **Costs that could change the ranking:** Allow for purchase fees up front, then service charges, maintenance and management fees each year. Vacancy also reduces the rent you collect.")
+            if any(row.get("yield") is not None for row in yields.values()):
+                details.append(f"- **How to read the yield:** {method} The ranking is before costs and vacancy.")
+            else:
+                details.append("- **Yield:** The matched records did not establish a gross-yield ranking.")
+            return "\n".join([lead, "", *details, "", f"Same filters: {scope_label(scope, rental=True)}."])
+        return "\n".join([lead, "", *(f"- {item}" for item in findings[1:]), "",
+                          "Use the sale figures to compare purchase budgets and the registered rents to compare income before costs. "
+                          "Check actual unit prices, vacancy and running costs before deciding.", "",
+                          f"Same filters: {scope_label(scope, rental=True)}."])
+    table = ["| " + " | ".join(row) + " |" for row in [columns, ["---"] * len(columns), *contents]]
+    limitations = ["The median is the middle recorded amount. Today’s asking prices and rents can differ."]
+    if any(row.get("lease_count") == 0 for row in leases.values()):
+        limitations.append("No matching leases means there is no registered rent to report for that group.")
+    if any("Unavailable" in row for row in contents):
+        limitations.append("Unavailable figures leave part of the comparison open. The figures shown still apply to the stated filters.")
+    if context.get("townhouse_basis"):
+        limitations.append("The townhouse figures include explicitly typed records and Villa-labelled records linked to developments designated as townhouses. Other Villa records were excluded, so this is only the identifiable part of the townhouse market.")
+    if "yield" in measures:
+        if any(row.get("yield") is not None for row in yields.values()):
+            limitations.append(f"{method} It excludes vacancy, purchase fees and running costs.")
+        else:
+            limitations.append("The yield calculation found no qualifying groups with both ready sales and leases for the same project and bedroom count. "
+                               "The separate sale and lease totals still apply.")
+        limitations.append("Before buying, compare the asking price, service charges and likely vacancy for the specific homes. "
+                           "These figures do not predict future price growth or net returns.")
+    sales_scope = scope.get("sales_scope") or {}
+    if "leases" in measures and (sales_scope.get("status") or sales_scope.get("repeat_sales") or scope.get("max_price")):
+        limitations.append("Sale status, repeat-sale and purchase-price filters apply to sales. Leases keep the same area, unit type and dates.")
+    sources = "Dubai Land Department sale records and registered Ejari leases" if "sales" in measures else "registered Ejari leases"
+    return "\n".join([lead, "", f"Same filters: {scope_label(scope, rental=True)}.", "", *table, "",
+                      *(f"- {item}" for item in [*findings[1:], *limitations]), "", f"Source: {sources}."])
 REFERENCE = re.compile(r"\b(?:those|these|that|same|previous|earlier|them|both|it|there)\b", re.I)
 COMPARE = re.compile(r"\b(?:compar\w*|versus|vs\.?|difference between)\b", re.I)
 
@@ -124,8 +405,11 @@ def edited_scope(scope, decision):
             if field != "property_type" and value is not None:
                 value = int(value)
             if field == "property_type" and value is not None:
-                value = {"flat": "apartment", "studio": "apartment", "any": None}.get(str(value).lower(), str(value).lower())
-                if value not in {None, "apartment", "villa", "townhouse"}:
+                from app.answers.buyer_context import property_type_value
+
+                raw = str(value).strip().lower()
+                value = "apartment" if raw == "studio" else property_type_value(raw)
+                if value is None and raw != "any":
                     raise ValueError("I cannot verify that property type in the common sales cohort.")
             result[key] = value
     if edits.get("months") or decision.get("months") is not None:
@@ -267,7 +551,10 @@ def render_sales_comparison(rows, scope, *, include_source=True):
 def make_analysis(areas, scope, rows, *, kind="sales", status="verified", rental_rows=None):
     return {"areas": [{"name": a, "level": l} for a, l in areas], "scope": deepcopy(scope),
             "sales_rows": deepcopy(rows), "latest_kind": kind, "status": status,
-            "rental_rows": deepcopy(rental_rows or [])}
+            "rental_rows": deepcopy(rental_rows or []),
+            "sources": {"sales": "Dubai Land Department sale records"} | (
+                {"leases": "Registered Ejari leases"} if rental_rows is not None else {}
+            )}
 
 
 def _sale_price_takeaway(rows):
@@ -294,6 +581,13 @@ def explain_sales_comparison(context):
         price = row["median_sale_price"]
         value = f"**{_sale_amount(price)}**" if price is not None else "typical price unavailable"
         details.append(f"- **{row['area']}:** {value}, {row['sales_count']:,} recorded sales.")
+    prices = [Decimal(str(row["median_sale_price"])) for row in rows if row["median_sale_price"] is not None]
+    if len(prices) == len(rows) and max(prices) > min(prices):
+        details.append(f"- The gap between the lowest and highest typical prices was **{_sale_amount(max(prices) - min(prices))}**.")
+    if len({row["sales_count"] for row in rows}) > 1:
+        most = max(row["sales_count"] for row in rows)
+        leaders = " and ".join(row["area"] for row in rows if row["sales_count"] == most)
+        details.append(f"- **{leaders}** recorded the most sales. That gives you more past deals to compare when checking a seller’s asking price.")
     return "\n".join([_sale_price_takeaway(rows), "", *details, "", f"Same filters: {scope_label(context['scope'])}.",
                       "The typical price is the middle recorded sale price. Use it as a budget guide and check what sellers are asking today."])
 

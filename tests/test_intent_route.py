@@ -243,8 +243,8 @@ def test_family_questions_read_different_intents():
     assert villas["focus"]["want_villas"] is True
     general_text = format_family_areas(_family_sample(), general["focus"])
     towers_text = format_family_areas(_family_sample(), towers["focus"])
-    # Both open with the same Understood line; the explanation that follows must differ.
-    assert general_text.startswith("Understood:")
+    # Both lead with the shortlist, then explain the buyer's different priorities.
+    assert general_text.startswith("Start with **")
     assert general_text.split("\n\n")[1] != towers_text.split("\n\n")[1]
     assert "does not tag" not in general_text.lower()
     assert "towers" in towers_text.lower() or "low-rise" in towers_text.lower()
@@ -380,7 +380,8 @@ def test_family_areas_format_uses_sales_not_lifestyle():
     assert "3,400,000" in text
     assert "park" not in text.lower()
     assert "school" not in text.lower()
-    assert "cards below" in text.lower()
+    assert "past sales" in text.lower()
+    assert "**Trade-off:** Dubai Hills Estate had a lower typical price" in text
 
 
 def test_family_rank_skips_busy_towers_when_asked():
@@ -893,8 +894,8 @@ def test_recommend_open_best_turn(monkeypatch):
     turn = intent_turns.recommend_data_turn("Tell me which one is the best property in Dubai.")
     assert turn is not None
     _no_ids(turn["fast_answer"])
-    assert "Business Bay" in turn["fast_answer"]
-    assert "cards below" in turn["fast_answer"].lower()
+    assert turn["fast_answer"].startswith("Start by comparing **Business Bay**.")
+    assert "current prices and availability" in turn["fast_answer"].lower()
     assert "strong starting point" not in turn["fast_answer"].lower()
     assert "look strong" not in turn["fast_answer"].lower()
     assert turn["structured_summary"]["projects"][0]["name"] == "Bay Tower"

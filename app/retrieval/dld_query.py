@@ -248,7 +248,7 @@ def describe(spec: dict, today: date) -> str:
     end = date.fromisoformat(min(spec.get("date_to") or "9999", (today + timedelta(days=1)).isoformat())) - timedelta(days=1)
     bits = ["registered sales (DLD)" if spec["table"] == "sales" else "registered rent contracts (Ejari)",
             ", ".join(spec.get("places") or []) or "all Dubai",
-            f"{start:%-d %b %Y} to {end:%-d %b %Y}" + ("" if spec.get("date_from") else " (last 12 months)")]
+            f"{start.day} {start:%b %Y} to {end.day} {end:%b %Y}" + ("" if spec.get("date_from") else " (last 12 months)")]
     bits += [f"{f['field'].replace('_', ' ')} {_WORDS[f['op']]} {'studio' if f['field'] == 'bedrooms' and f['value'] == '0' else f['value']}"
              for f in spec.get("filters") or []]
     return "; ".join(bits)

@@ -1500,6 +1500,15 @@ def _cohort_sales_scope(scope: dict, place, *, catalog_place_level=None) -> tupl
     return parts, params
 
 
+def _named_townhouse_development(table: str) -> str:
+    """Link generic Villa records only to catalog projects explicitly designated as townhouses."""
+    return f"""exists (
+        select 1 from propai_projects townhouse
+        where townhouse.location_key = {table}.location_key_project
+          and not townhouse.is_plot and townhouse.name ~* '\\mtownhouses?\\M'
+    )"""
+
+
 def latest_sales(
     place=None,
     limit: int = 8,
@@ -1521,6 +1530,7 @@ def latest_sales(
     price_extreme: str | None = None,
     order: str | None = None,
     include_record_identity: bool = False,
+    building_name: str | None = None,
 ) -> dict:
     """Newest recorded sales, optionally limited to one Dubai area or project name."""
     cap = max(1, min(int(limit or 8), 15))
@@ -1546,6 +1556,10 @@ def latest_sales(
     if project_key:
         parts.append("location_key_project = %s")
         params.append(project_key)
+        building_name = building_name or (sales_scope or {}).get("building_name")
+        if building_name:
+            parts.append("upper(btrim(building_name_prop_ai)) = %s")
+            params.append(building_name)
         if sales_scope:
             extra_parts, extra_params = _cohort_sales_scope(sales_scope, None)
             parts.extend(extra_parts)
@@ -1590,7 +1604,11 @@ def latest_sales(
     if type(max_price) is int and max_price > 0:
         parts.append("sale_price < %s" if exclusive_max_price else "sale_price <= %s")
         params.append(max_price)
-    if property_type in {"villa", "townhouse"}:
+    if property_type == "townhouse" and (sales_scope or {}).get("townhouse_catalog_scope"):
+        parts.append(f"""(property_sub_type_en ilike '%%townhouse%%'
+            or lower(btrim(property_type)) = 'townhouse'
+            or (lower(btrim(property_type)) = 'villa' and {_named_townhouse_development("propai_sales")}))""")
+    elif property_type in {"villa", "townhouse"}:
         parts.extend(_browse_sale_filters({"property_types": [property_type]}))
     elif property_type == "apartment":
         parts.append("property_sub_type_en = 'Flat'")
@@ -2519,29 +2537,57 @@ def list_rents(
 
 def project_lease_comparison(project_keys, *, bedrooms, date_from, date_to, property_type=None):
     """Aggregate the same dated lease cohort for each verified project identity."""
+    rows = _lease_comparison("location_key_project", "location_key_project = any(%s::text[])", [project_keys],
+                             bedrooms, date_from, date_to, property_type)
+    return {row["key"]: row for row in rows}
+
+
+def area_lease_comparison(place, level, *, bedrooms, date_from, date_to, property_type=None):
+    """Read registered leases for one verified area at the same level as the sales cohort."""
+    names = _expanded([place])
+    if level == "master":
+        clause, params = sales_place_sql(names)
+    elif level == "area":
+        clause, params = "upper(btrim(area_name_prop_ai)) = any(%s::text[])", [asked_keys(names)]
+    else:
+        raise ValueError("Unverified lease comparison location level")
+    rows = _lease_comparison("%s::text", clause, params, bedrooms, date_from, date_to, property_type,
+                             key_values=[place])
+    return rows[0] if rows else {"count": 0, "median": None, "latest": None}
+
+
+def building_lease_comparison(project_key, building_name, *, bedrooms, date_from, date_to, property_type=None):
+    rows = _lease_comparison("location_key_project", "location_key_project = %s and upper(btrim(building_name_prop_ai)) = %s",
+                             [project_key, building_name], bedrooms, date_from, date_to, property_type)
+    return rows[0] if rows else {}
+
+
+def _lease_comparison(key, location_clause, location_values, bedrooms, date_from, date_to, property_type, *, key_values=()):
+    townhouse_clause = (f" or (lower(btrim(property_type)) = 'villa' and {_named_townhouse_development('propai_rents')})"
+                        if property_type == "townhouse" else "")
     rows = fetch(
         f"""
-        with leases as (
-            select distinct on (location_key_project, pai_contract_id)
-                   location_key_project, pai_contract_id, annual_amount, contract_start_date
-            from propai_rents
-            where location_key_project = any(%s::text[]) and deleted_at is null
+        with scoped as (
+            select {key} as cohort, pai_contract_id, annual_amount, contract_start_date, updated_at
+            from propai_rents where {location_clause} and deleted_at is null
               and pai_contract_id is not null and units_in_contract = 1 and annual_amount > 0
               and lower(coalesce(outlier_flag, '')) not in ('1', 'true')
               and (%s::int is null or bedrooms = %s)
-              and (%s::text is null or lower(btrim(property_type)) = %s)
+              and (%s::text is null or lower(btrim(property_type)) = %s{townhouse_clause})
               and contract_start_date >= %s and contract_start_date < %s
               and contract_start_date <= {DUBAI_TODAY_SQL}
-            order by location_key_project, pai_contract_id, updated_at desc nulls last, contract_start_date desc
+        ), leases as (
+            select distinct on (cohort, pai_contract_id) cohort, annual_amount, contract_start_date
+            from scoped order by cohort, pai_contract_id, updated_at desc nulls last, contract_start_date desc
         )
-        select location_key_project as key, count(*)::int as count,
+        select cohort as key, count(*)::int as count,
                percentile_cont(0.5) within group (order by annual_amount) as median,
                max(contract_start_date)::date as latest
-        from leases group by location_key_project
+        from leases group by cohort
         """,
-        (project_keys, bedrooms, bedrooms, property_type, property_type, date_from, date_to),
+        (*key_values, *location_values, bedrooms, bedrooms, property_type, property_type, date_from, date_to),
     )
-    return {row["key"]: row for row in rows or ()}
+    return rows or []
 
 
 def rent_stats(areas=None, beds_min=None, beds_max=None) -> dict | None:
@@ -3147,6 +3193,43 @@ def exact_project_candidates(subject: str) -> list[dict]:
     # The catalog sometimes prefixes the registered label with a development description.
     # Match the entire remaining name, preserving phase and tower numbers.
     return lookup("regexp_replace(name, '^(the )?residences at[[:space:]]+', '', 'i')")
+
+
+def comparison_building_candidates(subject: str) -> list[dict]:
+    """Find a registered building identity without substituting its parent project's records."""
+    words = re.findall(r"[A-Z0-9]+", subject.upper())
+    if not words:
+        return []
+    label = " ".join(words)
+    pattern = "^[[:space:]]*" + "[[:space:][:punct:]]+".join(words)
+    suffix = "(-[0-9]+)?" if words[-1].isdigit() else ""
+    rows = fetch(
+        f"""
+        select distinct key, building_name, project_name, master_project, area
+        from (
+            select location_key_project as key, upper(btrim(building_name_prop_ai)) as building_name,
+                   upper(btrim(project_name_prop_ai)) as project_name,
+                   upper(btrim(master_project_prop_ai)) as master_project, upper(btrim(area_name_prop_ai)) as area
+            from propai_sales
+            where {CLEAN_SALE} and location_key_project is not null
+              and upper(building_name_prop_ai) ~ %s
+            union all
+            select location_key_project, upper(btrim(building_name_prop_ai)), upper(btrim(project_name_prop_ai)),
+                   upper(btrim(master_project_prop_ai)), upper(btrim(area_name_prop_ai))
+            from propai_rents
+            where deleted_at is null and location_key_project is not null
+              and upper(building_name_prop_ai) ~ %s
+        ) candidates
+        """,
+        (pattern + suffix + "[[:space:]]*$",) * 2,
+    )
+    exact = [row for row in rows if " ".join(re.findall(r"[A-Z0-9]+", row["building_name"])) == label]
+    selected = exact or [row for row in rows if row["project_name"] == " ".join(words[:-1])]
+    unique = {}
+    for row in selected:
+        name = subject if row in exact else _place_label(row["building_name"])
+        unique.setdefault((row["key"], row["building_name"]), {**row, "name": name})
+    return list(unique.values())
 
 
 def catalog_only_project_candidates(subject: str) -> list[dict]:
