@@ -1312,28 +1312,40 @@ def format_explain_on_screen(
 ) -> str:
     """Explain why the on-screen shortlist fits — do not re-run a fresh search list."""
     where = place or "Dubai"
+    # The ranker's rental-activity signal can use an aggregate rent count. The
+    # registered-lease count is a separate cohort, so keep it out of that reason.
+    factors = [factor for factor in result.get("used_factors") or [] if factor != "active rental market"]
+    rec = result.get("recommendation") or {}
+    safe_result = {**result, "used_factors": factors,
+                   "why": [item for item in result.get("why") or [] if item != "active rental market"],
+                   "recommendation": {**rec, "why": [item for item in rec.get("why") or [] if item != "active rental market"]}}
     if goal == "family":
         bed_bit = f"{beds}-bedroom " if beds is not None else "family-sized "
         lead = (
-            f"For a {bed_bit}home in {where}, the comparison used "
-            f"{_factor_phrase(result.get('used_factors'))}. School access and other day-to-day needs require a separate check."
+            f"For a {bed_bit}home in {where}, use the recorded property details to narrow the shortlist. "
+            "School access and other day-to-day needs require a separate check."
         )
     elif goal == "budget":
         lead = (
             f"These on-screen options in {where} were ranked on "
-            f"{_factor_phrase(result.get('used_factors'))}, with budget fit first."
+            f"{_factor_phrase(factors)}, with budget fit first."
         )
     elif goal == "invest":
         lead = (
             f"These on-screen options in {where} were ranked on "
-            f"{_factor_phrase(result.get('used_factors'))} from recorded sales and rental activity."
+            f"{_factor_phrase(factors)}. Check the specific unit’s rental evidence and costs before investing."
         )
     else:
         lead = (
             f"These on-screen options in {where} were ranked on "
-            f"{_factor_phrase(result.get('used_factors'))} from recorded sales."
+            f"{_factor_phrase(factors)} from recorded sales."
         )
-    lines = [format_footer(result), "", lead]
+    lines = [format_footer(safe_result), "", lead]
+    if goal == "family":
+        sizes = [(item.get("name"), size) for item in result.get("ranked") or ()
+                 if item.get("name") and (size := _comparison_value(item, "size")) is not None]
+        if sizes:
+            lines.extend(["", "**Recorded size figures**", *[f"- **{name}:** {size:,} sq ft" for name, size in sizes]])
     if not result.get("can_rank"):
         lines.append(
             "Limited data — only a few recorded factors differ between these options."
@@ -1553,7 +1565,7 @@ def _project_points(row: dict | None, *, recommendation: bool = False) -> list[s
     scoped_rent = _aed_text(row.get("median_rent_aed")) if recommendation else None
     scoped_count = _num(row.get("rent_contracts")) if scoped_rent else None
     if scoped_count:
-        points.append(f"typical registered rent **{scoped_rent}/year** ({int(scoped_count):,} contracts in the last 24 months)")
+        points.append(f"typical registered rent **{scoped_rent}/year** ({int(scoped_count):,} lease records in the last 24 months)")
     elif rents and median_rent:
         points.append(f"{int(rents)} rent contracts (median ~{median_rent}/yr)")
     elif rents:
@@ -1639,7 +1651,33 @@ def format_ranked_picks(
     if not winner:
         return prepend_understood(intro.rstrip(",") + ".", understood)
     effective_budget = budget_aed if budget_aed is not None else slots.get("budget_aed")
-    lines = [format_footer(ranked, budget_aed=effective_budget), ""]
+    shown_names = {item["name"] for item in shown}
+    recommendation = ranked.get("recommendation") or {}
+    visible_recommendation = {
+        **recommendation,
+        "alternatives": [item for item in recommendation.get("alternatives") or [] if item.get("name") in shown_names],
+        "tied": [name for name in recommendation.get("tied") or [] if name in shown_names],
+    }
+    footer = format_footer({**ranked, "ranked": shown, "recommendation": visible_recommendation},
+                           budget_aed=effective_budget)
+    footer = footer.replace("**Why this is the strongest match:**", "**Why it made the shortlist:**")
+    notes_goal = goal or ranked.get("goal")
+    yields = [(item["name"], rate) for item in shown
+              if (rate := _num((item.get("row") or {}).get("gross_yield_pct"))) is not None]
+    rent_lead = None
+    if notes_goal in {"budget", "invest"} and yields:
+        best = max(rate for _, rate in yields)
+        leaders = " and ".join(name for name, rate in yields if rate == best)
+        comparison = "highest among the estimates shown" if len(yields) > 1 else "the only estimate available here"
+        rent_lead = (f"**For gross rental yield:** {leaders} at **{best:g}%** ({comparison}). "
+                     "This estimate is before costs and vacancy.")
+    if notes_goal == "invest" and rent_lead:
+        first_line, _, explanation = footer.partition("\n\n")
+        heading = first_line.replace("**Acot Recommend:**", "**First in the overall shortlist:**", 1)
+        lines = [rent_lead, "", "The overall shortlist also weighs other recorded factors.",
+                 heading, "", explanation, ""]
+    else:
+        lines = [footer, ""]
     winner_row = (ranked.get("winner") or {}).get("row") or {}
     wanted = beds if beds is not None else slots.get("beds")
     price = _num(winner_row.get("price"))
@@ -1652,6 +1690,8 @@ def format_ranked_picks(
                       f"within your **AED {effective_budget:,}** purchase budget.", ""])
     context = intro.removeprefix("**Acot Recommend:** ").rstrip(" ,.")
     lines.extend([f"**Your shortlist**\n\n{context}", ""])
+    if len(items) > len(shown):
+        lines.extend([f"Showing {len(shown)} ranked options.", ""])
     for index, item in enumerate(shown, start=1):
         row = item.get("row") or item
         lines.append(_project_bullet(index, {**row, "name": item.get("name") or row.get("name")}, recommendation=True))
@@ -1659,9 +1699,8 @@ def format_ranked_picks(
         lines.extend(["", "The available figures give only a limited basis for choosing between these options."])
     if relaxed:
         lines.extend(["", relaxed])
-    notes_goal = goal or ranked.get("goal")
-    if notes_goal == "budget" and winner_row.get("median_rent_aed") and winner_row.get("rent_contracts"):
-        lines.extend(["", "The registered rents give a benchmark for possible income. Check the unit’s costs and vacancy when estimating what you might keep."])
+    if notes_goal == "budget" and rent_lead:
+        lines.extend(["", rent_lead])
     lines.extend(["", _recommendation_limit(notes_goal)])
     return "\n".join(lines)
 

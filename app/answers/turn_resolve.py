@@ -931,6 +931,33 @@ def requested_actions(question, decision):
     return actions
 
 
+def coalesce_linked_recommendation(decision, actions):
+    """A shortlist and its default pick can use the same ranked result."""
+    if len(actions) != 2 or decision.get("requested_action") != "recommend":
+        return None
+    source, dependent = actions
+    metrics = {dependent.get("requested_metric"), *(dependent.get("requested_metrics") or ())} - {None}
+    rental_measure = bool(metrics) and metrics <= {"rental_income_potential", "gross_yield", "gross_rental_yield"}
+    shared_constraints = all(item in (source.get("constraints") or ()) for item in dependent.get("constraints") or ())
+    shared_entities = all(item in (source.get("entities") or ()) for item in dependent.get("entities") or ())
+    if (source.get("requested_action") not in {"search", "recommend"}
+            or dependent.get("requested_action") not in {"project_comparison", "recommend"}
+            or dependent.get("depends_on") != 1 or dependent.get("subject") != "shown_projects"
+            or not shared_constraints or not shared_entities or (metrics and not rental_measure)
+            or (dependent.get("attribute") and not rental_measure)
+            or any(dependent.get(field) for field in (
+                "metric", "qualifiers", "stat", "record_limit", "result_positions", "result_page",
+            ))
+            or set(dependent.get("evidence_sources") or ()) - {"catalog"}):
+        return None
+    scope = ("place", "beds", "budget_aed", "home_type", "ready", "months", "month", "year")
+    if any(dependent.get(field) is not None and dependent[field] != source.get(field) for field in scope):
+        return None
+    return {**decision, **{key: value for key, value in source.items() if value is not None and key not in {
+        "quote", "_action_index", "depends_on", "deliverables", "requested_action",
+    }}, "requested_action": "recommend", "actions": [], "secondary_actions": []}
+
+
 def coalesce_shown_comparison(decision, actions):
     """A comparison and a pick on the same displayed set share one ranking."""
     comparisons = [item for item in actions if item.get("requested_action") == "project_comparison"]

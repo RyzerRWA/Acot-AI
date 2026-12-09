@@ -6191,6 +6191,13 @@ def _shortlist_recommend_turn(question, conversation_memory, *, project_rows=Non
         data = {"community": [], "projects": ordered, "sub_communities": []}
     summary["recommendation"] = ranked.get("recommendation")
     summary["comparison"] = True
+    from app.answers.intent_turns import record_project_recommendation_evidence
+
+    evidence = kind == "project" and record_project_recommendation_evidence(
+        ordered, {"subject": state.get("place"), "bedrooms": state.get("beds"),
+                  "property_type": state.get("search_property_type"), "budget_aed": state.get("budget_aed"),
+                  "ready_only": state.get("ready_only")},
+    )
     return {
         "question": question,
         "standalone_question": question,
@@ -6205,6 +6212,7 @@ def _shortlist_recommend_turn(question, conversation_memory, *, project_rows=Non
         },
         "use_fast": True,
         "fast_answer": answer,
+        "recommendation_evidence": evidence,
         "shown_comparison": {"compared_count": len(ordered)} if project_rows is not None else None,
         "context": None,
         "small_talk": None,
@@ -8864,6 +8872,31 @@ def _project_market_comparison_lead(projects, figures, field, label, *, currency
     return f"**{leaders}** had the highest {label} (**{high}**). **{others}** had the lowest (**{low}**)."
 
 
+def _recommendation_rental_followup(memory, decision, question):
+    from app.answers.analytical_context import RENT_COMPARISON_FIELDS
+
+    if (memory is None or not hasattr(memory, "get_dialogue_state")
+            or decision.get("task_relation") not in {"continue", "switch", "review"}
+            or decision.get("requested_action") not in {"project_comparison", "rent_stat", "registered_rents"}):
+        return False
+    state = memory.get_dialogue_state()
+    if state.get("action") != "recommend" or not _active_projects(memory):
+        return False
+    measures = {decision.get("requested_metric"), *(decision.get("requested_metrics") or ())}
+    sources = set(decision.get("evidence_sources") or ())
+    current_area = str(state.get("place") or "").casefold()
+    explicit_area = any(item.get("kind") == "area" and item.get("name")
+                        and item["name"].casefold() != current_area
+                        and item["name"].casefold() in question.casefold()
+                        for item in decision.get("entities") or ())
+    requested_place = decision.get("place")
+    explicit_area |= bool(requested_place and requested_place.casefold() != current_area
+                          and requested_place.casefold() in question.casefold())
+    return (not explicit_area and (decision.get("subject") == "shown_projects" or not decision.get("project"))
+            and (decision.get("requested_action") in {"rent_stat", "registered_rents"}
+                 or bool(measures & RENT_COMPARISON_FIELDS) or "leases" in sources))
+
+
 async def _scoped_project_market_comparison(question, memory, decision, *, pending=None, verified_project=None):
     from calendar import monthrange
     from datetime import date, timedelta
@@ -9871,11 +9904,41 @@ async def _execute_plan_action(question, components, decision, *, input_question
     if action == "recommend" and decision.get("result_mode") == "advance":
         decision = {**decision, "requested_action": "page_next"}
         action = "page_next"
+    # A lease comparison of the latest shortlist uses its project keys even if
+    # the planner also repeats the parent community from the purchase scope.
+    if _recommendation_rental_followup(memory, decision, raw_request):
+        from app.retrieval.propai_catalog import RECOMMENDATION_RENT_MONTHS
+
+        purchase_scope = memory.get_dialogue_state()
+        saved_budget = purchase_scope.get("budget_aed")
+        edits = []
+        for edit in decision.get("constraints") or ():
+            # The purchase cap determined the shortlist. It must never become
+            # an annual lease cap or reset the exact projects being compared.
+            if edit.get("field") == "budget_aed" and edit.get("operation") != "keep":
+                if not saved_budget or str(saved_budget) != str(edit.get("value")):
+                    return _fast_answer(question, "Would you like a new property shortlist at the revised purchase budget, or rental evidence for the existing projects?")
+                continue
+            if (edit.get("field") == "ready" and edit.get("operation") == "set"
+                    and str(edit.get("value")).casefold() == str(purchase_scope.get("ready_only")).casefold()):
+                continue  # An unchanged purchase requirement is not a lease filter.
+            edits.append(edit)
+        decision = {**decision, "subject": "shown_projects", "constraints": edits,
+                    "evidence_sources": list(dict.fromkeys([*(decision.get("evidence_sources") or ()), "leases"]))}
+        if decision.get("requested_metric") == "rental_evidence":
+            decision["requested_metric"] = "rental_contract_count"
+        if (not any(decision.get(key) is not None for key in ("month", "year", "months"))
+                and not any(edit.get("field") in {"month", "year", "months", "from_date", "to_date"} for edit in edits)
+                and any(row.get("median_rent_aed") for row in _active_projects(memory))):
+            from app.answers.sales_window import sales_window
+
+            if not sales_window(raw_request, default_recent=False):
+                decision["months"] = RECOMMENDATION_RENT_MONTHS
     comparison = await _scoped_project_market_comparison(raw_request, memory, decision)
     if comparison is not None:
         return comparison
-    if action == "recommend" and (decision.get("subject") in {"shown_projects", "named_project"} or decision.get("kind") == "shortlist"
-                                   or decision.get("result_positions")):
+    if action == "recommend" and (decision.get("subject") in {"shown_projects", "named_project"}
+                                   or decision.get("result_positions") or decision.get("result_page")):
         from app.answers.buyer_context import bind_purchase_context, residence_goal
 
         projects = _referenced_project_rows(memory, decision, raw_request)
@@ -9912,6 +9975,27 @@ async def _execute_plan_action(question, components, decision, *, input_question
             goal = residence_goal(goal) or prior.get("goal")
         return await asyncio.to_thread(_shortlist_recommend_turn, raw_request, memory, project_rows=projects,
                                        scope=scope, requested_goal=goal)
+    if action == "recommend":
+        from app.answers.buyer_context import residence_goal
+        from app.answers.intent_turns import recommend_data_turn
+        from app.answers.turn_resolve import contextual_market_resolution
+
+        resolution = contextual_market_resolution(raw_request, memory, decision)
+        if resolution:
+            route = _route_from_turn_resolution(resolution, question=raw_request)
+            place = route.get("subject")
+            citywide = not place or place.casefold() == "dubai"
+            goal = residence_goal(decision.get("purpose")) or decision.get("goal")
+            if decision.get("kind") in {"family_areas", "open_best", "cheapest", "afford", "split", "ready_offplan", "yield_areas"}:
+                route["kind"] = decision["kind"]
+            elif citywide and goal == "family" and route.get("bedrooms") is None:
+                route["kind"] = "family_areas"
+            elif citywide and not any(route.get(key) is not None for key in (
+                    "budget_aed", "bedrooms", "ready_only")) and route.get("property_type") in (None, "any"):
+                route["kind"] = "open_best"
+            reply = await asyncio.to_thread(recommend_data_turn, raw_request, memory, route)
+            if reply is not None:
+                return reply
     if action == "page_next":
         size = _explicit_page_size(raw_request) or _explicit_page_size(decision.get("canonical_question"))
         if size is not None:
@@ -10789,6 +10873,31 @@ async def _compare_search_results(question, decision, search_result):
     return turn
 
 
+async def _recommend_linked_projects(question, decision, linked):
+    """Evaluate the current turn's verified shortlist without opening a new search."""
+    from app.answers.buyer_context import residence_goal
+    from app.answers.plan_scope import requested_scope_is_unchanged
+
+    if linked:
+        projects, scope = linked
+        fields = {"place": "place", "beds": "beds", "budget_aed": "budget_aed",
+                  "home_type": "search_property_type", "ready": "ready_only"}
+        compatible = requested_scope_is_unchanged(decision, scope) and all(
+            decision.get(field) in (None, scope.get(saved)) for field, saved in fields.items()
+        )
+        if compatible and not any(decision.get(field) for field in (
+                "requested_metric", "requested_metrics", "qualifiers", "month", "year", "result_page")):
+            projects = _referenced_project_rows(None, decision, question, options=projects)
+            if projects:
+                return await asyncio.to_thread(
+                    _shortlist_recommend_turn, question, None, project_rows=projects, scope=scope,
+                    requested_goal=residence_goal(decision.get("purpose")) or decision.get("goal"),
+                )
+    turn = _fast_answer(question, "I couldn’t verify which of the linked options best meets the requested criteria.")
+    turn["action_status"] = "unverified"
+    return turn
+
+
 _PROJECT_INFORMATION_LABELS = {
     "project_detail": "Project details", "sales_list": "Recorded sales", "registered_rents": "Registered rents",
 }
@@ -11046,7 +11155,11 @@ async def _execute_compound_plan(question, components, actions, *, original_ques
                 prepared["structured_summary"]["data_freshness"] = dict(prior_record)
                 prepared["action_status"] = "verified"
             elif dependency is not None:
-                prepared = await _compare_search_results(action_question, item, search_outputs.get(dependency))
+                linked = search_outputs.get(dependency)
+                if item["requested_action"] == "recommend":
+                    prepared = await _recommend_linked_projects(action_question, item, linked)
+                else:
+                    prepared = await _compare_search_results(action_question, item, linked)
             elif action_index in dependency_sources:
                 from app.answers.plan_scope import explicit_date_range
                 from app.answers.sales_window import sales_window
@@ -11100,6 +11213,8 @@ async def _execute_compound_plan(question, components, actions, *, original_ques
             execution_failures.append({"action": item["requested_action"], "kind": "execution_error"})
         if (prepared.get("timing_ms") or {}).get("evidence_lookup_error"):
             execution_failures.append({"action": item["requested_action"], "kind": "lookup_failed"})
+        if prepared.get("recommendation_evidence"):
+            result["recommendation_evidence"] = True
         if not answer or answer == _NO_ANSWER:
             answer = "I couldn’t verify the evidence needed for this part of the request."
             status = "unverified"
@@ -11232,6 +11347,8 @@ async def _buyer_context_turn(question, memory, plan):
     state, mode, error = context_action(memory, question, plan)
     if mode is None:
         return None
+    if plan.get("requested_action") == "recommend" and not (mode == "screen" and plan.get("buyer_candidates")):
+        return None  # Keep verified profile updates, then execute the recommendation.
     if error:
         from app.answers.advice_turn import live_vacancy_answer
 
@@ -11501,10 +11618,14 @@ async def _prepare_acot_turn_inner(
         elif plan.get("requested_action") != "clarify":
             conversation_memory.pending_project_comparison = None
     from app.answers.semantic_contract import plan_contract_issues
-    from app.answers.turn_resolve import _SEMANTIC_ACTIONS, _CONTEXT_ROUTES
+    from app.answers.turn_resolve import _SEMANTIC_ACTIONS, _CONTEXT_ROUTES, coalesce_linked_recommendation
 
     source_question = coverage_context.get("input_question") or routing_question
     issues = plan_contract_issues(source_question, plan, _SEMANTIC_ACTIONS, _CONTEXT_ROUTES)
+    if not issues and plan:
+        if merged := coalesce_linked_recommendation(plan, requested_actions(source_question, plan)):
+            plan = merged
+            coverage_context["decision"] = plan
     from app.answers.semantic_contract import typed_calculation
     def _needs_operand_repair(candidate):
         if not candidate or candidate.get("task_relation") != "new" or not candidate.get("operands"):
@@ -12912,6 +13033,13 @@ _REPORT_ASK = re.compile(
     r"(?=.*\b(?:sales?|sold|transactions?|rents?|rental|leases?|dld|ejari|market)\b)", re.I | re.S)
 
 
+def _is_recommendation_plan(plan):
+    return plan.get("requested_action") == "recommend" or any(
+        isinstance(action, dict) and action.get("requested_action") == "recommend"
+        for action in plan.get("actions") or ()
+    )
+
+
 async def _dld_query_rescue(question, memory, working, language, status, answer, *, direct=False):
     """When the fixed handlers end in a dead end or a failed check on a records question, answer it with the
     general DLD query engine (app/retrieval/dld_query.py), checked by the same judge. None keeps the old result."""
@@ -12928,7 +13056,8 @@ async def _dld_query_rescue(question, memory, working, language, status, answer,
     turn_memory = working.get("conversation_memory") or memory
     understood = {} if direct else getattr(turn_memory, "last_understanding", None) or {}
     client = getattr(turn_memory, "llm_client", None)
-    if understood.get("information_source") == "conversation" or client is None:
+    if (status.get("preserve_recommendation") or understood.get("requested_action") == "recommend"
+            or understood.get("information_source") == "conversation" or client is None):
         return None
     asked = understood.get("standalone_question") or question
     from app.core.progress import report
@@ -13055,6 +13184,16 @@ async def _grade_and_correct(question, components, original_context, prepared, a
     candidates = []
     if "repaired" in trail:
         candidates.append((trail.get("second"), *trail["repaired"]))
+        first = trail.get("first") or {}
+        checks = first.get("checks") or {}
+        if (prepared.get("recommendation_evidence") and first.get("stage") == "response_generation"
+                and first.get("verdict") == "PARTIAL" and all(checks.get(key) == "pass" for key in (
+                    "relevance", "semantic_correctness", "logical_consistency", "facts", "faithfulness",
+                    "context", "entities_and_constraints", "metric", "numbers", "hallucinations",
+                ))):
+            # Preserve a factually approved scoped shortlist if its rewrite
+            # failed. The same caveat safety check still gates delivery below.
+            candidates.append((first, prepared, answer, working))
     else:  # a repair means the judge already discarded the first attempt
         candidates.append((trail.get("first"), prepared, answer, working))
     for review, kept_prepared, kept_answer, kept_working in candidates:
@@ -13100,6 +13239,7 @@ async def _grade_and_correct_once(question, components, original_context, prepar
     stage = first["stage"]
     calculation = prepared["response_judge_evidence"].get("verified_calculation")
     plan = prepared.get("response_judge_router") or {}
+    recommendation = _is_recommendation_plan(plan)
     recall_with_evidence = (stage == "conversation_context" and plan.get("information_source") == "conversation"
                             and plan.get("route") in {"conversation_recall", "brief_read", "brief_check"})
     evidence_matches_task = (
@@ -13113,13 +13253,15 @@ async def _grade_and_correct_once(question, components, original_context, prepar
     )
     needs_new_evidence = (stage in {"question_understanding", "intent_routing", "conversation_context"}
                           or (stage == "data_retrieval" and not evidence_matches_task))
-    if (needs_new_evidence and not recall_with_evidence) or (stage == "calculation" and not calculation):
+    if recommendation and prepared.get("recommendation_evidence") and not payload["evidence"]["lookup_error"]:
+        answer = await validation.regenerate(payload, first, generate)
+    elif (needs_new_evidence and not recall_with_evidence) or (stage == "calculation" and not calculation):
         working = _stage_judged_turn(components, memory)
         repair_plan = await resolve_contextual_turn(
             question, working.get("conversation_memory"), generate,
             review=f"{stage}: {first['reason']} Missing: {', '.join(first['missing'][:4])}",
         )
-        if not repair_plan:
+        if not repair_plan or (recommendation and not _is_recommendation_plan(repair_plan)):
             return prepared, None, working, {"verdict": "UNAVAILABLE", "initial": first["verdict"],
                                              "stage": stage, "repair_attempted": True}
         prepared, answer = await _judged_candidate(
@@ -13132,6 +13274,8 @@ async def _grade_and_correct_once(question, components, original_context, prepar
     else:
         answer = await validation.regenerate(payload, first, generate)
     answer = public_answer_text(answer or "")
+    if recommendation and language == "en":
+        answer = validation.reconcile_recommendation_comparisons(prepared, answer)
     timing = prepared.setdefault("timing_ms", {})
     timing.update(judge_review=review_ms, judge_repair=_elapsed_ms(repair_started))
     rereview_started = time.perf_counter()
@@ -13171,6 +13315,10 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
             except Exception as exc:
                 logging.getLogger("acot.validation").warning("Validated chat stopped (%s)", type(exc).__name__)
                 prepared, answer, working, status = {}, None, {}, {"verdict": "UNAVAILABLE"}
+            recommendation = _is_recommendation_plan(prepared.get("response_judge_router") or {})
+            if recommendation or _recommendation_rental_followup(
+                    memory, prepared.get("response_judge_router") or {}, question):
+                status["preserve_recommendation"] = True
             preserve_answer = answer and (
                 prepared.get("advice_kind") == "project_information_clarification"
                 or prepared.get("comparison_has_internal_evidence") and status["verdict"] in {"PASS", "VALID_LIMITATION"}

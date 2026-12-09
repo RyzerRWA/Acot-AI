@@ -32,6 +32,7 @@ from app.retrieval.propai_vector_search import search_places
 MIN_SCORE = 0.55
 # Browse / recommend sale facts: present market only (not multi-year-old history).
 RECENT_SALE_MONTHS = 12
+RECOMMENDATION_RENT_MONTHS = 24
 DEFAULT_PROJECT_SORT = "latest_handover"
 _PROJECT_SORTS = {
     "cheapest",
@@ -214,7 +215,7 @@ def _add_rent_yield(projects: list[dict], bedrooms=None) -> None:
         return
     parts = [
         "location_key_project = any(%s)", "deleted_at is null", "annual_amount > 0", "coalesce(outlier_flag, '') <> '1'",
-        "contract_start_date between current_date - interval '24 months' and current_date",
+        f"contract_start_date between current_date - interval '{RECOMMENDATION_RENT_MONTHS} months' and current_date",
     ]
     params: list = [keys]
     try:
@@ -501,6 +502,11 @@ def _add_sale_facts(projects: list[dict], bedrooms=None, *, by_location=False, s
             continue
         if stat.get("price"):
             project["price"] = int(round(float(stat["price"])))
+            if by_location and project.get("sale_evidence_scoped"):
+                project["recommendation_sale_evidence"] = {
+                    "statistic": "median", "window_months": RECENT_SALE_MONTHS,
+                    "count": int(stat.get("sales") or 0), "bedrooms": bedrooms,
+                }
         project["bedroom_min"] = stat.get("bedroom_min")
         project["bedroom_max"] = stat.get("bedroom_max")
         if stat.get("sales") is not None:
@@ -902,7 +908,11 @@ def _browse_sale_filters(filters: dict) -> list[str]:
         clauses.append("(property_sub_type_en = 'Villa' or "
                        "(property_type_en = 'Villa' and nullif(btrim(property_sub_type_en), '') is null))")
     if "townhouse" in kinds:
-        clauses.append("property_sub_type_en ilike '%%townhouse%%'")
+        townhouse = "property_sub_type_en ilike '%%townhouse%%'"
+        if filters.get("verify_recommendation_scope"):
+            townhouse = (f"({townhouse} or lower(btrim(property_type)) = 'townhouse'"
+                         f" or (lower(btrim(property_type)) = 'villa' and {_named_townhouse_development('propai_sales')}))")
+        clauses.append(townhouse)
     if not clauses:
         return ["development_status = 'Existing'"] if filters.get("verify_recommendation_scope") and filters.get("ready_only") else []
     scope = ["(" + " or ".join(clauses) + ")"]

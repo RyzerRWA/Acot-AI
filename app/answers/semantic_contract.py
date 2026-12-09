@@ -125,8 +125,10 @@ def plan_contract_issues(question, decision, allowed_actions, allowed_routes):
                 issues.append('invalid_action_dependency')
             else:
                 source = actions[dependency - 1]
-                if (action != 'project_comparison' or subject != 'shown_projects'
-                        or not isinstance(source, dict) or source.get('requested_action') != 'search'):
+                source_action = source.get('requested_action') if isinstance(source, dict) else None
+                compatible = (action in {'project_comparison', 'recommend'}
+                              and source_action in {'search', 'recommend'})
+                if subject != 'shown_projects' or not compatible:
                     issues.append('incompatible_action_dependency')
         if not isinstance(action, str) or action not in allowed_actions or action == 'clarify':
             issues.append('unsupported_subaction')
