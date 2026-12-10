@@ -96,6 +96,8 @@ Rules:
 - Two or more places to compare: list them all and add "place" to group_by.
 - date_from inclusive, date_to exclusive, YYYY-MM-DD. "this year" = Jan 1 this year to tomorrow; "last month" = the \
 previous calendar month; a month named alone ("october", "in november") = that whole calendar month, the most recent one that has started (e.g. october -> 2026-10-01 to 2026-11-01); "Q3 2026" = 2026-07-01 to 2026-10-01. No period stated: the last 12 months (say so later).
+- Typical prices, rents and their change over time use median (robust to a few very large deals); use avg only when \
+the user says average or mean.
 - Use filters only for constraints the user stated. "in" takes comma-separated values. Text values are matched case-insensitively.
 - Counts, averages, medians, rankings, trends, comparisons: mode=aggregate with metrics (count uses field "none") and \
 group_by (month/quarter/year for trends). Rankings: order_by "metric_1" (first metric) etc., desc, limit 5-10.
@@ -161,7 +163,11 @@ def _places_clause(places: list[str], table: dict, start: str, end: str) -> tupl
         if raw.strip().lower() in {"dubai", "uae", "all dubai"}:
             continue
         names = {raw.strip().lower()}
-        if (resolved := _resolved(raw.strip())) and resolved.lower() != "dubai":
+        resolved = _resolved(raw.strip())
+        # "Damac Hills 2" resolving to "Damac Hills" is a different community, not a spelling
+        if resolved and resolved.lower() == re.sub(r"\s+\d+$", "", raw.strip().lower()) != raw.strip().lower():
+            resolved = None
+        if resolved and resolved.lower() != "dubai":
             names.add(resolved.lower())
         names |= {re.sub(r"\s(2|3)$", lambda m: " " + "i" * int(m.group(1)), n) for n in names}
         clause, values = _place_match(sorted(names), table, start, end)
@@ -269,7 +275,7 @@ Scope: {scope}
 Result ({count}): {rows}"""
 
 
-def _yield_rows(spec: dict, today: date) -> tuple[list[dict], str]:
+def _yield_rows(spec: dict, today: date, floor: int = 10) -> tuple[list[dict], str]:
     """Gross yield = median annual rent / median sale price, like for like: per bedroom count and property type
     within each group, then combined per group weighted by sales. Homes only unless a type is asked for.
     A budget keeps groups whose median sale price fits it."""
@@ -291,21 +297,44 @@ def _yield_rows(spec: dict, today: date) -> tuple[list[dict], str]:
         rent = rents.get(key(sale, cells))
         price, n = float(sale.get("metric_1_median_price") or 0), int(sale.get("metric_2_count_none") or 0)
         annual, rn = (float(rent.get("metric_1_median_annual_rent") or 0), int(rent.get("metric_2_count_none") or 0)) if rent else (0, 0)
-        if price <= 0 or annual <= 0 or n < 10 or rn < 10:  # ponytail: fixed sample floor per cell
+        if price <= 0 or annual <= 0 or n < floor or rn < floor:  # ponytail: fixed sample floor per cell
             continue
         t = totals.setdefault(key(sale, groups), {**{g: sale.get(g) for g in groups}, "w": 0, "y": 0.0, "p": 0.0, "r": 0.0, "rents": 0})
         t["w"] += n; t["rents"] += rn; t["y"] += n * annual / price; t["p"] += n * price; t["r"] += n * annual
     rows = []
     for t in totals.values():
-        if t["w"] < 20:
+        if t["w"] < (20 if floor >= 10 else floor):
             continue
         row = {**{g: t[g] for g in groups}, "gross_yield_pct": round(t["y"] / t["w"] * 100, 2),
                "typical_price": round(t["p"] / t["w"]), "typical_annual_rent": round(t["r"] / t["w"]),
                "sales": t["w"], "rents": t["rents"]}
+        if floor < 10:
+            row["small_sample"] = "fewer than 10 sales or rents behind this figure: indicative only"
         if all(row["typical_price"] <= float(re.sub(r"[^0-9.]", "", f["value"]) or 0) for f in budget):
             rows.append(row)
     rows.sort(key=lambda r: r["gross_yield_pct"], reverse=spec.get("order_dir") != "asc")
     return rows[:max(1, min(int(spec.get("limit") or 10), 25))], f"{sales_sql} || {rents_sql}"
+
+
+def _with_other_table(spec: dict, today: date, rows: list[dict], sql: str) -> tuple[list[dict], str]:
+    """A spec has one table, but "compare sales and rents" asks for metrics from both: compile_spec drops
+    the other table's metrics, so query them there with the same places, period and groups, and merge."""
+    other = "rents" if spec["table"] == "sales" else "sales"
+    own, theirs = TABLES[spec["table"]]["fields"], TABLES[other]["fields"]
+    extra = [m for m in spec.get("metrics") or [] if m["field"] not in own and m["field"] in theirs]
+    if not extra:
+        return rows, sql
+    o_sql, o_params = compile_spec({**spec, "table": other, "metrics": [*extra, {"fn": "count", "field": "none"}],
+                                    "filters": [f for f in spec.get("filters") or [] if f["field"] in theirs]}, today)
+    o_rows = fetch(o_sql, o_params)
+    rename = lambda row, table: {(f"metric_0_{table}_records" if k.endswith("_count_none") else k): v for k, v in row.items()}
+    groups = [g for g in spec.get("group_by") or [] if g in _PERIODS or g == "place" or g in own and g in theirs]
+    key = lambda row: tuple(str(row.get(g)).lower() for g in groups)
+    merged = {key(r): rename(r, spec["table"]) for r in rows}
+    for r in o_rows:
+        merged.setdefault(key(r), {g: r.get(g) for g in groups}).update(
+            {k: v for k, v in rename(r, other).items() if k not in groups})
+    return list(merged.values()), f"{sql} || {o_sql}"
 
 
 _MIN_MEDIAN = 5  # a median of fewer records is not published
@@ -452,9 +481,13 @@ async def answer(question: str, structured, generate, today: date | None = None)
             return text
         if spec["mode"] == "yield":
             rows, sql = await asyncio.to_thread(_yield_rows, spec, today)
+            if not rows and spec.get("places"):  # one named project rarely has 10 sales of a type: say so, don't refuse
+                rows, sql = await asyncio.to_thread(_yield_rows, spec, today, 3)
         else:
             sql, params = compile_spec(spec, today)
             rows = await asyncio.to_thread(fetch, sql, params)
+            if spec["mode"] == "aggregate":
+                rows, sql = await asyncio.to_thread(_with_other_table, spec, today, rows, sql)
         total = None
         if spec["mode"] == "rows":  # a list shows the latest few; say how many match in all
             count_sql, count_params = compile_spec({**spec, "mode": "aggregate", "group_by": [],
@@ -474,7 +507,10 @@ async def answer(question: str, structured, generate, today: date | None = None)
         "Sales exclude records DLD flags as outliers, sales under AED 100,000, and non-land sales under AED 150 per sq ft "
         "(likely data errors), so a highest/lowest figure is among these cleaned records: say so. "
         "Each rents row is one Ejari-registered rent contract. Gross yield = median annual rent / median sale "
-        "price for the same unit type, before costs."), "sql": " ".join(sql.split()),
+        "price for the same unit type, before costs. In a yield result, gross_yield_pct is the sales-weighted average "
+        "of those like-for-like yields per bedroom count and property type; typical_price and typical_annual_rent are "
+        "sales-weighted averages shown for context, so typical_annual_rent / typical_price is not expected to equal "
+        "gross_yield_pct: if both are shown, say the yield is calculated per unit type, not from these two averages."), "sql": " ".join(sql.split()),
                                   "rows_returned": len(rows), "total_matching_records": total,
                                   "rows": rows[:25]})
     _LOG.info("dld_query spec=%s rows=%d first=%s", json.dumps(spec)[:600], len(rows), json.dumps(rows[:2], default=str)[:300])

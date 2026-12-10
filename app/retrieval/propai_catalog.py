@@ -1058,6 +1058,13 @@ def agent_projects(
     if filters.get("handover_year") is not None:
         parts.append("extract(year from end_date) = %s")
         params.append(int(filters["handover_year"]))
+    if filters.get("offplan_only") and not filters.get("ready_only"):
+        parts.append("upper(coalesce(development_status, '')) = any(%s)")
+        params.append(list(_OFF_PLAN_STATUSES))
+    for key, op in (("handover_year_min", ">="), ("handover_year_max", "<=")):
+        if filters.get(key) is not None:  # end_date 0001-01-01 is a placeholder, not a handover
+            parts.append(f"end_date >= date '1990-01-01' and extract(year from end_date) {op} %s")
+            params.append(int(filters[key]))
     if filters.get("ready_only") and verify_scope:
         parts.append(
             "(status_group = 'Completed' or development_status = 'FINISHED' "
@@ -2067,6 +2074,7 @@ _OFF_PLAN_STATUSES = ("ACTIVE", "PENDING", "NOT_STARTED", "CONDITIONAL_ACTIVATIN
 _GENERIC_BRAND = {"dubai", "al", "the", "gulf", "new", "arabian", "prestige", "diamond", "union", "select", "object",
                   "tiger", "jumeirah", "beyond", "majid", "mag", "h&h", "gfs", "real", "first", "iman"}
 _DEVELOPER_CUE = (r"(?:\b(?:by|from|developer|developed by|built by)\s+{b}\b|\b{b}(?:[\s-]+only)\b|\bonly\s+{b}\b|"
+                  r"\b{b}\s+(?:has\s+|have\s+|had\s+)?(?:built|developed|delivered|launched|completed)\b|"
                   r"\b{b}(?:'s)?\s+(?:\d\s*-?\s*beds?\b|\d\s*-?\s*bedrooms?\b|studios?\b|projects?\b|apartments?\b|"
                   r"villas?\b|townhouses?\b|homes?\b|propert(?:y|ies)\b|units?\b|launch(?:es)?\b))")
 # Groups that are also a place or an everyday word: "Dubai South homes" is an area ask.
@@ -3190,7 +3198,7 @@ def exact_project_candidates(subject: str) -> list[dict]:
     def lookup(name_expression):
         return fetch(f"""
         select distinct on (location_key) name, location_key as key, key as catalog_key,
-               master_project, area, developer, end_date, offplan_status, status_group
+               master_project, area, coalesce(nullif(btrim(developer), ''), developer_group) as developer, end_date, offplan_status, status_group
         from propai_projects
         where not is_plot and location_key is not null
           and regexp_replace(upper({name_expression}), '[^A-Z0-9]', '', 'g') = %s
@@ -3249,7 +3257,7 @@ def catalog_only_project_candidates(subject: str) -> list[dict]:
         return []
     return fetch(
         """
-        select name, key as catalog_key, master_project, area, developer,
+        select name, key as catalog_key, master_project, area, coalesce(nullif(btrim(developer), ''), developer_group) as developer,
                usage, status_group, development_status
         from propai_projects
         where not is_plot and nullif(btrim(location_key), '') is null
@@ -3371,7 +3379,7 @@ def project_fact_sheet(key: str) -> dict:
     try:
         rows = fetch(
             """
-            select name, area, master_project, developer, usage, status_group, development_status,
+            select name, area, master_project, coalesce(nullif(btrim(developer), ''), developer_group) as developer, usage, status_group, development_status,
                    offplan_status, offplan_completion_year, completion_date::text as completion_date,
                    percent_completed::float8 as percent_completed, project_number, description
             from propai_projects

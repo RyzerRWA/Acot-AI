@@ -823,6 +823,7 @@ _TOWNHOUSE_ASK = re.compile(r"\btown\s*houses?\b", re.I)
 def _browse_home_types(question):
     return [label for pattern, label in ((_VILLA_ASK, "villa"), (_TOWNHOUSE_ASK, "townhouse"))
             if pattern.search(question or "")]
+_OFF_PLAN_ASK = re.compile(r"\b(?:off[- ]?plan|under construction)\b", re.I)
 _READY_ONLY_ASK = re.compile(
     r"\b(?:ready(?:\s+only)?|only\s+ready|completed\s+only|only\s+completed)\b",
     re.I,
@@ -1474,6 +1475,11 @@ def _execute_sales_from_state(question, conversation_memory, *, more: bool = Fal
         **({"max_price": max_price, "exclusive_max_price": state.get("strict_budget", False)} if max_price else {}),
     }
     price_extreme = statistic if statistic in {"cheapest", "highest"} else None
+    if (statistic and not price_extreme and not window and year is None and not scope_args
+            and not re.search(r"\b(?:all[- ]time|full history|entire history|all historical|ever)\b",
+                              f"{state.get('source_question') or ''} {question}", re.I)):
+        # A typical price with no period named means today's market, not every sale since 2007.
+        window, window_args = {"months": 12}, {"months": 12}
     if statistic and not price_extreme:
         stats = latest_sales(place=place, bedrooms=bed, year=year, month=month, statistic=statistic,
                              **({"statistics": statistics} if statistics else {}),
@@ -1836,6 +1842,26 @@ def _relax_offer(payload, beds, place):
     return f"\n\nTo widen the search I can relax one filter: {joined}. Which would you like me to change?"
 
 
+_HANDOVER_BOUND = re.compile(
+    r"\b(?:hand(?:ing|s|ed)?\s*over|handovers?|complet(?:es|ing|ion)|deliver(?:y|s|ed|ing))\b[^.?!\d]{0,25}?"
+    r"\b(no later than|on or before|in or before|later than|earlier than|after|beyond|before|by|until|from)\s+(20\d\d)\b", re.I)
+_REMOVE_ASK = re.compile(r"\b(?:remove|exclude|drop|hide|without|filter out|take out|skip|get rid of)\b", re.I)
+
+
+def _handover_bound(text: str) -> dict | None:
+    """Handover-year range a search follow-up asks for: "remove the ones handing over after 2027" -> {"max": 2027}."""
+    match = _HANDOVER_BOUND.search(text or "")
+    if not match:
+        return None
+    word, year = match.group(1).lower(), int(match.group(2))
+    later = word in {"after", "later than", "beyond"}
+    from_year = word == "from"
+    before = word in {"before", "earlier than"}
+    if _REMOVE_ASK.search(text[:match.start()]):  # removing a range keeps its complement
+        return {"max": year} if later else {"max": year - 1} if from_year else {"min": year} if before else {"min": year + 1}
+    return {"min": year + 1} if later else {"min": year} if from_year else {"max": year - 1} if before else {"max": year}
+
+
 def _execute_search_from_state(question, conversation_memory, *, more: bool = False, constraint_note=None,
                                page_size=None, preserve_browse=False):
     """Re-run project browse from dialogue_state slots."""
@@ -1915,6 +1941,10 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
             payload["min_price"] = budget
     if state.get("ready_only"):
         payload["ready_only"] = True
+    elif state.get("offplan_only") or (_OFF_PLAN_ASK.search(source) and not _READY_ONLY_ASK.search(source)):
+        payload["offplan_only"] = True
+    for bound, value in (state.get("handover_years") or {}).items():
+        payload[f"handover_year_{bound}"] = value
     skip = list(state.get("exclude_names") or [])
     if more and catalog_areas:
         skip = [row["location_key"] for page in pages[cursor_start:] for row in page if row.get("location_key")]
@@ -1984,7 +2014,8 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
             "note": "Earlier pages remain available for references. Their cursor exclusions do not apply "
                     "to the revised search, so previously shown projects can still qualify.",
         }} if catalog_areas and preserve_browse and not more and cursor_start else {}),
-        "price_basis": f"price = median recorded sale price per project{cohort} over the last {RECENT_SALE_MONTHS} months; "
+        "price_basis": f"price = median recorded sale price per project{cohort} over the last {RECENT_SALE_MONTHS} months, "
+                       "from Dubai Land Department (DLD) registered sale transactions; "
                        "last_sold_on = that project's latest recorded sale",
         "sales_window_months": RECENT_SALE_MONTHS, "live_availability_checked": False,
         # The rows on screen, after ranking: the raw SQL sample is name-ordered and can miss them.
@@ -2071,6 +2102,7 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
             **state,
             "action": "search",
             "catalog_areas": catalog_areas,
+            "offplan_only": bool(payload.get("offplan_only")),
             "search_developers": developers if strict_developer else [],
             "exclude_names": [name for name in shown if name],
             "last_result": {"project_total": summary["project_total"]},
@@ -2103,6 +2135,59 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
         "context": None,
         "small_talk": None,
     }
+
+
+_EACH_PLACE_ASK = re.compile(r"\b(?:from|in|for|per)\s+(?:each|every)\s+(?:of\s+(?:the|these|those)\s+)?(?:communit|area|location|place|neighbou?rhood)|\beach\s+(?:communit|area|location)\w*\b", re.I)
+
+
+def _search_each_area(question, conversation_memory, per_area):
+    """"Three projects from each community": the saved multi-community search ranks all places together, so
+    one page can come from a single place. Run it once per community with the same filters and merge."""
+    state = conversation_memory.get_dialogue_state()
+    areas = list(state.get("catalog_areas") or ())
+    if state.get("action") != "search" or len(areas) < 2:
+        return None
+    browse = dict(getattr(conversation_memory, "project_browse", None) or {})
+    turns, shown = [], []
+    for area in areas:
+        conversation_memory.set_dialogue_state({**state, "catalog_areas": [area], "place": area[0], "exclude_names": []})
+        turn = _execute_search_from_state(question, conversation_memory, page_size=per_area)
+        if turn and turn["structured_summary"].get("projects"):
+            turns.append(turn)
+            shown += [row.get("name") for row in turn["structured_summary"]["projects"] if row.get("name")]
+    conversation_memory.set_dialogue_state({**state, "exclude_names": list(dict.fromkeys(
+        [*(state.get("exclude_names") or []), *shown]))})  # keep the multi-community scope for "show more"
+    if not turns:
+        return None
+    rows = [row for turn in turns for row in turn["structured_summary"]["projects"]]
+    summary = {**turns[0]["structured_summary"], "projects": rows,
+               "project_total": sum(t["structured_summary"].get("project_total") or 0 for t in turns),
+               "catalog_place": ", ".join(area[0] for area in areas)}
+    missing = [area[0] for area in areas if not any(t["structured_summary"]["catalog_place"] == area[0] for t in turns)]
+    if missing:
+        summary["constraint_note"] = "No matching projects in " + " or ".join(missing) + " with the same filters."
+    # Each community's own page opens with "I found N ... in <community>", so the grouping stays visible;
+    # the shared filters / price note are said once, at the end.
+    heads, tail = [], ""
+    for each in turns:
+        head, cut, rest = (re.split(r"(\n\n\*\*(?:Filters applied|Price guide))", each["fast_answer"], maxsplit=1) + ["", ""])[:3]
+        heads.append(head.strip())
+        tail = (cut + rest) or tail
+    last = turns[-1]["structured_summary"].get("catalog_place")
+    if last:  # the shared filter line came from the last community's page
+        tail = tail.replace(f"in {last}", "in each of " + ", ".join(area[0] for area in areas), 1)
+    text = "\n\n".join(heads) + (f"\n\n{summary['constraint_note']}" if summary.get("constraint_note") else "") + tail
+    record_evidence("per_community_search", {"per_community_limit": per_area, "communities": [{
+        "community": t["structured_summary"].get("catalog_place"),
+        "matching_projects": t["structured_summary"].get("project_total"),
+        "shown": [row.get("name") for row in t["structured_summary"]["projects"]],
+    } for t in turns], "communities_without_matches": missing})
+    turn = {**turns[0], "structured_summary": summary, "fast_answer": text}
+    turn["retrieval_result"]["structured_data"]["projects"] = rows
+    # Earlier pages stay, so "show more" skips everything already on screen.
+    conversation_memory.project_browse = {**browse, "scope": conversation_memory.get_dialogue_state(),
+                                          "pages": [*(browse.get("pages") or []), [dict(r) for r in rows]]}
+    return turn
 
 
 def _explain_recommend_from_state(question, conversation_memory):
@@ -5549,6 +5634,8 @@ def _sql_project_browse_turn(question, conversation_memory=None):
                 payload["allow_related_results"] = True
     if _READY_ONLY_ASK.search(text):
         payload["ready_only"] = True
+    elif _OFF_PLAN_ASK.search(text):
+        payload["offplan_only"] = True
 
     skip = []
     if wants_more_results(text):
@@ -5682,6 +5769,7 @@ def _sql_project_browse_turn(question, conversation_memory=None):
             "month": None,
             "year": None,
             "ready_only": bool(payload.get("ready_only")),
+            "offplan_only": bool(payload.get("offplan_only")),
             "prefer_cheaper": sort == "cheapest",
             "exclude_names": skip or [],
             "offset": 0,
@@ -6895,6 +6983,8 @@ async def _try_agent_turn(question, components, timing_ms, ask_started):
 
 _LATEST_SALE_ASK = re.compile(r"\b(?:latest|most recent|last)\b[\s\S]{0,40}\b(?:sale|transaction)\b", re.I)
 _COVERAGE_ASK = re.compile(r"\b(?:substantiat\w*|coverage|behind|lag|source|how far|up to date)\b", re.I)
+# "Show me the latest transaction" asks for the record itself; "when was the latest sale" asks for a date.
+_SHOW_SALE_RECORD_ASK = re.compile(r"^(?!.*\b(?:when|dates?|how recent|up to date|freshness)\b).*\b(?:show|give|tell|share|display|see|what (?:was|is))\b", re.I)
 _SALE_RECORD_EVIDENCE_ASK = re.compile(r"\b(?:substantiat\w*|transaction (?:id|number)|(?:with|cite|include) (?:the |its )?(?:date and )?(?:record|source))\b", re.I)
 
 
@@ -9768,6 +9858,41 @@ def _execute_multi_area_budget_search(question, memory, decision, raw_request):
     return _execute_search_from_state(question, memory)
 
 
+def _income_affordability_turn(question, decision, limits):
+    """Borrowing limit from a stated income, matched against the named place's registered sale prices."""
+    from app.answers.finance_calc import render_affordability
+    from app.answers.turn_resolve import market_today
+    from app.database.postgres import fetch
+    from app.retrieval.dld_query import compile_spec
+
+    place = decision.get("place") or next((item["name"] for item in decision.get("entities") or ()
+                                           if item.get("kind") == "area" and item.get("role") == "target"), None)
+    market = within = None
+    if place and str(place).strip().lower() != "dubai":
+        today = market_today()
+        price = limits["rows"][len(limits["rows"]) // 2][2]
+        m = lambda fn, field="none": {"fn": fn, "field": field}
+        spec = {"mode": "aggregate", "table": "sales", "places": [place], "group_by": ["bedrooms"],
+                "metrics": [m("count"), m("median", "price")], "filters": [], "order_by": "", "limit": 10}
+        try:
+            market = fetch(*compile_spec(spec, today))
+            capped = fetch(*compile_spec({**spec, "metrics": [m("count")],
+                                          "filters": [{"field": "price", "op": "lte", "value": str(round(price))}]}, today))
+            within = {row["bedrooms"]: row["metric_1_count_none"] for row in capped}
+        except Exception as exc:
+            logging.getLogger("acot.chat").warning("affordability market lookup failed: %s", exc)
+            market = None
+    answer = render_affordability(limits, place, market, within)
+    record_evidence("verified_affordability", {
+        "monthly_income_aed": limits["income"], "max_monthly_repayment_aed": limits["installment"],
+        "rule": "CBUAE: debt repayments at most 50% of income; expat first home up to AED 5m at most 80% loan-to-value, "
+                "70% above; tenor at most 25 years",
+        "scenarios": [{"rate_pct": r, "max_loan_aed": round(l), "max_price_aed": round(p)} for r, l, p in limits["rows"]],
+        "place": place, "sales_last_12_months_by_bedrooms": market, "sales_within_limit_by_bedrooms": within,
+    })
+    return _fast_answer(question, answer)
+
+
 async def _execute_plan_action(question, components, decision, *, input_question=None):
     """Run a validated action directly when its existing executor accepts the scope."""
     from app.answers.intent_route import _property_type_from_text
@@ -9782,6 +9907,13 @@ async def _execute_plan_action(question, components, decision, *, input_question
     memory = components["conversation_memory"]
     raw_request = input_question or question
     decision = normalize_subject(normalize_sale_operation(decision))
+    from app.answers.finance_calc import affordability_limits
+
+    if limits := affordability_limits(raw_request):
+        turn = await asyncio.to_thread(_income_affordability_turn, question, decision, limits)
+        turn["verified_calculation"] = True
+        turn["action_status"] = "verified"
+        return turn
     if decision.get("requested_action") == "search":
         turns = getattr(memory, "turns", None) or []
         cohort = (turns[-1].get("project_market_comparison") or {}) if turns else {}
@@ -9879,6 +10011,24 @@ async def _execute_plan_action(question, components, decision, *, input_question
         return await asyncio.to_thread(_area_rank_turn, question, {
             "kind": "best_yield", "beds": scope.get("beds"), "limit": scope.get("record_limit"),
         })
+    if (action in {"page_next", "search"} and decision.get("task_relation") == "continue"
+            and _EACH_PLACE_ASK.search(raw_request) and hasattr(memory, "get_dialogue_state")):
+        size = decision.get("record_limit")
+        each = await asyncio.to_thread(_search_each_area, question, memory,
+                                       size if type(size) is int and 1 <= size <= 10 else 3)
+        if each is not None:
+            return each
+    if (action in {"page_next", "search"} and decision.get("task_relation") == "continue"
+            and hasattr(memory, "get_dialogue_state") and (bound := _handover_bound(raw_request))
+            and memory.get_dialogue_state().get("action") == "search"):
+        prior = memory.get_dialogue_state()
+        _set_dialogue_state(memory, {**prior, "handover_years": {**(prior.get("handover_years") or {}), **bound},
+                                     "exclude_names": [], "offset": 0, "last_result": None}, replace=True)
+        return await asyncio.to_thread(
+            _execute_search_from_state, question, memory, preserve_browse=True,
+            constraint_note="I applied the handover filter to every project matching your search, not only the ones shown. "
+                            "Projects without a recorded handover date are left out.",
+        )
     if action == "page_next" and decision.get("task_relation") == "continue":
         prior = memory.get_dialogue_state()
         area_edit = decision.get("areas_add") or decision.get("areas_remove") or any(
@@ -9934,7 +10084,10 @@ async def _execute_plan_action(question, components, decision, *, input_question
 
             if not sales_window(raw_request, default_recent=False):
                 decision["months"] = RECOMMENDATION_RENT_MONTHS
-    comparison = await _scoped_project_market_comparison(raw_request, memory, decision)
+    one_latest_record = (action == "data_freshness" and (decision.get("project") or decision.get("place"))
+                         and _LATEST_SALE_ASK.search(raw_request) and _SHOW_SALE_RECORD_ASK.search(raw_request)
+                         and not re.search(r"\b(?:each|these|those|all|every|both)\b", raw_request, re.I))
+    comparison = None if one_latest_record else await _scoped_project_market_comparison(raw_request, memory, decision)
     if comparison is not None:
         return comparison
     if action == "recommend" and (decision.get("subject") in {"shown_projects", "named_project"}
@@ -10210,8 +10363,9 @@ async def _execute_plan_action(question, components, decision, *, input_question
 
         decision = contextual_freshness_decision(decision, memory)
         original = input_question or question
-        if (action == "data_freshness" and decision.get("requested_metric") == "latest_sale_date"
-                and _LATEST_SALE_ASK.search(original) and _SALE_RECORD_EVIDENCE_ASK.search(original)):
+        if (action == "data_freshness" and decision.get("requested_metric") in {None, "", "latest_sale_date"}
+                and _LATEST_SALE_ASK.search(original)
+                and (_SALE_RECORD_EVIDENCE_ASK.search(original) or _SHOW_SALE_RECORD_ASK.search(original))):
             decision = {**decision, "requested_metric": "latest_sale_record"}
         if action == "data_freshness" and decision.get("requested_metric") == "latest_sale_record":
             from app.answers.latest_sale_evidence import record_scope, render_record
@@ -10914,10 +11068,12 @@ def _project_information_choices(question):
     """Decode short replies to the existing project-information clarification."""
     options = {
         "project_detail": r"(?:projects?(?: details?)?|details?|overview)",
-        "sales_list": r"(?:(?:recent |recorded |registered )?(?:sales|sale transactions|transactions))",
-        "registered_rents": r"(?:(?:recorded |registered |recent )?(?:rents?|rentals?|leases?))",
+        "sales_list": r"(?:(?:recent |recorded |registered )?(?:sales|sale transactions|transactions)(?: (?:information|info|data|details))?)",
+        "registered_rents": r"(?:(?:recorded |registered |recent )?(?:rents?|rentals?|leases?)(?: (?:information|info|data|details))?)",
     }
-    reply = re.sub(r"^(?:please\s+)?(?:(?:show|give)\s+me\s+)?(?:just\s+|only\s+)?", "", question.strip(" .?!").casefold())
+    reply = re.sub(r"^(?:please\s+)?(?:(?:show|give)\s+me\s+|(?:also\s+)?(?:include|add)\s+)?(?:(?:the|just|only)\s+)*", "",
+                   question.strip(" .?!").casefold())
+    reply = re.sub(r"\s+(?:also|too|as well)$", "", reply)
     choices = []
     for part in re.split(r"\s+(?:and|plus|as well as)\s+|\s*[,;&+]\s*", reply):
         part = re.sub(r"^(?:just|only)\s+|\s+only$", "", part.strip())
@@ -11019,6 +11175,15 @@ async def _multi_project_information(question, components, plan, actions):
     plan_names = list(dict.fromkeys(name for item in [plan, *actions] for name in _information_project_names(item)))
     explicit = [name for name in plan_names if name.casefold() in asked]
     choices = _project_information_choices(question) if pending else []
+    if not pending and len(explicit) < 2 and plan.get("task_relation") == "continue" and len(plan_names) >= 2:
+        # "Project details and sales." right after those projects were named or shown: the names come from that turn.
+        last = (getattr(memory, "turns", None) or [{}])[-1]
+        prior = " ".join([str(last.get("user_question") or ""), str(last.get("answer") or ""),
+                          *(str(item["name"]) for item in _active_projects(memory))]).casefold()
+        reply = _project_information_choices(question)
+        if reply and all(name.casefold() in prior for name in plan_names):
+            explicit, actions = plan_names, [{"requested_action": action} for action in reply]
+            actions += actions[:1] * (len(actions) == 1)  # one requested type is enough here; deduplicated below
     proposed = actions or [plan]
     supported = bool(proposed) and all(item.get("requested_action") in _PROJECT_INFORMATION_LABELS for item in proposed)
     resume = pending and not explicit and (choices or (supported and plan_names and plan.get("subject") != "area"
@@ -13059,6 +13224,9 @@ async def _dld_query_rescue(question, memory, working, language, status, answer,
     if (status.get("preserve_recommendation") or understood.get("requested_action") == "recommend"
             or understood.get("information_source") == "conversation" or client is None):
         return None
+    # A records-only report cannot replace a whole-project answer (details, status, plans, rents); keep it.
+    if not direct and understood.get("requested_action") == "project_detail" and answer and not _DEAD_END.match(answer):
+        return None
     asked = understood.get("standalone_question") or question
     from app.core.progress import report
 
@@ -13323,17 +13491,18 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
                 prepared.get("advice_kind") == "project_information_clarification"
                 or prepared.get("comparison_has_internal_evidence") and status["verdict"] in {"PASS", "VALID_LIMITATION"}
             )
-            if not preserve_answer:
-                if (rescued := await _dld_query_rescue(question, memory, working, language, status, answer)):
-                    prepared, answer, status = rescued
-                if (searched := await _public_search_turn(question, memory, working, language, status, answer)):
-                    prepared, answer, status = searched
             # An answer carrying our own brochure / floor-plan cards is never swapped for a web or DLD answer.
             ours = any(d.get("document_type") == "official_document" for d in (prepared or {}).get("documents") or [])
             if not preserve_answer and not ours and (rescued := await _dld_query_rescue(question, memory, working, language, status, answer)):
                 prepared, answer, status = rescued
             if not preserve_answer and not ours and (searched := await _public_search_turn(question, memory, working, language, status, answer)):
+                identity = ((prepared or {}).get("retrieval_result") or {}).get("_project_identity")
                 prepared, answer, status = searched
+                if identity and prepared.get("retrieval_result"):  # a web answer about a project we hold keeps it in context
+                    prepared["retrieval_result"]["_project_identity"] = identity
+                    for rows in (prepared["structured_summary"]["projects"], prepared["retrieval_result"]["structured_data"]["projects"]):
+                        if not rows:
+                            rows.append(dict(identity))
         logging.getLogger("acot.validation").info(
             "answer_review initial=%s stage=%s final=%s repair=%s elapsed_ms=%s",
             status.get("initial"), status.get("stage"), status["verdict"], bool(status.get("repair_attempted")),
