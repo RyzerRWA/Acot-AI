@@ -298,6 +298,50 @@ def test_limitations_follow_the_requested_metric_without_claiming_no_records():
     assert "same unit" in answer and "completed sale date" in answer
 
 
+def test_area_browse_limitation_does_not_request_a_listing():
+    prepared = {"question": "Show me properties in Business Bay",
+                "response_judge_router": {"requested_action": "search", "place": "Business Bay"}}
+    answer = validation.limitation(prepared, "response_generation", "en")
+    assert "project results for **Business Bay**" in answer and "listing" not in answer
+    prepared["response_judge_router"]["requested_metric"] = "unit_availability"
+    assert "dated listing" in validation.limitation(prepared, "response_generation", "en")
+
+
+def test_plain_area_browse_with_matching_receipt_needs_no_model_review(monkeypatch):
+    question = "Show me properties in Business Bay"
+    answer = "- **Bay One**\n- **Bay Two**"
+    prepared = run._fast_answer(question, answer)
+    prepared["structured_summary"].update(search_page={"more": False}, catalog_place="Business Bay", project_total=20,
+                                          projects=[{"id": "1", "name": "Bay One"}, {"id": "2", "name": "Bay Two"}])
+    prepared["response_judge_router"] = {"requested_action": "search", "subject": "area", "task_relation": "new"}
+    proof = {"filters": {"communities": ["Business Bay"], "catalog_place_level": "master"}, "matches": 20,
+             "live_availability_checked": False}
+    prepared["response_judge_evidence"] = {"retrieval_receipts": [{"source": "project_search_scope", "data": proof}]}
+
+    async def unexpected_review(*_):
+        pytest.fail("Verified catalog pages should not make a review call")
+
+    monkeypatch.setattr(validation, "review", unexpected_review)
+    _, delivered, _, status = asyncio.run(run._grade_and_correct(question, {}, {}, prepared, answer, {}, "en", streaming=True))
+    assert delivered == answer and status["resolution"] == "verified_catalog_page"
+    assert not validation.is_verified_area_browse(question + " with vacant apartments", prepared, answer, "en")
+    assert not validation.is_verified_area_browse(question, prepared, answer + " Invented claim.", "en")
+    proof["filters"]["max_price"] = 1_000_000
+    assert not validation.is_verified_area_browse(question, prepared, answer, "en")
+
+
+def test_judge_receives_transaction_dates_for_all_catalog_cards_with_large_descriptions():
+    projects = [{"id": str(i), "name": f"Project {i}", "price": 1_000_000, "price_kind": "recent_sale",
+                 "last_sold_on": f"2026-11-{i:02d}", "description": "Long description " * 800,
+                 "photos": [f"image-{photo}" for photo in range(20)]} for i in range(1, 16)]
+    prepared = {"structured_summary": {"search_page": {"more": False}, "projects": projects},
+                "retrieval_result": {"structured_data": {"projects": projects}}}
+    payload = validation.evaluation_payload("Show projects in an area", {}, prepared, "Projects", "en")
+    rows = payload["evidence"]["displayed_and_structured"]["projects"]
+    assert len(rows) == 15 and rows[-1]["last_sold_on"] == "2026-11-15"
+    assert "description" not in rows[0] and "photos" in projects[0]
+
+
 def test_rejected_sql_template_is_preserved_only_with_matching_typed_evidence():
     prepared = {
         "question": "Compare the two areas for net income.",

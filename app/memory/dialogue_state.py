@@ -61,6 +61,7 @@ def empty_dialogue_state() -> dict[str, Any]:
         "kind": None,
         "place": None,
         "catalog_place_level": None,
+        "catalog_areas": (),
         "beds": None,
         "preferred_beds": None,
         "search_preferences": {},
@@ -77,6 +78,9 @@ def empty_dialogue_state() -> dict[str, Any]:
         "month": None,
         "year": None,
         "ready_only": False,
+        # Search handover-year bounds {"min": year, "max": year}, e.g. "remove the ones handing over after 2027".
+        "handover_years": None,
+        "offplan_only": False,
         "prefer_cheaper": False,
         "exclude_names": [],
         "offset": 0,
@@ -152,10 +156,20 @@ def normalize_dialogue_state(raw: dict[str, Any] | None) -> dict[str, Any]:
                                       if key in {"budget_aed", "ready", "property_type", "developer"}
                                       and isinstance(value, str) and 0 < len(value) <= 120}
     if base["action"] in {"search", "recommend"}:
+        targets = raw.get("catalog_areas")
+        if base["action"] == "search" and isinstance(targets, (tuple, list)):
+            base["catalog_areas"] = tuple(dict.fromkeys(
+                (target[0].strip(), target[1]) for target in targets
+                if isinstance(target, (tuple, list)) and len(target) == 2
+                and isinstance(target[0], str) and target[0].strip() and target[1] in ("area", "master")
+            ))
         if raw.get("search_budget_operator") in {"lt", "lte"}:
             base["search_budget_operator"] = raw["search_budget_operator"]
         if raw.get("search_property_type") in {"apartment", "villa", "townhouse"}:
             base["search_property_type"] = raw["search_property_type"]
+        years = raw.get("handover_years")
+        if isinstance(years, dict):
+            base["handover_years"] = {k: _clean_int(years[k]) for k in ("min", "max") if _clean_int(years.get(k))} or None
         developers = raw.get("search_developers")
         if isinstance(developers, list):
             base["search_developers"] = [name for name in developers[:15] if isinstance(name, str) and name.strip()]
@@ -167,6 +181,7 @@ def normalize_dialogue_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     base["month"] = _clean_int(raw.get("month"))
     base["year"] = _clean_int(raw.get("year"))
     base["ready_only"] = bool(raw.get("ready_only"))
+    base["offplan_only"] = bool(raw.get("offplan_only")) and not base["ready_only"]
     base["prefer_cheaper"] = bool(raw.get("prefer_cheaper"))
     names = raw.get("exclude_names") or []
     if isinstance(names, (list, tuple)):
@@ -187,7 +202,7 @@ def normalize_dialogue_state(raw: dict[str, Any] | None) -> dict[str, Any]:
         base["sales_window"] = {key: _clean_int(window[key]) for key in ("months", "year", "month") if window.get(key) is not None}
     if isinstance(scope, dict):
         base["sales_scope"] = {key: scope[key] for key in (
-            "date_from", "date_to", "apartments", "status", "metric", "repeat_sales",
+            "date_from", "date_to", "apartments", "status", "metric", "repeat_sales", "building_name",
         ) if key in scope}
     base["source_question"] = _clean_text(raw.get("source_question"))
     focus = raw.get("focus")
@@ -219,6 +234,7 @@ def patch_dialogue_state(
         return state
     if updates.get("place") is not None and _clean_text(updates["place"]) != state["place"]:
         state["catalog_place_level"] = None
+        state["catalog_areas"] = ()
     for key, value in updates.items():
         if key not in state:
             continue
@@ -236,10 +252,13 @@ def patch_dialogue_state(
         if key == "search_developers":
             state[key] = list(value) if isinstance(value, list) else []
             continue
+        if key == "catalog_areas":
+            state[key] = value
+            continue
         if value is None and key not in {
-            "ready_only", "prefer_cheaper", "exclude_names", "offset", "limit",
+            "ready_only", "offplan_only", "prefer_cheaper", "exclude_names", "offset", "limit",
             "last_result", "focus", "sales_scope", "sales_window", "inventory", "availability", "affordability", "cohort",
-            "sale_property_type", "displayed_sales", "analysis_context",
+            "sale_property_type", "displayed_sales", "analysis_context", "handover_years",
         }:
             # Explicit clear only when caller passes empty string for text slots.
             continue
@@ -274,10 +293,11 @@ def patch_dialogue_state(
         if key == "last_result":
             state["last_result"] = dict(value) if isinstance(value, dict) else None
             continue
-        if key in {"sales_scope", "sales_window", "inventory", "availability", "affordability", "cohort", "displayed_sales"}:
+        if key in {"sales_scope", "sales_window", "inventory", "availability", "affordability", "cohort", "displayed_sales",
+                   "handover_years"}:
             state[key] = dict(value) if isinstance(value, dict) else None
             continue
-        if key in {"ready_only", "prefer_cheaper", "strict_budget"}:
+        if key in {"ready_only", "offplan_only", "prefer_cheaper", "strict_budget"}:
             state[key] = bool(value)
             continue
         if key == "offset":

@@ -1252,32 +1252,22 @@ def format_footer(result: dict, *, intro: str | None = None, budget_aed: int | N
 
 
 def format_shortlist(result: dict, *, question: str | None = None, assumptions: str | None = None) -> str:
-    """Ranked list + Acot Recommend footer for invest / which-is-best questions."""
-    from app.answers.explain_contract import build_understood, slots_from_question
+    """Explain the selected option before showing the ranked evidence."""
+    from app.answers.explain_contract import slots_from_question
 
     ranked = result.get("ranked") or []
     goal = (result.get("goal") or "").lower()
     slots = slots_from_question(question)
-    lines = [
-        build_understood(
-            place=slots.get("place"),
-            beds=slots.get("beds"),
-            budget_aed=slots.get("budget_aed"),
-            goal=goal or "invest",
-            intent="recommend",
-            under_budget=bool(slots.get("under_budget", True)),
-        ),
-        "",
-    ]
+    lines = [format_footer(result, budget_aed=slots.get("budget_aed")), ""]
     if assumptions:
         lines.append(assumptions)
         lines.append("")
     if goal == "invest":
-        lead = "Best matches for investing, based on "
+        lead = "For an investment shortlist, the ranking weighs "
     elif goal == "family":
-        lead = "Best matches for a family ask, based on "
+        lead = "For a family home, the ranking weighs "
     else:
-        lead = "Best matches for investing and buying, based on "
+        lead = "The shortlist weighs "
     # For invest, emphasize market factors in the header when present.
     header_factors = result.get("used_factors")
     if goal == "invest":
@@ -1287,8 +1277,8 @@ def format_shortlist(result: dict, *, question: str | None = None, assumptions: 
         ]
         if market:
             header_factors = market
-    lines.append(lead + _factor_phrase(header_factors) + ":")
-    lines.append("")
+    if ranked:
+        lines.extend([lead + _factor_phrase(header_factors) + ".", ""])
     for index, item in enumerate(ranked[:12], start=1):
         bits = [f"{index}. **{item['name']}**"]
         price = item.get("price")
@@ -1308,8 +1298,8 @@ def format_shortlist(result: dict, *, question: str | None = None, assumptions: 
         ):
             bits.append("limited sales/price data")
         lines.append(" — ".join(bits))
-    lines.append("")
-    lines.append(format_footer(result, budget_aed=slots.get("budget_aed")))
+    if ranked:
+        lines.extend(["", _recommendation_limit(goal)])
     return "\n".join(lines).rstrip()
 
 
@@ -1322,34 +1312,45 @@ def format_explain_on_screen(
 ) -> str:
     """Explain why the on-screen shortlist fits — do not re-run a fresh search list."""
     where = place or "Dubai"
+    # The ranker's rental-activity signal can use an aggregate rent count. The
+    # registered-lease count is a separate cohort, so keep it out of that reason.
+    factors = [factor for factor in result.get("used_factors") or [] if factor != "active rental market"]
+    rec = result.get("recommendation") or {}
+    safe_result = {**result, "used_factors": factors,
+                   "why": [item for item in result.get("why") or [] if item != "active rental market"],
+                   "recommendation": {**rec, "why": [item for item in rec.get("why") or [] if item != "active rental market"]}}
     if goal == "family":
         bed_bit = f"{beds}-bedroom " if beds is not None else "family-sized "
         lead = (
-            f"For a {bed_bit}family ask in {where}, these on-screen projects were ranked on "
-            f"{_factor_phrase(result.get('used_factors'))} from recorded sales — "
-            "not schools, parks or lifestyle labels (those fields are not in our data)."
+            f"For a {bed_bit}home in {where}, use the recorded property details to narrow the shortlist. "
+            "School access and other day-to-day needs require a separate check."
         )
     elif goal == "budget":
         lead = (
             f"These on-screen options in {where} were ranked on "
-            f"{_factor_phrase(result.get('used_factors'))}, with budget fit first."
+            f"{_factor_phrase(factors)}, with budget fit first."
         )
     elif goal == "invest":
         lead = (
             f"These on-screen options in {where} were ranked on "
-            f"{_factor_phrase(result.get('used_factors'))} from recorded sales and rental activity."
+            f"{_factor_phrase(factors)}. Check the specific unit’s rental evidence and costs before investing."
         )
     else:
         lead = (
             f"These on-screen options in {where} were ranked on "
-            f"{_factor_phrase(result.get('used_factors'))} from recorded sales."
+            f"{_factor_phrase(factors)} from recorded sales."
         )
-    lines = [lead, "", format_footer(result)]
+    lines = [format_footer(safe_result), "", lead]
+    if goal == "family":
+        sizes = [(item.get("name"), size) for item in result.get("ranked") or ()
+                 if item.get("name") and (size := _comparison_value(item, "size")) is not None]
+        if sizes:
+            lines.extend(["", "**Recorded size figures**", *[f"- **{name}:** {size:,} sq ft" for name, size in sizes]])
     if not result.get("can_rank"):
         lines.append(
             "Limited data — only a few recorded factors differ between these options."
         )
-    lines.append("Share a budget, bedroom tweak or nearby area if you want a tighter list.")
+    lines.extend(["", _recommendation_limit(goal)])
     return "\n".join(lines).rstrip()
 
 
@@ -1365,12 +1366,12 @@ def format_recorded_sales_comparison(projects: list[dict], metric: str) -> tuple
         price, count = row.get("price"), row.get("sales_count")
         if row.get("price_kind") == "recent_sale" and type(price) is int and price > 0 and type(count) is int and count > 0:
             evidence.append((row, price, count))
-            lines.append(f"| {name} | AED {price:,} | {count:,} |")
+            lines.append(f"| {name} | **AED {price:,}** | {count:,} |")
         else:
             lines.append(f"| {name} | Unverified | Unverified |")
     if len(evidence) != len(projects):
-        lines += ["", "I don’t have comparable prices and sales counts for every project, so I can’t rank the full list."]
-        return "\n".join(lines), {}
+        lead = "Comparable sale prices and counts are missing for part of this list, so I can’t rank every project."
+        return "\n".join([lead, "", *lines]), {}
 
     low = min(evidence, key=lambda item: (item[1], -item[2]))
     active = min(evidence, key=lambda item: (-item[2], item[1]))
@@ -1379,23 +1380,24 @@ def format_recorded_sales_comparison(projects: list[dict], metric: str) -> tuple
         cheapest = [row["name"] for row, candidate_price, _ in evidence if candidate_price == price]
         lead = f"**{', '.join(cheapest)}** {'had' if len(cheapest) == 1 else 'tied for'} the lowest recorded median at **AED {price:,}**."
         recommendation = {"name": cheapest[0], "id": low[0].get("id")} if len(cheapest) == 1 else {"tied": cheapest}
-        return "\n".join([lead, "", *lines]), recommendation
+        return "\n".join([lead, "", *lines, "",
+                          "Use these past sale prices to compare budgets. Check current asking prices for comparable homes."]), recommendation
     activity_first = metric in {"sale_count", "sales_activity", "recent_sales_activity"}
     winner, price, count = active if activity_first else low
     tied = [row["name"] for row, candidate_price, candidate_count in evidence
             if (candidate_price, candidate_count) == (price, count)]
     basis = "sales activity first, then recorded price" if activity_first else "recorded price first, then sales activity"
     if len(tied) > 1:
-        lines += ["", "**Joint pick:** " + ", ".join(tied) + f", using {basis}."]
+        lead = "**Joint pick:** " + ", ".join(tied) + f", using {basis}."
         recommendation = {"tied": tied}
     else:
-        lines += ["", f"**My pick is {winner['name']}**, using {basis}. Its median was AED {price:,} across {count:,} sales."]
+        lead = f"**My pick is {winner['name']}**, using {basis}. Its median was **AED {price:,}** across **{count:,} sales**."
         recommendation = {"name": winner["name"], "id": winner.get("id")}
     alternative, other_price, other_count = low if activity_first else active
     if alternative is not winner:
         lines.append(f"**Trade-off:** {alternative['name']} had {other_count:,} sales at a median of AED {other_price:,}.")
     lines.append("These are historical project-level figures. Check comparable units and current asking prices before choosing.")
-    return "\n".join(lines), recommendation
+    return "\n".join([lead, "", *lines]), recommendation
 
 
 def format_compare_table(projects: list[dict], result: dict) -> str:
@@ -1528,7 +1530,7 @@ def _aed_text(value) -> str | None:
     return f"AED {int(round(number)):,}"
 
 
-def _project_points(row: dict | None) -> list[str]:
+def _project_points(row: dict | None, *, recommendation: bool = False) -> list[str]:
     from app.answers.grounding import ground_project_row
 
     row = ground_project_row(row or {})
@@ -1539,12 +1541,20 @@ def _project_points(row: dict | None) -> list[str]:
     price = _aed_text(row.get("price") or row.get("starting_price_aed") or row.get("price_aed"))
     if price:
         kind = str(row.get("price_kind") or "")
-        points.append(
-            f"median recent sale {price}" if kind == "recent_sale" else f"from {price}"
-        )
+        if not recommendation:
+            points.append(f"median recent sale {price}" if kind == "recent_sale" else f"from {price}")
+        elif kind == "recent_sale":
+            points.append(f"median recent sale **{price}**")
+        elif kind in {"yearly rent", "rent"}:
+            points.append(f"annual rent **{price}**")
+        elif row.get("starting_price_aed") and row.get("starting_price_aed") == (row.get("price") or row.get("starting_price_aed")):
+            points.append(f"starting price **{price}**")
+        else:
+            points.append(f"price shown **{price}**")
     sales = _num(row.get("sales_count"), row.get("recent_sales_count"))
     if sales:
-        points.append(f"{int(sales)} sales in the last 12 months")
+        sale_label = "sale" if recommendation and sales == 1 else "sales"
+        points.append(f"{int(sales)} {sale_label} in the last 12 months")
     sold = _handover_label({"handover_time": row.get("last_sold_on") or row.get("last_sale")})
     if sold:
         points.append(f"latest recorded sale {sold}")
@@ -1552,7 +1562,11 @@ def _project_points(row: dict | None) -> list[str]:
     median_rent = _aed_text(
         _num(row.get("median_rent"), row.get("median_annual_rent_aed"))
     )
-    if rents and median_rent:
+    scoped_rent = _aed_text(row.get("median_rent_aed")) if recommendation else None
+    scoped_count = _num(row.get("rent_contracts")) if scoped_rent else None
+    if scoped_count:
+        points.append(f"typical registered rent **{scoped_rent}/year** ({int(scoped_count):,} lease records in the last 24 months)")
+    elif rents and median_rent:
         points.append(f"{int(rents)} rent contracts (median ~{median_rent}/yr)")
     elif rents:
         points.append(f"{int(rents)} rent contracts in the last 18 months")
@@ -1569,10 +1583,20 @@ def _project_points(row: dict | None) -> list[str]:
     return points
 
 
-def _project_bullet(index: int, row: dict) -> str:
-    points = _project_points(row)
-    detail = f" — {'; '.join(points)}" if points else ""
+def _project_bullet(index: int, row: dict, *, recommendation: bool = False) -> str:
+    points = _project_points(row, recommendation=recommendation)
+    separator = " · " if recommendation else "; "
+    detail = f" — {separator.join(points)}" if points else ""
     return f"{index}. {tag_project(row)}{detail}."
+
+
+def _recommendation_limit(goal: str | None) -> str:
+    if goal == "invest":
+        return ("**Before deciding:** Check the unit’s asking price, likely rent, running costs and vacancy. "
+                "Historical sales and leases help compare options. They cannot establish availability or net returns.")
+    if goal == "family":
+        return "**Before deciding:** Confirm the unit’s asking price, availability, layout and suitability for your daily needs."
+    return "**Before deciding:** Confirm the current asking price and availability of the specific unit."
 
 
 def _handover_label(row: dict) -> str | None:
@@ -1603,12 +1627,8 @@ def format_ranked_picks(
     budget_aed: int | None = None,
     goal: str | None = None,
 ) -> str:
-    """Search → rank → Acot Recommend + Why (Phase 3 recommend shape).
-
-    Always leads with an Understood line (filters/goal), then grounded picks.
-    """
+    """Start with the ranked recommendation, followed by the recorded figures."""
     from app.answers.explain_contract import (
-        build_motive,
         build_understood,
         prepend_understood,
         slots_from_question,
@@ -1630,28 +1650,59 @@ def format_ranked_picks(
     shown = items[:3]
     if not winner:
         return prepend_understood(intro.rstrip(",") + ".", understood)
-    motive = build_motive("recommend")
-    bridge = (
-        "For each pick I show recent sale level, sales activity, rent contracts when recorded, "
-        "and community — so you can compare with market facts, not brochure claims alone."
-    )
-    lines = [motive, "", intro.rstrip(",") + ".", "", bridge, ""]
+    effective_budget = budget_aed if budget_aed is not None else slots.get("budget_aed")
+    shown_names = {item["name"] for item in shown}
+    recommendation = ranked.get("recommendation") or {}
+    visible_recommendation = {
+        **recommendation,
+        "alternatives": [item for item in recommendation.get("alternatives") or [] if item.get("name") in shown_names],
+        "tied": [name for name in recommendation.get("tied") or [] if name in shown_names],
+    }
+    footer = format_footer({**ranked, "ranked": shown, "recommendation": visible_recommendation},
+                           budget_aed=effective_budget)
+    footer = footer.replace("**Why this is the strongest match:**", "**Why it made the shortlist:**")
+    notes_goal = goal or ranked.get("goal")
+    yields = [(item["name"], rate) for item in shown
+              if (rate := _num((item.get("row") or {}).get("gross_yield_pct"))) is not None]
+    rent_lead = None
+    if notes_goal in {"budget", "invest"} and yields:
+        best = max(rate for _, rate in yields)
+        leaders = " and ".join(name for name, rate in yields if rate == best)
+        comparison = "highest among the estimates shown" if len(yields) > 1 else "the only estimate available here"
+        rent_lead = (f"**For gross rental yield:** {leaders} at **{best:g}%** ({comparison}). "
+                     "This estimate is before costs and vacancy.")
+    if notes_goal == "invest" and rent_lead:
+        first_line, _, explanation = footer.partition("\n\n")
+        heading = first_line.replace("**Acot Recommend:**", "**First in the overall shortlist:**", 1)
+        lines = [rent_lead, "", "The overall shortlist also weighs other recorded factors.",
+                 heading, "", explanation, ""]
+    else:
+        lines = [footer, ""]
+    winner_row = (ranked.get("winner") or {}).get("row") or {}
+    wanted = beds if beds is not None else slots.get("beds")
+    price = _num(winner_row.get("price"))
+    if (winner_row.get("sale_evidence_scoped") and wanted is not None
+            and winner_row.get("bedroom_min") == winner_row.get("bedroom_max") == wanted
+            and winner_row.get("price_kind") == "recent_sale" and price and effective_budget and price <= effective_budget):
+        category = "studio" if wanted == 0 else f"{wanted}-bedroom"
+        price_label = _aed_text(price)
+        lines.extend([f"**Budget fit:** The recorded median for the matching {category} sales was **{price_label}**, "
+                      f"within your **AED {effective_budget:,}** purchase budget.", ""])
+    context = intro.removeprefix("**Acot Recommend:** ").rstrip(" ,.")
+    lines.extend([f"**Your shortlist**\n\n{context}", ""])
+    if len(items) > len(shown):
+        lines.extend([f"Showing {len(shown)} ranked options.", ""])
     for index, item in enumerate(shown, start=1):
         row = item.get("row") or item
-        lines.append(_project_bullet(index, {**row, "name": item.get("name") or row.get("name")}))
-    lines.append("")
-    lines.append(format_footer(ranked, budget_aed=budget_aed if budget_aed is not None else slots.get("budget_aed")))
+        lines.append(_project_bullet(index, {**row, "name": item.get("name") or row.get("name")}, recommendation=True))
     if not ranked.get("can_rank"):
-        lines.append(
-            "Limited differentiating factors — only a few recorded fields differ between these options."
-        )
+        lines.extend(["", "The available figures give only a limited basis for choosing between these options."])
     if relaxed:
-        lines.append(relaxed)
-    else:
-        lines.append(
-            "Share a bedroom tweak, a tighter budget, or a nearby community and I’ll refine this shortlist."
-        )
-    return prepend_understood("\n".join(lines), understood)
+        lines.extend(["", relaxed])
+    if notes_goal == "budget" and rent_lead:
+        lines.extend(["", rent_lead])
+    lines.extend(["", _recommendation_limit(notes_goal)])
+    return "\n".join(lines)
 
 
 _NO_BRIEF = re.compile(
@@ -1709,7 +1760,7 @@ def _open_buy_header(question: str | None, *, more: bool = False) -> list[str]:
             "",
             "If you have no area or budget yet, start from the goal — live in the home, or rent it out — rather than picking a building first.",
             "",
-            "To map the market, these Dubai areas had the most recorded sales in the last 12 months:",
+            "The comparison starts from communities with active recorded sales over the last 12 months:",
             "",
         ]
     if _BEST_PROPERTY.search(text):
@@ -1718,7 +1769,7 @@ def _open_buy_header(question: str | None, *, more: bool = False) -> list[str]:
             "",
             "There isn’t a single best property in Dubai without an area and a budget.",
             "",
-            "From recorded sales in the last 12 months, these communities are the most active right now:",
+            "These communities are ordered by recorded sales over the last 12 months:",
             "",
         ]
     return [
@@ -1740,13 +1791,15 @@ def format_open_best(ranked: dict, question: str | None = None) -> str:
             "Share your budget and preferred area and I’ll match buy options from our data.",
             build_understood(goal="open_buy", intent="recommend"),
         )
-    lines = _open_buy_header(question)
-    lines[-2] = "From our project data, these are practical buy matches right now:"
+    lines = [format_footer(ranked), "", "Here are the leading options from the shortlist.", ""]
     for index, item in enumerate(items, start=1):
         row = item.get("row") or item
-        lines.append(_project_bullet(index, {**row, "name": item.get("name") or row.get("name")}))
+        lines.append(_project_bullet(index, {**row, "name": item.get("name") or row.get("name")}, recommendation=True))
     lines.append("")
-    lines.append("What’s your budget, and is this to live in or to rent out?")
+    if _BEST_PROPERTY.search(question or ""):
+        lines.append("There isn’t a single best property in Dubai for every budget and goal.")
+    lines.append(_recommendation_limit(ranked.get("goal")))
+    lines.extend(["", "What’s your budget, and is this to live in or to rent out?"])
     return "\n".join(lines)
 
 
@@ -1949,172 +2002,82 @@ def format_family_areas(
     prefer_cheaper: bool = False,
     prefer_premium: bool = False,
 ) -> str:
-    from app.answers.explain_contract import (
-        build_family_motive,
-        build_understood,
-        prepend_understood,
-    )
-
+    """Explain the existing family-area shortlist using recorded home sales."""
     focus = focus or {}
-    understood = build_understood(
-        budget_aed=budget_aed,
-        goal="family",
-        intent="recommend",
-        under_budget=True,
-    )
-    if budget_aed:
-        fitting = [
-            row for row in (areas or [])
-            if row.get("median_family_sale") and int(row["median_family_sale"]) <= int(budget_aed)
-        ]
-        prices = [
-            int(row["median_family_sale"])
-            for row in (areas or [])
-            if row.get("median_family_sale")
-        ]
-        if fitting:
-            intro = (
-                f"You set a budget of AED {int(budget_aed):,} after asking for family areas. "
-                "These communities have typical 3+ bedroom sales at or under that level:"
-            )
-            follow = "Want a villa or a townhouse in one of these?"
-            areas = fitting
-        else:
-            band = ""
-            if prices:
-                band = (
-                    f" Typical 3+ bedroom sales in those family communities sit around "
-                    f"AED {min(prices):,} to AED {max(prices):,}."
-                )
-            intro = (
-                f"You set a budget of AED {int(budget_aed):,} after asking for family areas.{band} "
-                "That is below recorded villa and 3-bedroom sale prices in our data, "
-                "so I am not listing a buy match at this budget."
-            )
-            follow = "If you meant AED 5 million, or a monthly rent, say which and I’ll rerun this list."
-            if not areas:
-                return prepend_understood(intro + "\n\n" + follow, understood)
-        if focus.get("no_yield"):
-            intro = "ACOT does not have rental yield or ROI. " + intro
-        lines = [intro, ""]
-        for index, area in enumerate(areas[:5], start=1):
-            name = str(area.get("area") or "This area").strip()
-            bits = []
-            ready_villas = area.get("existing_villas")
-            if ready_villas:
-                bits.append(f"{int(ready_villas):,} ready villa sales")
-            family = area.get("existing_family_sales") or area.get("family_sales")
-            if family:
-                bits.append(f"{int(family):,} ready 3+ bedroom sales")
-            price = _aed_text(area.get("median_family_sale"))
-            if price:
-                bits.append(f"typical 3+ bedroom sale around {price}")
-            lines.append(f"{index}. **{name}**")
-            if bits:
-                lines.append("   " + ". ".join(bits) + ".")
-            lines.append("")
-        if fitting:
-            lines.append("The cards below are example homes from these communities.")
-        lines.append(follow)
-        return prepend_understood("\n".join(lines), understood)
-    if not areas:
-        return prepend_understood(
-            "Share your budget and whether you want a villa, townhouse or apartment, "
-            "and I’ll match family-size homes from our data.",
-            understood,
-        )
-    if focus.get("avoid_towers") or (focus.get("kids") and focus.get("want_villas")):
-        intro = (
-            "You asked for family communities for kids — low-rise villa stock, "
-            "not the busiest apartment towers. "
-            "From ready sales in the last 12 months, these areas lead on villa share:"
-        )
-        follow = "Want me to narrow this to a budget, or to townhouses only?"
-    elif focus.get("want_3bed") and focus.get("want_villas"):
-        intro = (
-            "These Dubai communities currently have the most 3-bedroom and villa sales in our records — "
-            "the stock families usually look for:"
-        )
-        follow = "What’s your budget, and is a villa or a townhouse the priority?"
-    elif focus.get("not_studios") or (focus.get("want_villas") and not focus.get("kids")):
-        intro = (
-            "These communities are selling villas and townhouses, not studios. "
-            "Figures are from recorded sales in the last 12 months:"
-        )
-        follow = "What budget should I use to shortlist a home?"
-    elif focus.get("kids"):
-        intro = (
-            "For a family with children, extra bedrooms and villas are the clearest signal in our sales data. "
-            "These communities lead on ready villa share — not tower transaction volume:"
-        )
-        follow = "What’s your budget, and do you want a villa or a townhouse?"
+    areas = areas or []
+    fitting = [
+        row for row in areas
+        if budget_aed and row.get("median_family_sale") and int(row["median_family_sale"]) <= int(budget_aed)
+    ]
+    prices = [int(row["median_family_sale"]) for row in areas if row.get("median_family_sale")]
+    if budget_aed and not fitting:
+        lead = f"I couldn’t confirm a family-area match from the typical prices within **AED {int(budget_aed):,}**."
+        if prices:
+            lead += f" Typical recorded prices for homes with three or more bedrooms ranged from **AED {min(prices):,} to AED {max(prices):,}**."
+            if budget_aed < min(prices):
+                lead += " Your budget is below recorded typical prices in this shortlist."
+        scope = "Use these past figures to review the budget for a particular home."
+    elif not areas:
+        return "Which budget and property type should I use to shortlist family-size homes?"
     else:
-        intro = (
-            "Families usually need more bedrooms and more low-rise homes. "
-            "From ready sales in the last 12 months, these Dubai communities stand out on villa "
-            "and 3-bedroom activity — ranked on recorded stock, not lifestyle marketing:"
-        )
-        follow = "What’s your budget, and do you want a villa, townhouse, or apartment?"
-    # Focus-aware motive first so kids/towers vs general family answers diverge immediately.
-    intro = (
-        build_family_motive(focus)
-        + "\n\n"
-        + intro
-        + "\n\n"
-        "For each community I quote ready villa sales, villa share of ready sales, "
-        "3+ bedroom sales, and the typical 3+ bedroom sale price when recorded."
-    )
-    if prefer_cheaper:
-        intro = (
-            build_family_motive(focus)
-            + "\n\n"
-            "You asked for cheaper family communities from the same villa / kids ranking. "
-            "These are ordered by typical 3+ bedroom sale price, lowest first. "
-            "Each line still shows villa sales, villa share, and 3+ bedroom sale level when recorded:"
-        )
-        follow = "Want a budget cap, or townhouses only?"
-    elif prefer_premium:
-        intro = (
-            build_family_motive(focus)
-            + "\n\n"
-            "You asked for higher / best family communities from the same villa / kids ranking. "
-            "These are ordered by typical 3+ bedroom sale price, highest first. "
-            "Each line still shows villa sales, villa share, and 3+ bedroom sale level when recorded:"
-        )
-        follow = "Want a budget cap, or townhouses only?"
-    if focus.get("no_yield"):
-        intro = (
-            "ACOT does not have rental yield or ROI percentages in this dataset — "
-            "I still give the sale facts below.\n\n"
-            + intro
-        )
-    lines = [intro, ""]
-    for index, area in enumerate(areas[:5], start=1):
-        name = str(area.get("area") or "This area").strip()
-        bits = []
-        ready_villas = area.get("existing_villas")
-        if ready_villas:
-            bits.append(f"{int(ready_villas):,} ready villa sales")
-        elif area.get("villa_sales") or area.get("villa_townhouse_sales"):
-            bits.append(
-                f"{int(area.get('villa_sales') or area.get('villa_townhouse_sales')):,} villa sales"
+        first = (fitting or areas)[0]
+        chosen = first.get("area") or "the first community below"
+        lead = f"Start with **{chosen}** for your family-home shortlist."
+        if fitting:
+            scope = f"These communities had typical recorded prices for homes with three or more bedrooms within **AED {int(budget_aed):,}**."
+        elif prefer_cheaper:
+            scope = "These areas are ordered by typical recorded price for homes with three or more bedrooms, lowest first."
+        elif prefer_premium:
+            scope = "These areas are ordered by typical recorded price for homes with three or more bedrooms, highest first."
+        elif focus.get("avoid_towers") or focus.get("kids"):
+            scope = "For low-rise options, the shortlist weighs villa sales among completed villa and apartment sales over the last 12 months."
+            villa_sales = first.get("existing_villas")
+            completed_sales = first.get("existing_sales")
+            if villa_sales and completed_sales and villa_sales <= completed_sales:
+                scope += f" In **{chosen}**, **{villa_sales:,} of {completed_sales:,}** sales in that group were villas."
+        else:
+            scope = "The shortlist uses recorded villa and larger-home sales over the last 12 months."
+
+    lines = [lead, "", scope]
+    if areas:
+        lines.extend(["", "| Community | Villa sales | Villa share of completed villa and apartment sales | Sales of homes with 3+ bedrooms | Typical 3+ bedroom sale |",
+                      "|---|---:|---:|---:|---:|"])
+        shown = (fitting or areas)[:5]
+        for row in shown:
+            name = str(row.get("area") or "This area").strip().replace("|", "\\|")
+            ready_villas = row.get("existing_villas")
+            villas = ready_villas or (None if budget_aed else row.get("villa_sales") or row.get("villa_townhouse_sales"))
+            villa_count = f"{int(villas):,}" if villas else "Unavailable"
+            if ready_villas:
+                villa_count += " completed"
+            elif villas and not row.get("villa_sales"):
+                villa_count += " villas and townhouses"
+            share = row.get("existing_villa_share")
+            share_text = f"{round(share * 100):,}%" if share and share >= 0.08 else "—"
+            if share_text != "—" and ready_villas and row.get("existing_sales"):
+                share_text += f" ({ready_villas:,} of {row['existing_sales']:,})"
+            family = row.get("existing_family_sales") or row.get("family_sales")
+            family_count = f"{int(family):,}" if family else "Unavailable"
+            if row.get("existing_family_sales"):
+                family_count += " completed"
+            price = _aed_text(row.get("median_family_sale"))
+            lines.append(f"| {name} | {villa_count} | {share_text} | {family_count} | {f'**{price}**' if price else 'Unavailable'} |")
+        if not (prefer_cheaper or prefer_premium) and (not budget_aed or fitting) and len(shown) > 1:
+            first_price = _aed_text(shown[0].get("median_family_sale"))
+            alternative = min(
+                (row for row in shown[1:] if _aed_text(row.get("median_family_sale"))),
+                key=lambda row: float(row["median_family_sale"]), default=None,
             )
-        share = area.get("existing_villa_share")
-        if share and share >= 0.08:
-            bits.append(f"{int(round(share * 100))}% of ready sales are villas")
-        family = area.get("existing_family_sales") or area.get("family_sales")
-        if family:
-            bits.append(f"{int(family):,} ready 3+ bedroom sales")
-        price = _aed_text(area.get("median_family_sale"))
-        if price:
-            bits.append(f"typical 3+ bedroom sale around {price}")
-        lines.append(f"{index}. **{name}**")
-        if bits:
-            lines.append("   " + ". ".join(bits) + ".")
-        lines.append("")
-    lines.append("The cards below are example homes from these communities.")
-    lines.append(follow)
-    return prepend_understood("\n".join(lines), understood)
+            if (first_price and alternative and alternative.get("area")
+                    and float(alternative["median_family_sale"]) < float(shown[0]["median_family_sale"])):
+                typical = _aed_text(alternative["median_family_sale"])
+                if typical != first_price:
+                    lines.extend(["", f"**Trade-off:** {alternative['area']} had a lower typical price for homes with three or more bedrooms "
+                                  f"(**{typical}** versus **{first_price}** in {shown[0]['area']})."])
+        lines.extend(["", "Typical prices are based on past sales. Confirm the current price, available homes and the day-to-day fit for your family."])
+    if focus.get("no_yield"):
+        lines.extend(["", "These figures cover sales. They do not establish rental yield or ROI."])
+    return "\n".join(lines)
 
 
 def format_open_areas(areas: list[dict], question: str | None = None, more: bool = False) -> str:
@@ -2123,7 +2086,10 @@ def format_open_areas(areas: list[dict], question: str | None = None, more: bool
             "If you have no area or budget yet, tell me whether this is to live in or to rent out "
             "and I’ll map buy options from our sales data."
         )
-    lines = _open_buy_header(question, more=more)
+    names = [str(row["area"]) for row in areas[:5] if row.get("area")]
+    lead = "More communities to compare" if more else "Start by comparing"
+    first = f"{lead} **{', '.join(names)}**." if names else f"{lead} the communities below."
+    lines = [first, "", *_open_buy_header(question, more=more)[2:]]
     for index, area in enumerate(areas[:5], start=1):
         name = str(area.get("area") or "This area").strip()
         bits = []
@@ -2139,7 +2105,7 @@ def format_open_areas(areas: list[dict], question: str | None = None, more: bool
         if bits:
             lines.append("   " + ". ".join(bits) + ".")
         lines.append("")
-    lines.append("The cards below are example projects from these areas.")
+    lines.append("The sale counts show how often homes changed hands. Use the typical prices as a budget guide and check individual homes for current prices and availability.")
     lines.append("What’s your budget, and is this to live in or to rent out?")
     return "\n".join(lines)
 
