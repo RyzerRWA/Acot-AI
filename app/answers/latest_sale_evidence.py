@@ -85,15 +85,20 @@ def render_record(name, row, today, filters):
     if scope.get("status") == "Existing" and row.get("development_status") != "Existing":
         return missing, None
     lag = (today - sold).days
-    lines = [f"**Latest matching recorded sale — {name}**", "",
-             "| Field | Verified record |", "|---|---|",
-             f"| Transaction ID | {row['transaction_id']} |",
-             f"| Recorded sale date | {sold.isoformat()} |",
-             f"| Recorded sale price | AED {amount:,} |"]
-    for key, label in (("project", "Project"), ("bedrooms", "Bedrooms"),
-                       ("size_sqft", "Area (sq ft)"), ("development_status", "Development status")):
-        val = row.get(key)
-        lines.append(f"| {label} | {str(val).replace('|', '/') if val is not None else 'Not recorded'} |")
+    bedrooms = row.get("bedrooms")
+    bedrooms = "Studio" if bedrooms == 0 else bedrooms
+    size = row.get("size_sqft")
+    if size is not None:
+        size = size if isinstance(size, str) else f"{size:,}"
+    lines = [f"The latest matching recorded sale for **{name}** was **AED {amount:,}** on **{sold.isoformat()}**.", "",
+             f"- **Project:** {row.get('project') or 'Not recorded'}",
+             f"- **Bedrooms:** {bedrooms if bedrooms is not None else 'Not recorded'}",
+             "- **Size:** " + (f"{size} sq ft" if size is not None else "Not recorded"),
+             f"- **Development status:** {row.get('development_status') or 'Not recorded'}",
+             f"- **Transaction ID:** {row['transaction_id']}"]
+    if (price_per_sqft := row.get("price_per_sqft")) is not None:
+        value = price_per_sqft if isinstance(price_per_sqft, str) else f"{price_per_sqft:,}"
+        lines.append(f"- **Price per sq ft:** AED {value}")
     details = []
     if scope.get("status") == "Existing":
         details.append("completed-property sales only")
@@ -112,7 +117,8 @@ def render_record(name, row, today, filters):
     source = "Dubai Land Department sale records"
     lines += ["", "Scope: " + (", ".join(details) if details else "all matching recorded sale types") + ".",
               f"The newest matching record is **{lag} calendar day{'s' if lag != 1 else ''}** before the Dubai date ({today.isoformat()}).",
-              f"Source: {source}. The gap is measured from the record date. Ingestion time and current availability are unverified."]
+              f"Source: {source}. The gap is measured from the record date. Ingestion time and current availability are unverified.",
+              "This is a historical sale price. Confirm the unit’s current asking price separately."]
     evidence = {"place": name, "latest_sale_date": sold.isoformat(), "record_date_gap_days": lag,
                 "source": source, "filters": filters, "sale": dict(row)}
     return "\n".join(lines), evidence

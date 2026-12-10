@@ -313,6 +313,48 @@ def test_scoped_ordinal_comparison_keeps_ids_and_cohort_when_switching_to_leases
                               "date_from": "2026-04-01", "date_to": "2026-05-01"})]
     assert sorted(lookups) == ["Cove Point", "Harbour View"]
     assert "Lake Court" not in second["fast_answer"]
+    assert "| Project | Median annual rent | Registered contracts |" in second["fast_answer"]
+
+
+@pytest.mark.parametrize(("metric", "row", "lead"), [
+    ("median_annual_rent", {"median": 80_000, "count": 4, "latest": "2026-04-22"},
+     "The median registered rent at **Lake Court** was **AED 80,000 per year**."),
+    ("latest_lease_date", {"median": 80_000, "count": 4, "latest": "2026-04-22"},
+     "The latest registered lease for **Lake Court** started on **2026-04-22**."),
+    ("rental_contract_count", {"median": 80_000, "count": 1, "latest": "2026-04-22"},
+     "I found **1 registered rental contract** for **Lake Court** in this period."),
+    ("median_annual_rent", None,
+     "I found no matching registered rental contracts for **Lake Court** in this period"),
+])
+def test_single_project_rental_presentation_keeps_verified_scope(monkeypatch, metric, row, lead):
+    lookups = []
+
+    def leases(keys, **filters):
+        lookups.append((keys, filters))
+        return {"lease-key": row} if row is not None else {}
+
+    monkeypatch.setattr(propai_catalog, "project_lease_comparison", leases)
+    turn = asyncio.run(run._scoped_project_market_comparison(
+        "Show registered rents for two-bedroom apartments from 2026-04-01 to 2026-04-30",
+        ConversationMemory(None),
+        {"requested_action": "registered_rents", "subject": "named_project", "project": "Lake Court",
+         "requested_metric": metric, "home_type": "apartment", "beds": 2, "evidence_sources": ["leases"]},
+        verified_project={"name": "Lake Court", "id": "lake-id", "key": "lake-key", "verified_sale_key": "lease-key"},
+    ))
+    text = turn["fast_answer"]
+    assert text.startswith(lead)
+    assert "|" not in text and "compare" not in text
+    assert "**Unit type:** 2-bedroom (apartment)" in text
+    assert "**Period:** 2026-04-01 to 2026-04-30" in text
+    if row:
+        assert "AED 80,000 per year" in text
+        assert "Current asking rents may differ" in text
+    else:
+        assert "there is no median rent to report" in text
+        assert "**Registered contracts:** 0" in text and "AED 0" not in text
+    assert lookups == [(["lease-key"], {"bedrooms": 2, "property_type": "apartment",
+                                       "date_from": "2026-04-01", "date_to": "2026-05-01"})]
+    assert turn["structured_summary"]["projects"][0]["id"] == "lake-id"
 
 
 def test_comparison_resumes_after_invalid_project_positions(monkeypatch):

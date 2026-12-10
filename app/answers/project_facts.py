@@ -152,7 +152,7 @@ def unverified_price_reference(question: str, prior_question: str | None) -> str
     return None
 
 
-def project_choice(question: str, candidates: list[dict]) -> tuple[dict | None, str | None, list[str]]:
+def project_choice(question: str, candidates: list[dict], *, community: str | None = None) -> tuple[dict | None, str | None, list[str]]:
     """Use an explicitly named community to distinguish identical project names."""
     from app.retrieval.place_lock import norm_place
     from app.retrieval.propai_catalog import place_named
@@ -160,7 +160,7 @@ def project_choice(question: str, candidates: list[dict]) -> tuple[dict | None, 
     outside_name = question
     for name in {str(item["name"]) for item in candidates}:
         outside_name = re.sub(rf"(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])", " ", outside_name, flags=re.I)
-    area = place_named(outside_name)
+    area = (place_named(community) or community) if community else place_named(outside_name)
     if area and area.casefold() != "dubai":
         allowed = norm_place(area)
         within = [row for row in candidates if any(
@@ -250,30 +250,40 @@ def verified_project_overview(question: str, project: dict, sheet: dict) -> str 
     if subject not in accepted:
         return None
 
-    title = f"**{name}**" + (f" in **{community}**" if community else "")
+    title = f"**{name}** is a project" + (f" in **{community}**" if community else "")
     if developer := project.get("developer"):
         title += f" by **{developer}**"
     details = []
+    sale_details = []
     if handover := _handover_fact(project, sheet):
-        details.append(handover)
+        label, _, status = handover.partition(": ")
+        details.append(f"**{label}:** {status}")
     sales = sheet.get("sales") or {}
     if counts := _layout_bedrooms(sheet):
-        details.append(f"Recorded layouts: {_bedroom_labels(counts)}.")
+        details.append(f"**Recorded layouts:** {_bedroom_labels(counts)}.")
     else:
         recorded = [row["bedrooms"] for row in sales.get("by_bedrooms_12m") or []
                     if type(row.get("bedrooms")) is int]
         if recorded:
-            details.append(f"Recorded sales in the last 12 months included {_bedroom_labels(recorded)} units.")
+            sale_details.append(f"**Homes sold:** Recorded sales in the last 12 months included {_bedroom_labels(recorded)} units.")
     if amenities := _amenity_names(sheet):
-        details.append("Listed amenities: " + ", ".join(dict.fromkeys(amenities)) + ".")
+        details.append("**Listed amenities:** " + ", ".join(dict.fromkeys(amenities)) + ".")
     median = sales.get("median_12m")
     if type(median) is int and median > 0:
         latest = str(sales.get("latest") or "")[:10]
         date_note = f" (latest recorded sale {latest})" if re.fullmatch(r"\d{4}-\d{2}-\d{2}", latest) else ""
-        details.append(f"Median recorded sale over the last 12 months: **AED {median:,}**{date_note}.")
-    if not details and not (community or developer):
+        sale_details.append(f"**Median recorded sale over the last 12 months:** **AED {median:,}**{date_note}.")
+    if not (details or sale_details or community or developer):
         return None
-    return title + ("\n\n" + "\n".join(f"- {line}" for line in details) if details else ".")
+    sections = [title + "."]
+    if details and sale_details:
+        sections.append("**Project Overview**\n\n" + "\n".join(f"- {line}" for line in details))
+        sections.append("**Sales Performance**\n\n" + "\n".join(f"- {line}" for line in sale_details))
+    elif details or sale_details:
+        sections.append("\n".join(f"- {line}" for line in details + sale_details))
+    if type(median) is int and median > 0:
+        sections.append("The median is the middle recorded sale price. Use it as a guide when comparing current asking prices.")
+    return "\n\n".join(sections)
 
 
 def verified_fact_answer(question: str, project: dict, sheet: dict) -> str | None:

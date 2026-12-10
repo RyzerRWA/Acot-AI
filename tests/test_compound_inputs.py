@@ -87,6 +87,29 @@ def test_compound_fallback_preserves_calculation_inputs(monkeypatch):
     assert result['requested_action_coverage'][1]['status']=='rendered'
 
 
+def test_independent_market_actions_do_not_read_other_clauses_as_filters(monkeypatch):
+    import run
+
+    sale = "Show two recorded one-bedroom sales in Dubai Marina in March 2026"
+    rent = "Compare three-bedroom registered rents in Al Furjan in May 2026"
+    original = f"{sale}. {rent}."
+    calls = []
+
+    async def execute(question, components, decision, *, input_question=None):
+        calls.append((decision["requested_action"], input_question))
+        turn = run._fast_answer(question, "One recorded sale" if question == sale else "I couldn’t verify three-bedroom leases for May in Al Furjan.")
+        turn["action_status"] = "verified" if question == sale else "unverified"
+        return turn
+
+    monkeypatch.setattr(run, "_execute_plan_action", execute)
+    actions = [{"quote": sale, "requested_action": "sales_list", "route": "delegate"},
+               {"quote": rent, "requested_action": "registered_rents", "route": "registered_rents"}]
+    result = asyncio.run(run._execute_compound_plan(original, {"conversation_memory": None}, actions, original_question=original))
+    assert calls == [("sales_list", sale), ("registered_rents", rent)]
+    assert [row["status"] for row in result["requested_action_coverage"]] == ["verified", "unverified"]
+    assert "One recorded sale" in result["fast_answer"] and "three-bedroom leases for May" in result["fast_answer"]
+
+
 def test_compound_groups_supported_calculation_and_explanation(monkeypatch):
     import run
     original='A flat costs AED 1.25m and rents for 92,500 annually. Give gross yield and explain what a buyer still needs for net yield.'

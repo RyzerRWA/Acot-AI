@@ -314,7 +314,42 @@ def recommend_data_turn(question: str, conversation_memory=None, route: dict | N
     if turn is not None:
         projects = (turn.get("structured_summary") or {}).get("projects") or []
         _remember_recommend_state(conversation_memory, route, projects)
+        if kind == "filtered" and projects:
+            turn["recommendation_evidence"] = record_project_recommendation_evidence(projects, route)
     return turn
+
+
+def record_project_recommendation_evidence(projects, scope):
+    from app.retrieval.evidence_capture import record_evidence
+    from app.retrieval.propai_catalog import RECOMMENDATION_RENT_MONTHS
+
+    rows = []
+    for row in projects:
+        sale = row.get("recommendation_sale_evidence")
+        rent = row.get("median_rent_aed")
+        if not sale and not rent:
+            continue
+        evidence = {"project": row.get("name"), "project_key": row.get("location_key") or row.get("key") or row.get("id"),
+                    "community": row.get("community"), "catalogue_status": row.get("project_status") or row.get("status")}
+        if sale:
+            evidence["sales"] = {**sale, "median_aed": row.get("price"), "latest_recorded_sale": row.get("last_sold_on")}
+        if rent and row.get("rent_contracts"):
+            evidence["registered_leases"] = {
+                "median_annual_aed": rent, "count": row["rent_contracts"],
+                "window_months": RECOMMENDATION_RENT_MONTHS,
+                "bedrooms": sale.get("bedrooms") if sale else None, "gross_yield_pct": row.get("gross_yield_pct"),
+                "count_basis": "Qualifying registered lease rows in the recommendation estimate; not a distinct contract count",
+            }
+        rows.append(evidence)
+    if not rows:
+        return False
+    record_evidence("recommendation_project_cohorts", {
+        "scope": {key: scope[key] for key in (
+            "subject", "bedrooms", "property_type", "budget_aed", "ready_only", "search_budget_operator",
+        ) if scope.get(key) is not None},
+        "projects": rows,
+    })
+    return True
 
 
 def _open_best_turn(question: str, route: dict | None = None, conversation_memory=None) -> dict:
@@ -555,6 +590,7 @@ def _yield_areas_turn(question: str, route: dict | None = None, conversation_mem
         data = (turn.get("retrieval_result") or {}).get("structured_data") or {}
         data["community"] = communities
         data["communities"] = communities
+        turn["recommendation_evidence"] = True
     return turn
 
 
@@ -771,6 +807,18 @@ def _family_areas_turn(question: str, route: dict | None = None, conversation_me
             prefer_cheaper=prefer_cheaper,
             prefer_premium=prefer_premium,
         )
+        from app.retrieval.evidence_capture import record_evidence
+
+        record_evidence("recommendation_family_area_cohorts", {
+            "window_months": 12,
+            "existing_sales": "Recorded completed villa and apartment sales after sale quality filters",
+            "existing_villas": "Villa sales within those completed sales",
+            "median_family_sale": "Median recorded sale price for completed homes with three or more bedrooms",
+            "areas": [{key: area.get(key) for key in (
+                "area", "existing_sales", "existing_villas", "existing_villa_share", "existing_family_sales",
+                "villa_sales", "family_sales", "median_family_sale",
+            )} for area in areas[:5]],
+        })
     elif (route or {}).get("more"):
         answer = (
             "I already showed the main family communities from that ranking. "

@@ -324,12 +324,12 @@ def _conclusion(a: str, b: str, fa: dict, fb: dict) -> list[str]:
         wins[a if fa["rent_median"] < fb["rent_median"] else b].append("the lower typical rent")
     if fa["listings"] != fb["listings"]:
         wins[a if fa["listings"] > fb["listings"] else b].append("more registered rental contracts")
-    parts = [f"{name} has {' and '.join(items)}" for name, items in wins.items() if items]
+    parts = [f"**{name}** has {' and '.join(items)}" for name, items in wins.items() if items]
     if parts:
         lines.append(". ".join(parts) + ".")
     thin = [n for n, f in ((a, fa), (b, fb)) if f["projects"] < 3 and f["listings"] < 5]
     if thin:
-        lines.append(f"Few transactions are recorded in {' and '.join(thin)}.")
+        lines.append(f"The available figures for {' and '.join(thin)} cover few projects and rental contracts.")
     lines.append("The better choice depends on your budget, whether you want to buy off-plan or rent, "
                  "and your investment strategy. These are historical market figures.")
     return lines
@@ -339,12 +339,12 @@ def build_area_comparison(a: str, b: str) -> str:
     fa, fb = _facts(a), _facts(b)
     rows = list(zip(_cells(fa), _cells(fb)))
 
-    out = [f"{a} vs {b}", "", f"| Factor | {a} | {b} |", "| --- | --- | --- |"]
+    findings = _conclusion(a, b, fa, fb)
+    lead = findings.pop(0) if findings and findings[0].startswith("**") else f"Here is how **{a}** and **{b}** compare on the available figures."
+    out = [lead, "", f"| Factor | {a} | {b} |", "| --- | --- | --- |"]
     for (label, left), (_, right) in rows:
-        out.append(f"| {label} | {left} | {right} |")
-    out.append("")
-    out.append("Summary:")
-    out.extend(_conclusion(a, b, fa, fb))
-    out.append("")
-    out.append(f"Would you like to see the projects or rentals in {a} or {b}, or narrow by budget or bedrooms?")
+        cells = ["Unavailable" if value == "n/a" else f"**{value}**" if label in {"Starting prices", "Yearly rent"} else value
+                 for value in (left, right)]
+        out.append(f"| {label} | {cells[0]} | {cells[1]} |")
+    out.extend(["", *(f"- {finding}" for finding in findings)])
     return "\n".join(out)

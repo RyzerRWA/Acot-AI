@@ -30,6 +30,137 @@ def setup(monkeypatch, run):
     return propai_catalog
 
 
+def test_multi_area_purchase_keeps_exact_scopes_and_pages_by_project_identity(monkeypatch):
+    import run
+    from app.memory.conversation_memory import ConversationMemory
+
+    catalog = setup(monkeypatch, run)
+    monkeypatch.setattr(catalog, "exact_catalog_area", lambda name: (name, {"The Greens": "master", "Al Safa": "area"}[name]))
+    monkeypatch.setattr(catalog, "developers_in_question", lambda question: [])
+    memory = ConversationMemory(None)
+    memory.buyer_context = {"location": {"value": "The Greens or Al Safa"}}
+    rows = [
+        {"name": "Garden Court", "id": "green", "key": "GREEN", "location_key": "GREENS_GARDEN COURT",
+         "price": 990_000, "price_kind": "recent_sale", "bedroom_min": 1, "bedroom_max": 1},
+        {"name": "Garden Court", "id": "safa", "key": "SAFA", "location_key": "SAFA_GARDEN COURT",
+         "price": 1_100_000, "price_kind": "recent_sale", "bedroom_min": 1, "bedroom_max": 1},
+    ]
+    calls = []
+
+    def browse(filters, *, limit, sort, skip_names):
+        calls.append((filters, limit, sort, skip_names))
+        return [row for row in rows if row["location_key"] not in (skip_names or ())][:limit], len(rows), None
+
+    monkeypatch.setattr(catalog, "browse_projects_near_budget", browse)
+    search = decision("search", subject="unspecified", task_relation="new", beds=1, budget_aed=1_200_000,
+                      ready=True, home_type="apartment", record_limit=1,
+                      entities=[{"kind": "area", "name": name, "role": "target"} for name in ("The Greens", "Al Safa")],
+                      constraints=[{"field": "budget_aed", "operation": "lte", "value": "1200000"}])
+    components = {"conversation_memory": memory}
+    first = asyncio.run(run._execute_plan_action("Show apartments under AED 1.2 million", components, search))
+    more = asyncio.run(run._execute_plan_action("Show the next one", components,
+                                               decision("page_next", subject="shown_projects")))
+    assert [project["id"] for project in first["structured_summary"]["projects"]] == ["green"]
+    assert [project["id"] for project in more["structured_summary"]["projects"]] == ["safa"]
+    filters, limit, sort, skip = calls[0]
+    assert filters["catalog_area_targets"] == (("The Greens", "master"), ("Al Safa", "area"))
+    assert filters["bedrooms"] == 1 and filters["property_types"] == ["apartment"] and filters["ready_only"]
+    assert filters["max_price"] == 1_200_000 and filters["exclusive_max_price"] and filters["strict_budget"]
+    assert filters["verify_recommendation_scope"] and (limit, sort, skip) == (1, "cheapest", None)
+    assert calls[1] == (filters, 1, sort, [rows[0]["location_key"]])
+    assert run._execute_multi_area_budget_search("Search in The Greens only", memory, search,
+                                                 "Search in The Greens only") is None
+
+
+def test_purchase_edits_preserve_canonical_scope_and_restart_only_the_cursor(monkeypatch):
+    import run
+    from app.answers.buyer_context import update_active_purchase
+    from app.memory.conversation_memory import ConversationMemory
+
+    catalog = setup(monkeypatch, run)
+    monkeypatch.setattr(catalog, "developers_in_question", lambda question: [])
+    memory = ConversationMemory(None)
+    old = (("The Greens", "master"), ("Al Safa", "area"), ("Motor City", "master"))
+    memory.set_dialogue_state({
+        "action": "search", "place": "The Greens or Al Safa or Motor City", "catalog_areas": old,
+        "budget_aed": 1_200_000, "search_budget_operator": "lt", "strict_budget": True,
+        "ready_only": True, "beds": 1, "search_property_type": "apartment",
+        "search_developers": ["Example Group"], "exclude_names": ["Old project"], "offset": 3,
+    })
+    old_page = [{"name": "Old project", "key": "OLD", "location_key": "OLD"}]
+    memory.project_browse = {"scope": memory.get_dialogue_state(), "pages": [old_page]}
+    calls = []
+
+    def browse(filters, *, limit, sort, skip_names):
+        calls.append((filters, skip_names))
+        rows = [
+            {"name": name, "key": name.upper(), "id": name, "location_key": name.upper(),
+             "price": 800_000, "price_kind": "recent_sale"} for name in ("Court One", "Court Two")
+        ]
+        return [row for row in rows if row["location_key"] not in (skip_names or ())][:limit], 2, None
+
+    monkeypatch.setattr(catalog, "browse_projects_near_budget", browse)
+    update_active_purchase(memory, {}, {"budget_aed": {"value": 1_500_000}})
+    assert memory.get_dialogue_state()["catalog_areas"] == old
+    assert memory.project_browse["scope"]["budget_aed"] == 1_500_000
+    assert memory.project_browse["pages"] == [old_page]
+    assert memory.project_browse["cursor_start"] == 1
+
+    def ask(question, **kwargs):
+        action = kwargs.pop("action", "search")
+        return asyncio.run(run._execute_plan_action(question, {"conversation_memory": memory},
+                                                    decision(action, **kwargs)))
+
+    ask("Replace Al Safa with Mirdif.", task_relation="continue", record_limit=1, constraints=[
+        {"field": "area", "operation": "remove", "value": "Al Safa"},
+        {"field": "area", "operation": "add", "value": "Mirdif"},
+    ])
+    targets = (old[0], old[2], ("Mirdif", "area"))
+    assert calls[-1] == ({
+        "communities": ["The Greens", "Motor City", "Mirdif"], "catalog_area_targets": targets,
+        "verify_recommendation_scope": True, "bedrooms": 1, "developers": ["Example Group"],
+        "strict_developer": True, "property_types": ["apartment"], "verify_apartment_type": True,
+        "max_price": 1_500_000, "strict_budget": True, "exclusive_max_price": True, "ready_only": True,
+    }, None)
+    ask("Next page", action="page_next", subject="shown_projects")
+    assert calls[-1][1] == ["COURT ONE"]
+    assert memory.project_browse["pages"][0] == old_page
+    ask("Use two bedrooms and include off-plan too.", task_relation="continue", constraints=[
+        {"field": "bedrooms", "operation": "set", "value": "2"},
+        {"field": "ready", "operation": "clear", "value": None},
+    ])
+    assert calls[-1][0]["bedrooms"] == 2 and "ready_only" not in calls[-1][0]
+    assert calls[-1][0]["max_price"] == 1_500_000 and calls[-1][0]["catalog_area_targets"] == targets
+    assert calls[-1][1] is None
+    ask("Show projects in Al Safa.", task_relation="new", place="Al Safa")
+    assert calls[-1][0] == {"communities": ["Al Safa"], "catalog_place_level": "area"}
+
+
+def test_scoped_edit_with_the_same_matches_keeps_its_verified_scope(monkeypatch):
+    import run
+    from app.memory.conversation_memory import ConversationMemory
+
+    memory = ConversationMemory(None)
+    original = (("Motor City", "master"), ("Mirdif", "master"))
+    edited = (*original, ("Al Safa", "area"))
+    answer = "These projects match your filters. Their two-bedroom recorded prices are within the current cap."
+    memory.turns = [{"user_question": "Show the qualifying projects.", "answer": answer}]
+    memory.set_dialogue_state({"action": "search", "catalog_areas": original})
+    calls = []
+
+    async def prepare(*args, **kwargs):
+        calls.append(memory.get_dialogue_state()["catalog_areas"])
+        memory.set_dialogue_state({"action": "search", "catalog_areas": edited})
+        result = run._fast_answer(args[0], answer)
+        result["structured_summary"]["search_page"] = {"more": False}
+        return result
+
+    monkeypatch.setattr(run, "_prepare_chat_turn_once", prepare)
+    asyncio.run(run._prepare_chat_turn("Add Al Safa to the same search.", {"conversation_memory": memory}, "en"))
+    assert calls == [original]
+    assert memory.get_dialogue_state()["catalog_areas"] == edited
+
+
 def test_dependent_comparison_uses_exact_search_rows_and_keeps_its_cursor(monkeypatch):
     import run
     from app.memory.conversation_memory import ConversationMemory
@@ -55,8 +186,20 @@ def test_dependent_comparison_uses_exact_search_rows_and_keeps_its_cursor(monkey
         return run._fast_answer(question, "Here are three matching projects.", projects=rows, question_type="search")
 
     monkeypatch.setattr(run, "_execute_plan_action", browse)
+    from app.retrieval import propai_catalog
+
+    floor_calls = []
+    monkeypatch.setattr(propai_catalog, "exact_project_candidates", lambda name: [
+        {"name": name, "catalog_key": row["id"], "key": row["id"]} for row in rows if row["name"] == name
+    ])
+
+    def floor_area(**kwargs):
+        floor_calls.append(kwargs)
+        return {"value": 1200 if kwargs["project_key"] == "lake" else 1050, "count": 4}
+
+    monkeypatch.setattr(propai_catalog, "latest_sales", floor_area)
     search = dict(decision("search"), quote=q1)
-    for attribute, expected in (("price", "AED 990,000"), ("size", "can’t identify which project offers the most space")):
+    for attribute, expected in (("price", "AED 990,000"), ("size", "**Lake Court** had the largest median recorded floor area")):
         q2 = "Compare the second and third results on " + ("recorded price" if attribute == "price" else "floor area")
         comparison = dict(decision("project_comparison"), quote=q2, subject="shown_projects", depends_on=1,
                           attribute=attribute, result_positions=[2, 3], beds=2, home_type="apartment")
@@ -72,7 +215,10 @@ def test_dependent_comparison_uses_exact_search_rows_and_keeps_its_cursor(monkey
         if attribute == "price":
             assert "Garden View" in result["fast_answer"] and "Cove Court" not in result["fast_answer"]
         else:
-            assert result["requested_action_coverage"][-1]["status"] == "unverified"
+            assert result["requested_action_coverage"][-1]["status"] == "verified"
+    assert {call["project_key"] for call in floor_calls} == {"garden", "lake"}
+    assert all(call["bedrooms"] == 2 and call["max_price"] == 1_500_000 and call["exclusive_max_price"]
+               and call["sales_scope"] == {"status": "Existing"} for call in floor_calls)
     assert calls == [(q1, "search"), (q1, "search")]
 
 
