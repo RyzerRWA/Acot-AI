@@ -114,6 +114,8 @@ async def answer_companion(
         "(claim status and strength, which leads fit and why, the next step). Never mention price, handover, developer, "
         "size or any other project facts, not even to say they are missing: the market answer covers those.\n"
         "- Be concise: 2–5 short sentences. No markdown tables.\n"
+        "- CRM claimedProjects are projects the broker claimed; CRM agencyProjects are their agency's projects claimed by a colleague. "
+        "Treat both as projects the broker holds: they can share them with buyers and get their leads.\n"
         "- Nothing is sent to a buyer unless they press Send on a draft.\n"
         + focus_rules
         + "\n"
