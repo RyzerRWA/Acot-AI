@@ -582,13 +582,24 @@ def explain_sales_comparison(context):
         value = f"**{_sale_amount(price)}**" if price is not None else "typical price unavailable"
         details.append(f"- **{row['area']}:** {value}, {row['sales_count']:,} recorded sales.")
     prices = [Decimal(str(row["median_sale_price"])) for row in rows if row["median_sale_price"] is not None]
+    plain = []
     if len(prices) == len(rows) and max(prices) > min(prices):
         details.append(f"- The gap between the lowest and highest typical prices was **{_sale_amount(max(prices) - min(prices))}**.")
+        gap = float((max(prices) - min(prices)) / min(prices) * 100)
+        plain.append(f"Prices are within **{gap:.1f}%** of each other, so these communities cost about the same for this home type; "
+                     "the specific building, size and condition will make more difference than the community you pick."
+                     if gap < 5 else
+                     f"The most expensive community is **{gap:.0f}%** above the cheapest, a real difference for the same home type.")
+    counts = [row["sales_count"] for row in rows if row["sales_count"]]
+    if len(counts) == len(rows) and max(counts) >= 2 * min(counts):
+        plain.append(f"Activity differs more than price: the busiest community recorded about **{max(counts) / min(counts):.1f}×** "
+                     "as many sales as the quietest, so it gives you more comparable deals to check a seller's price against.")
     if len({row["sales_count"] for row in rows}) > 1:
         most = max(row["sales_count"] for row in rows)
         leaders = " and ".join(row["area"] for row in rows if row["sales_count"] == most)
         details.append(f"- **{leaders}** recorded the most sales. That gives you more past deals to compare when checking a seller’s asking price.")
-    return "\n".join([_sale_price_takeaway(rows), "", *details, "", f"Same filters: {scope_label(context['scope'])}.",
+    simple = ["", "**In simple terms:** " + " ".join(plain)] if plain else []
+    return "\n".join([_sale_price_takeaway(rows), *simple, "", *details, "", f"Same filters: {scope_label(context['scope'])}.",
                       "The typical price is the middle recorded sale price. Use it as a budget guide and check what sellers are asking today."])
 
 
