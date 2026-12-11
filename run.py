@@ -9914,8 +9914,14 @@ async def _execute_plan_action(question, components, decision, *, input_question
         turn["verified_calculation"] = True
         turn["action_status"] = "verified"
         return turn
+    turns = getattr(memory, "turns", None) or []
+    ranked_area = (turns[-1].get("dld_ranked_area") or {}) if turns else {}
+    if _uses_ranked_area_for_project_browse(decision, ranked_area, raw_request):
+        if linked := await asyncio.to_thread(
+            _ranked_area_project_list, question, ranked_area, limit=decision.get("record_limit") or 8,
+        ):
+            return linked
     if decision.get("requested_action") == "search":
-        turns = getattr(memory, "turns", None) or []
         cohort = (turns[-1].get("project_market_comparison") or {}) if turns else {}
         if (cohort and not any(decision.get(field) for field in ("developer", "project", "budget_aed", "actions", "secondary_actions"))
                 and not any(item.get("field") != "record_limit" and item.get("operation") != "keep"
@@ -11788,6 +11794,12 @@ async def _prepare_acot_turn_inner(
     source_question = coverage_context.get("input_question") or routing_question
     issues = plan_contract_issues(source_question, plan, _SEMANTIC_ACTIONS, _CONTEXT_ROUTES)
     if not issues and plan:
+        latest = getattr(conversation_memory, "turns", None) or ()
+        ranked_area = latest[-1].get("dld_ranked_area") if latest else None
+        browse = _ranked_area_browse_decision(plan, ranked_area, source_question)
+        if browse is not plan and _uses_ranked_area_for_project_browse(browse, ranked_area, source_question):
+            plan = browse
+            coverage_context["decision"] = plan
         if merged := coalesce_linked_recommendation(plan, requested_actions(source_question, plan)):
             plan = merged
             coverage_context["decision"] = plan
@@ -13205,6 +13217,173 @@ def _is_recommendation_plan(plan):
     )
 
 
+def _ranked_area_browse_decision(decision, ranked_area, question):
+    """An explicit project limit belongs to developments in a ranked-area follow-up."""
+    if (ranked_area and decision.get("requested_action") == "sales_list"
+            and decision.get("requested_metric") in (None, "recorded_sale_price")
+            and not _REQUESTED_SALE_ROWS.search(question) and not _parse_sale_limit(question)
+            and not re.search(r"\b(?:individual|recent|latest)\s+(?:sales|transactions|records)\b|\bprices?\b", question, re.I)
+            and (limit := _REQUESTED_PROJECT_ROWS.search(question))):
+        count = limit[1].casefold()
+        return {**decision, "requested_action": "search", "requested_metric": None,
+                "record_limit": max(1, min(int(count) if count.isdecimal() else _SALE_QUANTITIES[count], 15))}
+    return decision
+
+
+def _uses_ranked_area_for_project_browse(decision, ranked_area, question):
+    """Reuse the ranked area only for a project browse with no scope changes."""
+    from calendar import monthrange
+    from datetime import date, timedelta
+    from app.answers.buyer_context import property_type_value
+    from app.retrieval.propai_catalog import canonical_area_name
+
+    if (not ranked_area or decision.get("requested_action") != "search"
+            or decision.get("task_relation") not in {"continue", "switch", "review"}
+            or decision.get("subject") not in {None, "unspecified", "area", "shown_projects"}
+            or decision.get("result_mode") == "advance"
+            or any(decision.get(key) is not None for key in (
+                "project", "developer", "budget_aed", "ready", "months",
+                "requested_metric", "stat", "attribute", "sale_order",
+            ))
+            or any(decision.get(key) for key in (
+                "actions", "secondary_actions", "qualifiers", "requested_metrics", "result_positions", "result_page",
+                "areas_add", "areas_remove",
+            ))):
+        return False
+    spec = ranked_area.get("spec") or {}
+    prior = {item["field"]: str(item["value"]) for item in spec.get("filters") or () if item.get("op") == "eq"}
+    saved_type = property_type_value(prior.get("property_type"))
+    home = decision.get("home_type")
+    if home not in (None, "any") and (not saved_type or property_type_value(home) != saved_type):
+        return False
+    if decision.get("beds") is not None and str(decision["beds"]) != prior.get("bedrooms"):
+        return False
+    start, end = spec.get("date_from"), spec.get("date_to")
+    if start and end:
+        first, last = date.fromisoformat(start), date.fromisoformat(end) - timedelta(days=1)
+        prior["from_date"], prior["to_date"] = start, last.isoformat()
+        complete_month = (first.year == last.year and first.month == last.month
+                          and first.day == 1 and last.day == monthrange(last.year, last.month)[1])
+        complete_year = first.year == last.year and (first.month, first.day, last.month, last.day) == (1, 1, 12, 31)
+        copied_month = decision.get("month") or any(
+            edit.get("field") == "month" and edit.get("operation") == "set" for edit in decision.get("constraints") or ()
+        )
+        if complete_year or complete_month and copied_month:
+            prior["year"] = str(first.year)
+        if complete_month:
+            prior["month"] = str(first.month)
+    if any(decision.get(key) is not None and str(decision[key]) != prior.get(key) for key in ("month", "year")):
+        return False
+    area_targets = [decision.get("place")]
+    for entity in decision.get("entities") or ():
+        if entity.get("kind") in {"project", "developer"}:
+            return False
+        if entity.get("kind") == "property_type" and (
+                entity.get("role") == "exclude" or not saved_type or property_type_value(entity.get("name")) != saved_type):
+            return False
+        if entity.get("kind") == "area":
+            if entity.get("role") == "exclude":
+                return False
+            name = entity.get("name")
+            # A reference to the earlier result can be a description rather than
+            # a place name. Only an explicit reference can change its area.
+            if name and (entity.get("role") != "reference" or name.casefold() in question.casefold()):
+                area_targets.append(name)
+    for edit in decision.get("constraints") or ():
+        field, operation, value = edit.get("field"), edit.get("operation"), edit.get("value")
+        if operation == "keep" or field == "record_limit" and operation == "set":
+            continue
+        if operation != "set":
+            return False
+        if field == "area":
+            area_targets.append(value)
+        elif field == "property_type" and saved_type and property_type_value(value) == saved_type:
+            continue
+        elif field not in {"bedrooms", "month", "year", "from_date", "to_date"} or str(value) != prior.get(field):
+            return False
+    saved = canonical_area_name(ranked_area["place"]).casefold()
+    return all(canonical_area_name(target).casefold() == saved for target in area_targets if target)
+
+
+def _ranked_area_project_list(question, ranked_area, *, limit=8):
+    """Browse projects in the exact area and window of the previous sales ranking."""
+    from datetime import date, timedelta
+    from app.answers.turn_resolve import market_today
+    from app.retrieval import dld_query
+
+    place, previous = ranked_area["place"], ranked_area["spec"]
+    today = market_today()
+    start = previous.get("date_from") or (today - timedelta(days=365)).isoformat()
+    end = min(previous.get("date_to") or "9999", (today + timedelta(days=1)).isoformat())
+    spec = {**previous, "places": [], "group_by": ["project"], "limit": limit,
+            "date_from": start, "date_to": end,
+            "filters": [*(previous.get("filters") or []),
+                        {"field": previous["group_by"][0], "op": "eq", "value": place}]}
+    sql, params = dld_query.compile_spec(spec, today)
+    rows = dld_query.fetch(sql, params)
+    if not rows:
+        return None
+    rows = [{"project": row["project"], "sales": int(row["metric_1_count_none"])} for row in rows if row.get("project")]
+    if not rows:
+        return None
+    last = (date.fromisoformat(end) - timedelta(days=1)).isoformat()
+    answer = f"Here are the top projects by registered sales in **{place}** from {start} to {last}.\n\n"
+    answer += "| Project | Registered sales |\n| --- | ---: |\n" + "\n".join(
+        "| " + row["project"].replace("|", "\\|") + f" | {row['sales']:,} |" for row in rows
+    )
+    receipt = {"source": "dld_query", "data": {"spec": {**spec, "places": [place]}, "rows": rows}}
+    try:
+        cards = _dld_project_list_cards([receipt], answer, "search")
+    except Exception:
+        logging.getLogger("acot.validation").warning("Could not link ranked area projects to catalog cards", exc_info=True)
+        cards = []
+    record_evidence("ranked_area_project_list", {"place": place, "from": start, "through": last, "rows": rows})
+    turn = _fast_answer(question, answer, projects=cards, question_type="search")
+    turn["comparison_has_internal_evidence"] = True
+    return turn
+
+
+def _dld_project_list_cards(receipts, answer, action):
+    """Link a single-area DLD project list to exact catalog entries."""
+    from app.retrieval.place_lock import norm_place
+    from app.retrieval.propai_catalog import canonical_area_name, exact_project_candidates
+
+    if action not in {"search", "project_browse", "top_projects"}:
+        return []
+    result = next((item["data"] for item in reversed(receipts) if item.get("source") == "dld_query"), {})
+    spec = result.get("spec") or {}
+    places = spec.get("places") or []
+    if (spec.get("table") != "sales" or spec.get("mode") != "aggregate"
+            or spec.get("group_by") != ["project"] or len(places) != 1):
+        return []
+
+    place = norm_place(canonical_area_name(places[0]))
+    if not place or place in {"DUBAI", "ALL DUBAI", "UAE"}:
+        return []
+
+    def matches_area(label):
+        # Catalog labels can append an alternate area name in parentheses.
+        # Compare the complete label or its primary name, preserving phase numbers.
+        primary = re.sub(r"\s+\([^()]+\)\s*$", "", label)
+        return place in {norm_place(canonical_area_name(value)) for value in (label, primary)}
+
+    cards = {}
+    for row in result.get("rows") or []:
+        name = row.get("project")
+        if not name or not re.search(rf"(?<!\w){re.escape(name)}(?!\w)", answer, re.I):
+            continue
+        candidates = {
+            candidate["catalog_key"]: candidate
+            for candidate in exact_project_candidates(name)
+            if candidate.get("catalog_key")
+            and any(matches_area(candidate.get(field) or "") for field in ("master_project", "area"))
+        }
+        if len(candidates) == 1:
+            key, candidate = next(iter(candidates.items()))
+            cards.setdefault(key, _verified_project_card(candidate))
+    return list(cards.values())
+
+
 async def _dld_query_rescue(question, memory, working, language, status, answer, *, direct=False):
     """When the fixed handlers end in a dead end or a failed check on a records question, answer it with the
     general DLD query engine (app/retrieval/dld_query.py), checked by the same judge. None keeps the old result."""
@@ -13250,7 +13429,25 @@ async def _dld_query_rescue(question, memory, working, language, status, answer,
                                                   (review or {}).get("verdict"), (review or {}).get("reason", "")[:300], text[:300])
         return None
     logging.getLogger("acot.validation").info("dld_query_rescue was=%s now=%s", status.get("verdict"), review["verdict"])
-    return {**_fast_answer(question, text), **prepared}, text, {**status, "verdict": review["verdict"], "resolution": "dld_query"}
+    projects = []
+    if review["verdict"] == "PASS":
+        try:
+            projects = await asyncio.to_thread(_dld_project_list_cards, receipts, text, understood.get("requested_action"))
+        except Exception:
+            logging.getLogger("acot.validation").warning("Could not link DLD project results to catalog cards", exc_info=True)
+    turn = {**_fast_answer(question, text, projects=projects), **prepared}
+    evidence = next((item["data"] for item in reversed(receipts) if item.get("source") == "dld_query"), {})
+    spec = evidence.get("spec") or {}
+    rows = evidence.get("rows") or []
+    group = spec.get("group_by")
+    if (understood.get("requested_action") == "area_rank" and spec.get("table") == "sales"
+            and spec.get("mode") == "aggregate" and group in (["community"], ["dld_area"])
+            and spec.get("metrics") == [{"fn": "count", "field": "none"}]
+            and spec.get("order_dir") == "desc" and spec.get("order_by") == "metric_1"
+            and len(rows) == 1 and (place := rows[0].get(group[0]))
+            and place.casefold() in text.casefold()):
+        turn["retrieval_result"]["_dld_ranked_area"] = {"place": place, "spec": spec}
+    return turn, text, {**status, "verdict": review["verdict"], "resolution": "dld_query"}
 
 
 async def _public_search_turn(question, memory, working, language, status, answer):

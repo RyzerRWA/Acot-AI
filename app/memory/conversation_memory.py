@@ -1841,6 +1841,8 @@ Rules:
                 turn["sales_search_scope"] = sales_scope
             if sale_projects := retrieval_result.get("_displayed_sale_projects"):
                 turn["displayed_sale_projects"] = sale_projects
+            if ranked_area := retrieval_result.get("_dld_ranked_area"):
+                turn["dld_ranked_area"] = ranked_area
             if comparison := retrieval_result.get("_project_market_comparison"):
                 turn["project_market_comparison"] = comparison
             verified_group = retrieval_result.get("_verified_project_group")

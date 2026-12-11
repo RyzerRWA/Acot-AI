@@ -266,6 +266,12 @@ async def resolve_contextual_turn(question, memory, llm_generate, *, review=None
         }
     if attempted := {i: turn["intent_attempt"] for i, turn in enumerate(recent, 1) if turn.get("intent_attempt")}:
         context["prior_attempts"] = attempted
+    if recent and (ranked_area := recent[-1].get("dld_ranked_area")):
+        scope = ranked_area["spec"]
+        context["latest_ranked_sales_area"] = {
+            "place": ranked_area["place"], "from_date": scope.get("date_from"),
+            "to_date_exclusive": scope.get("date_to"), "filters": scope.get("filters") or [],
+        }
     if shown := [{k: p[k] for k in ("id", "key", "name") if p.get(k)} for p in _shown_projects(memory)[:8]]:
         context["shown_projects"] = shown
     if recent and recent[-1].get("displayed_sale_projects"):
@@ -396,6 +402,9 @@ previous execution action. Use calendar_date for today's date, data_freshness fo
 transaction or ingestion date, and chart for a visualization of the requested evidence.
 For an actual latest recorded sale (a transaction record, not merely its date), use
 data_freshness with requested_metric=latest_sale_record. Include its requested place and filters.
+When latest_ranked_sales_area is available, a follow-up asking to see or identify developments in that result
+asks for projects. Use requested_action=search, route=project_browse, and retain the area's sales cohort.
+A limit on projects counts developments. Use sales_list when the buyer asks for individual transactions.
 Use sales_list when the buyer asks to see recent or latest transactions in the plural. Use latest_sale_record
 for a request for one latest record. The word latest alone does not reduce a plural list to one transaction.
 Set ready=true only when completed-property status is explicitly requested; a completed
