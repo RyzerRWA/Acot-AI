@@ -1,6 +1,7 @@
 """Fast turns for predict and recommend (no LLM). Search/agent path stays unchanged."""
 from __future__ import annotations
 
+import logging
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
@@ -700,16 +701,36 @@ def _family_areas_turn(question: str, route: dict | None = None, conversation_me
     asked = family_area_focus(question)
     focus = merge_family_area_focus(question, route)
     budget = (route or {}).get("budget_aed")
-    prefer_cheaper = bool((route or {}).get("prefer_cheaper"))
+    prefer_cheaper = bool(
+        (route or {}).get("prefer_cheaper")
+        or re.search(
+            r"\b(?:affordable|cheaper|low[- ]cost|budget[- ]friendly|lowest[- ]priced|cheapest)\b",
+            question or "",
+            re.I,
+        )
+    )
     prefer_premium = bool((route or {}).get("prefer_premium")) and not prefer_cheaper
     # Skip prior cards only for "show more" — focus refinements must reshuffle.
     skip = _shown_labels(conversation_memory) if (route or {}).get("more") else set()
     refined = bool(
         asked.get("avoid_towers") or asked.get("kids") or asked.get("want_villas")
     )
+    logger = logging.getLogger("acot.validation")
+    if logger.isEnabledFor(logging.INFO):
+        state = (
+            conversation_memory.get_dialogue_state()
+            if hasattr(conversation_memory, "get_dialogue_state") else {}
+        )
+        logger.info("FAMILY_SCOPE_DEBUG %s", {
+            "prefer_cheaper": prefer_cheaper,
+            "budget": budget,
+            "focus": focus,
+            "route_exclusions": {key: value for key, value in (route or {}).items() if "exclu" in key.lower()},
+            "state_exclusions": {key: value for key, value in state.items() if "exclu" in key.lower()},
+        })
     areas = []
     try:
-        pool = 20 if (budget or prefer_cheaper or prefer_premium or skip or refined) else 5
+        pool = None if budget or prefer_cheaper or prefer_premium or skip or refined else 5
         areas = fetch_family_areas(pool, focus=focus)
         if skip:
             areas = [
@@ -726,8 +747,10 @@ def _family_areas_turn(question: str, route: dict | None = None, conversation_me
                 reverse=prefer_premium,
             )
             rest = [row for row in areas if row not in priced]
-            areas = (priced + rest)[:5]
-        else:
+            areas = priced + rest
+            if not budget:
+                areas = areas[:5]
+        elif not budget:
             areas = areas[:5]
     except Exception:
         areas = []
@@ -789,6 +812,14 @@ def _family_areas_turn(question: str, route: dict | None = None, conversation_me
                     name = futures[future]
                     try:
                         card = future.result()
+                        if card:
+                            expected = str(name).strip().casefold()
+                            actual = {
+                                str(card.get(key) or "").strip().casefold()
+                                for key in ("community", "area")
+                            }
+                            if expected not in actual:
+                                card = None
                     except Exception:
                         card = None
                     if card:
@@ -1200,7 +1231,7 @@ def _explain_filtered_request(
     elif label:
         parts.append(f"You asked for a {label}{where}")
     ptype = route.get("property_type")
-    kind = f"{ptype}s" if ptype else None
+    kind = f"{ptype}s" if ptype and str(ptype).strip().casefold() != "any" else None
     if kind and not label:
         parts.append(f"You asked for {kind}{where}")
     if budget and label:
@@ -1467,6 +1498,65 @@ def _filtered_turn(question: str, route: dict, conversation_memory=None) -> dict
         intro = lead[0].upper() + lead[1:] + "," if lead[:3] in {"in ", "at "} else "For " + lead + ","
     else:
         intro = "From the matching projects,"
+    opening = None
+    if (
+        filters.get("verify_recommendation_scope")
+        and not over_budget
+        and not relaxed
+        and not route.get("more")
+        and not route.get("household")
+        and not months
+    ):
+        count = len((ranked.get("ranked") or [])[:3])
+        if count:
+            count_label = {1: "one", 2: "two", 3: "three"}.get(count, str(count))
+            description = []
+            if filters.get("ready_only"):
+                description.append("completed")
+            beds = filters.get("bedrooms")
+            if beds is not None:
+                description.append("studio" if beds == 0 else f"{beds}-bedroom")
+            property_type = filters.get("property_type")
+            description.append({
+                "apartment": "apartment projects",
+                "villa": "villa projects",
+                "townhouse": "townhouse projects",
+            }.get(property_type, "projects"))
+            label = " ".join(description)
+            where = f" in {place}" if place else ""
+            budget = filters.get("max_price")
+            budget_text = ""
+            if budget:
+                operator = "below" if filters.get("exclusive_max_price") else "at or below"
+                budget_text = f" {operator} AED {budget:,}"
+            project_label = f"one {label.removesuffix('s')}" if count == 1 else f"{count_label} {label}"
+            here = "here is" if count == 1 else "here are"
+            if route.get("presentation_purpose") == "investment":
+                opening = (
+                    f"For investment{where}, I would shortlist "
+                    f"{project_label}{budget_text} based on recorded market activity."
+                )
+            elif (goal_for_route(route) or route.get("goal")) == "family":
+                opening = f"For families considering {place}, " if place else "For families, "
+                opening += (
+                    f"{here} {project_label} worth exploring based on the available bedroom options, "
+                    "completion details and recorded prices"
+                )
+                if budget_text:
+                    opening += f", with recorded median sale prices{budget_text}"
+                opening += "."
+            elif filters.get("ready_only"):
+                opening = (
+                    f"{here.capitalize()} {project_label}{where} worth reviewing"
+                    + (f", with recorded median sale prices{budget_text}" if budget_text else "")
+                    + "."
+                )
+            else:
+                opening = (
+                    f"Based on recent recorded sales, {here} {project_label}{where} worth considering"
+                    + (f", with recorded median sale prices{budget_text}" if budget_text else "")
+                    + "."
+                )
     answer = format_ranked_picks(
         ranked,
         intro=intro,
@@ -1476,6 +1566,7 @@ def _filtered_turn(question: str, route: dict, conversation_memory=None) -> dict
         beds=route.get("bedrooms"),
         budget_aed=route.get("budget_aed"),
         goal=goal_for_route(route) or route.get("goal"),
+        opening=opening,
     )
     if over_budget and relaxed:
         # Nothing matched the budget: say that first, not after a page of picks.

@@ -608,8 +608,12 @@ The area_sales and project_browse actions handle simple follow-ups on an active 
   For the lowest or highest matching transaction itself, use sales_stat with stat=cheapest or highest and
   requested_metric=recorded_sale_price. The executor will return the dated record for that extremum.
 - project_browse: explicitly leave a sales task to browse the general project catalog, or start a new independent simple
-  project browse. A request to find a fixed number of projects satisfying explicit filters is a search, even when
-  it specifies a recorded-price basis. Choose recommend only when asking for judgment, suitability, or a ranked recommendation.
+  project browse. A neutral request to find, show or list matching projects is a search, even when
+  it specifies a recorded-price basis. An explicit request for project recommendations is recommend,
+  even when a fixed count, location, bedrooms, budget or readiness is specified.
+  Choose recommend when the buyer requests judgment, suitability or recommended choices.
+  Filters constrain the selection; they do not determine the requested operation.
+  Do not infer a recommendation solely from the presence of filters.
   A fresh browse drops old bedroom, budget and readiness filters.
   Use scope=fresh for action changes or independent requests, continue for a refinement. Set place to the new area only
   if the user named it this turn. Use null for the same area. Set beds=0 for studio. Never invent an area.

@@ -1152,6 +1152,9 @@ def _detect_response_type(
     listings = structured_summary.get("listings") or []
     brokers = structured_summary.get("brokers") or []
 
+    if structured_summary.get("show_project_cards") and projects:
+        return "project_list"
+
     if structured_summary.get("comparison"):
         return "comparison"
 

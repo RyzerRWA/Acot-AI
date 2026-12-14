@@ -378,9 +378,12 @@ def test_family_areas_format_uses_sales_not_lifestyle():
     assert "Arabian Ranches" in text
     assert "96" in text
     assert "3,400,000" in text
-    assert "park" not in text.lower()
-    assert "school" not in text.lower()
-    assert "past sales" in text.lower()
+    shortlist, guidance = text.split("\n\nRecorded sales help compare", 1)
+    assert "park" not in shortlist.lower()
+    assert "school" not in shortlist.lower()
+    assert "typical purchase prices" in guidance
+    assert "parks, amenities and commute times require separate verification" in guidance
+    assert "**Next step:** Compare these communities against your family's budget" in guidance
     assert "**Trade-off:** Dubai Hills Estate had a lower typical price" in text
 
 
@@ -1212,6 +1215,48 @@ def test_family_budget_too_low_explains_typical_prices():
     assert "cards below" not in text.lower()
 
 
+def test_family_areas_apply_budget_and_price_order_to_full_eligible_pool(monkeypatch, caplog):
+    rows = [
+        {
+            "area": f"Community {index:02}",
+            "existing_sales": 200,
+            "existing_villas": 80 - index,
+            "median_family_sale": 3_000_000 if index < 20 else 1_800_000 - (index - 20) * 100_000,
+        }
+        for index in range(24)
+    ]
+    rows.append({"area": "Ineligible Area", "existing_villas": 1, "median_family_sale": 900_000})
+    assert len(rank_family_areas(rows)) == 5
+    assert len(rank_family_areas(rows, limit=20)) == 20
+    assert len(rank_family_areas(rows, limit=None)) == 24
+
+    def fetch(limit=5, focus=None):
+        assert limit is None
+        return rank_family_areas(rows, focus=focus, limit=limit)
+
+    monkeypatch.setattr(intent_turns, "fetch_family_areas", fetch)
+    monkeypatch.setattr(intent_turns, "_verified_recommendation_pool", lambda *args, **kwargs: [])
+    caplog.set_level("INFO", logger="acot.validation")
+
+    class Memory:
+        def get_dialogue_state(self):
+            return {"exclude_names": ["Community 20"]}
+
+    for cheaper, expected in ((False, [20, 21, 22, 23]), (True, [23, 22, 21, 20])):
+        turn = intent_turns._family_areas_turn(
+            "Show me communities within AED 2 million.",
+            {"budget_aed": 2_000_000, "prefer_cheaper": cheaper, "exclude_names": ["Other project"]},
+            Memory(),
+        )
+        shown = [row["name"] for row in turn["structured_summary"]["community"]]
+        assert shown == [f"Community {index:02}" for index in expected]
+
+    debug = [record.args for record in caplog.records if record.msg == "FAMILY_SCOPE_DEBUG %s"][-1]
+    assert debug["prefer_cheaper"] is True
+    assert debug["route_exclusions"] == {"exclude_names": ["Other project"]}
+    assert debug["state_exclusions"] == {"exclude_names": ["Community 20"]}
+
+
 def test_show_more_skips_projects_already_on_screen(monkeypatch):
     prior = "I want a 3-bedroom in JVC for a family of 4 to buy around AED 1.8M."
     memory = _Memory(prior, ["Hanover Square", "Diamond Views 1"])
@@ -1265,7 +1310,10 @@ def test_recommend_family_areas_turn(monkeypatch):
     assert "couldn't find" not in turn["fast_answer"].lower()
     assert "does not tag" not in turn["fast_answer"].lower()
     assert "Arabian Ranches" in turn["fast_answer"]
-    assert "park" not in turn["fast_answer"].lower()
+    shortlist, guidance = turn["fast_answer"].split("\n\nRecorded sales help compare", 1)
+    assert "park" not in shortlist.lower()
+    assert "parks, amenities and commute times require separate verification" in guidance
+    assert "**Next step:** Compare these communities" in guidance
     assert turn["structured_summary"]["projects"][0]["name"] == "Ranches Villa"
 
 

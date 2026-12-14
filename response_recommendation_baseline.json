@@ -1,0 +1,819 @@
+{
+  "question": "Recommend three completed 2-bedroom projects in JVC under AED 1.5 million and explain why each is suitable.",
+  "conversation": {
+    "state": {
+      "action": null,
+      "pending_action": null,
+      "goal": null,
+      "kind": null,
+      "place": null,
+      "catalog_place_level": null,
+      "catalog_areas": [],
+      "beds": null,
+      "preferred_beds": null,
+      "search_preferences": {},
+      "search_budget_operator": null,
+      "search_property_type": null,
+      "search_developers": [],
+      "sale_order": null,
+      "budget_aed": null,
+      "strict_budget": false,
+      "inventory": null,
+      "availability": null,
+      "affordability": null,
+      "cohort": null,
+      "month": null,
+      "year": null,
+      "ready_only": false,
+      "handover_years": null,
+      "offplan_only": false,
+      "prefer_cheaper": false,
+      "exclude_names": [],
+      "offset": 0,
+      "limit": null,
+      "last_result": null,
+      "sales_scope": null,
+      "sales_window": null,
+      "sale_property_type": null,
+      "sale_project_key": null,
+      "displayed_sales": null,
+      "analysis_context": null,
+      "source_question": null,
+      "focus": null
+    },
+    "buyer_brief": null,
+    "recent_turns": []
+  },
+  "router": {
+    "route": "delegate",
+    "areas_add": [],
+    "areas_remove": [],
+    "qualifiers": [],
+    "operands": [],
+    "information_source": "market",
+    "requested_action": "recommend",
+    "secondary_actions": [],
+    "requested_metrics": [],
+    "result_positions": [],
+    "evidence_sources": [
+      "catalog"
+    ],
+    "entities": [
+      {
+        "kind": "area",
+        "name": "JVC",
+        "role": "target"
+      },
+      {
+        "kind": "property_type",
+        "name": "apartment",
+        "role": "target"
+      }
+    ],
+    "constraints": [
+      {
+        "field": "area",
+        "value": "JVC",
+        "operation": "set"
+      },
+      {
+        "field": "property_type",
+        "value": "apartment",
+        "operation": "set"
+      },
+      {
+        "field": "bedrooms",
+        "value": "2",
+        "operation": "set"
+      },
+      {
+        "field": "budget_aed",
+        "value": "1500000",
+        "operation": "lt"
+      },
+      {
+        "field": "ready",
+        "value": "true",
+        "operation": "set"
+      }
+    ],
+    "task_relation": "new",
+    "recall_fields": [],
+    "recall_evidence": [],
+    "deliverables": [],
+    "scope": "fresh",
+    "budget_op": null,
+    "school": null,
+    "home_type": "apartment",
+    "definition": null,
+    "metric": null,
+    "share_kind": null,
+    "calculation": null,
+    "purpose": null,
+    "result_mode": "start",
+    "subject": "unspecified",
+    "sale_order": null,
+    "replace_areas": null,
+    "ready": true,
+    "metro_walk": null,
+    "history": null,
+    "verify": null,
+    "budget_only": null,
+    "single_relaxation": null,
+    "comparison": null,
+    "include_typical": null,
+    "place": "JVC",
+    "clarify_ask": null,
+    "timing": null,
+    "numerator_basis": null,
+    "denominator_basis": null,
+    "recall_anchor": null,
+    "requested_metric": null,
+    "canonical_question": null,
+    "project": null,
+    "stat": null,
+    "stat_evidence": null,
+    "order_evidence": null,
+    "developer": null,
+    "kind": "shortlist",
+    "goal": "suitability",
+    "attribute": null,
+    "standalone_question": "Recommend three completed 2-bedroom projects in JVC under AED 1.5 million and explain why each is suitable.",
+    "beds": 2,
+    "budget_aed": 1500000,
+    "numerator": null,
+    "denominator": null,
+    "record_limit": 3
+  },
+  "handler": "search",
+  "evidence": {
+    "displayed_and_structured": {
+      "community": [],
+      "projects": [
+        {
+          "id": "P080873214513",
+          "name": "Sydney Tower",
+          "developer_name": null,
+          "community": "Jumeirah Village Circle (JVC)",
+          "sub_community": "Al Barsha South Fourth",
+          "city": "Dubai",
+          "price": 1254000,
+          "price_kind": "recent_sale",
+          "bedroom_min": 2,
+          "bedroom_max": 2,
+          "status": "Secondary Ready",
+          "project_status": "Secondary Ready",
+          "handover_time": null,
+          "description": null,
+          "photos": [
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_dae733e898/00.webp",
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_dae733e898/01.jpg",
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_dae733e898/02.webp",
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_dae733e898/03.webp",
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_dae733e898/04.webp",
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_dae733e898/05.webp",
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_dae733e898/06.webp",
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_dae733e898/07.webp"
+          ],
+          "source": "propai",
+          "size_min": null,
+          "size_max": null,
+          "property_types": null,
+          "brochure_url": null,
+          "location_key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_SYDNEY TOWER",
+          "sale_evidence_scoped": true,
+          "recommendation_sale_evidence": {
+            "statistic": "median",
+            "window_months": 12,
+            "count": 9,
+            "bedrooms": 2
+          },
+          "sales_count": 9,
+          "last_sale": "2026-08-25",
+          "last_sold_on": "2026-08-25",
+          "gross_yield_pct": 8.0,
+          "median_rent_aed": 100000,
+          "rent_contracts": 37,
+          "key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_SYDNEY TOWER"
+        },
+        {
+          "id": "P432504914702",
+          "name": "Marwa Heights",
+          "developer_name": "NEW WORLD DEVELOPMENTS L.L.C",
+          "community": "Jumeirah Village Circle (JVC)",
+          "sub_community": "Al Barsha South Fourth",
+          "city": "Dubai",
+          "price": 1250000,
+          "price_kind": "recent_sale",
+          "bedroom_min": 2,
+          "bedroom_max": 2,
+          "status": "Secondary Ready",
+          "project_status": "Secondary Ready",
+          "handover_time": "2023-07-12 00:00:00",
+          "description": "   مبني تجاري سكني   (2B+G+3P+9+Roof) with retail @ GF",
+          "photos": [
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_c98a1fce79/00.jpg",
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_c98a1fce79/01.jpg",
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_c98a1fce79/02.jpg"
+          ],
+          "source": "propai",
+          "size_min": null,
+          "size_max": null,
+          "property_types": null,
+          "brochure_url": null,
+          "location_key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_MARWA HEIGHTS",
+          "sale_evidence_scoped": true,
+          "recommendation_sale_evidence": {
+            "statistic": "median",
+            "window_months": 12,
+            "count": 3,
+            "bedrooms": 2
+          },
+          "sales_count": 3,
+          "last_sale": "2026-11-09",
+          "last_sold_on": "2026-11-09",
+          "gross_yield_pct": 8.2,
+          "median_rent_aed": 102500,
+          "rent_contracts": 26,
+          "key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_MARWA HEIGHTS"
+        },
+        {
+          "id": "P658433749529",
+          "name": "Dezire Residences",
+          "developer_name": "BLUECHIP REAL ESTATE DEVELOPMENT L.L.C",
+          "community": "Jumeirah Village Circle (JVC)",
+          "sub_community": "Al Barsha South Fourth",
+          "city": "Dubai",
+          "price": 1245000,
+          "price_kind": "recent_sale",
+          "bedroom_min": 2,
+          "bedroom_max": 2,
+          "status": "Secondary Ready",
+          "project_status": "Secondary Ready",
+          "handover_time": "2020-02-06 00:00:00",
+          "description": "RESIDENTIAL/COMMERCIAL BUILDING G+4P+10+RETAIL @ GROUND FLOOR  WITH EXTERNAL AND INTERNAL FINISHES ",
+          "photos": [
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_7254a82e3e/00.jpg",
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_7254a82e3e/01.jpg",
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_7254a82e3e/02.jpg"
+          ],
+          "source": "propai",
+          "size_min": null,
+          "size_max": null,
+          "property_types": null,
+          "brochure_url": null,
+          "location_key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_DEZIRE RESIDENCES",
+          "sale_evidence_scoped": true,
+          "recommendation_sale_evidence": {
+            "statistic": "median",
+            "window_months": 12,
+            "count": 5,
+            "bedrooms": 2
+          },
+          "sales_count": 5,
+          "last_sale": "2026-09-08",
+          "last_sold_on": "2026-09-08",
+          "gross_yield_pct": 7.1,
+          "median_rent_aed": 89000,
+          "rent_contracts": 12,
+          "key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_DEZIRE RESIDENCES"
+        }
+      ],
+      "sub_communities": [],
+      "listings": [],
+      "brokers": [],
+      "filter_no_match": false,
+      "filter_evidence_projects": [],
+      "project_total": 3
+    },
+    "database": {
+      "community": [],
+      "projects": [
+        {
+          "id": "P080873214513",
+          "name": "Sydney Tower",
+          "developer_name": null,
+          "community": "Jumeirah Village Circle (JVC)",
+          "sub_community": "Al Barsha South Fourth",
+          "city": "Dubai",
+          "price": 1254000,
+          "price_kind": "recent_sale",
+          "bedroom_min": 2,
+          "bedroom_max": 2,
+          "status": "Secondary Ready",
+          "project_status": "Secondary Ready",
+          "handover_time": null,
+          "description": null,
+          "photos": [
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_dae733e898/00.webp",
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_dae733e898/01.jpg",
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_dae733e898/02.webp",
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_dae733e898/03.webp",
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_dae733e898/04.webp",
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_dae733e898/05.webp",
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_dae733e898/06.webp",
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_dae733e898/07.webp"
+          ],
+          "source": "propai",
+          "size_min": null,
+          "size_max": null,
+          "property_types": null,
+          "brochure_url": null,
+          "location_key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_SYDNEY TOWER",
+          "sale_evidence_scoped": true,
+          "recommendation_sale_evidence": {
+            "statistic": "median",
+            "window_months": 12,
+            "count": 9,
+            "bedrooms": 2
+          },
+          "sales_count": 9,
+          "last_sale": "2026-08-25",
+          "last_sold_on": "2026-08-25",
+          "gross_yield_pct": 8.0,
+          "median_rent_aed": 100000,
+          "rent_contracts": 37,
+          "key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_SYDNEY TOWER"
+        },
+        {
+          "id": "P432504914702",
+          "name": "Marwa Heights",
+          "developer_name": "NEW WORLD DEVELOPMENTS L.L.C",
+          "community": "Jumeirah Village Circle (JVC)",
+          "sub_community": "Al Barsha South Fourth",
+          "city": "Dubai",
+          "price": 1250000,
+          "price_kind": "recent_sale",
+          "bedroom_min": 2,
+          "bedroom_max": 2,
+          "status": "Secondary Ready",
+          "project_status": "Secondary Ready",
+          "handover_time": "2023-07-12 00:00:00",
+          "description": "   مبني تجاري سكني   (2B+G+3P+9+Roof) with retail @ GF",
+          "photos": [
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_c98a1fce79/00.jpg",
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_c98a1fce79/01.jpg",
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_c98a1fce79/02.jpg"
+          ],
+          "source": "propai",
+          "size_min": null,
+          "size_max": null,
+          "property_types": null,
+          "brochure_url": null,
+          "location_key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_MARWA HEIGHTS",
+          "sale_evidence_scoped": true,
+          "recommendation_sale_evidence": {
+            "statistic": "median",
+            "window_months": 12,
+            "count": 3,
+            "bedrooms": 2
+          },
+          "sales_count": 3,
+          "last_sale": "2026-11-09",
+          "last_sold_on": "2026-11-09",
+          "gross_yield_pct": 8.2,
+          "median_rent_aed": 102500,
+          "rent_contracts": 26,
+          "key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_MARWA HEIGHTS"
+        },
+        {
+          "id": "P658433749529",
+          "name": "Dezire Residences",
+          "developer_name": "BLUECHIP REAL ESTATE DEVELOPMENT L.L.C",
+          "community": "Jumeirah Village Circle (JVC)",
+          "sub_community": "Al Barsha South Fourth",
+          "city": "Dubai",
+          "price": 1245000,
+          "price_kind": "recent_sale",
+          "bedroom_min": 2,
+          "bedroom_max": 2,
+          "status": "Secondary Ready",
+          "project_status": "Secondary Ready",
+          "handover_time": "2020-02-06 00:00:00",
+          "description": "RESIDENTIAL/COMMERCIAL BUILDING G+4P+10+RETAIL @ GROUND FLOOR  WITH EXTERNAL AND INTERNAL FINISHES ",
+          "photos": [
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_7254a82e3e/00.jpg",
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_7254a82e3e/01.jpg",
+            "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/projects/p_7254a82e3e/02.jpg"
+          ],
+          "source": "propai",
+          "size_min": null,
+          "size_max": null,
+          "property_types": null,
+          "brochure_url": null,
+          "location_key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_DEZIRE RESIDENCES",
+          "sale_evidence_scoped": true,
+          "recommendation_sale_evidence": {
+            "statistic": "median",
+            "window_months": 12,
+            "count": 5,
+            "bedrooms": 2
+          },
+          "sales_count": 5,
+          "last_sale": "2026-09-08",
+          "last_sold_on": "2026-09-08",
+          "gross_yield_pct": 7.1,
+          "median_rent_aed": 89000,
+          "rent_contracts": 12,
+          "key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_DEZIRE RESIDENCES"
+        }
+      ],
+      "sub_communities": []
+    },
+    "documents": [],
+    "verified_handler_evidence": {
+      "retrieval_receipts": [
+        {
+          "source": "recommendation_project_cohorts",
+          "data": {
+            "scope": {
+              "subject": "JVC",
+              "bedrooms": 2,
+              "property_type": "apartment",
+              "budget_aed": 1500000,
+              "ready_only": true,
+              "search_budget_operator": "lt"
+            },
+            "projects": [
+              {
+                "project": "Sydney Tower",
+                "project_key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_SYDNEY TOWER",
+                "community": "Jumeirah Village Circle (JVC)",
+                "catalogue_status": "Secondary Ready",
+                "sales": {
+                  "statistic": "median",
+                  "window_months": 12,
+                  "count": 9,
+                  "bedrooms": 2,
+                  "median_aed": 1254000,
+                  "latest_recorded_sale": "2026-08-25"
+                },
+                "registered_leases": {
+                  "median_annual_aed": 100000,
+                  "count": 37,
+                  "window_months": 24,
+                  "bedrooms": 2,
+                  "gross_yield_pct": 8.0,
+                  "count_basis": "Qualifying registered lease rows in the recommendation estimate; not a distinct contract count"
+                }
+              },
+              {
+                "project": "Marwa Heights",
+                "project_key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_MARWA HEIGHTS",
+                "community": "Jumeirah Village Circle (JVC)",
+                "catalogue_status": "Secondary Ready",
+                "sales": {
+                  "statistic": "median",
+                  "window_months": 12,
+                  "count": 3,
+                  "bedrooms": 2,
+                  "median_aed": 1250000,
+                  "latest_recorded_sale": "2026-11-09"
+                },
+                "registered_leases": {
+                  "median_annual_aed": 102500,
+                  "count": 26,
+                  "window_months": 24,
+                  "bedrooms": 2,
+                  "gross_yield_pct": 8.2,
+                  "count_basis": "Qualifying registered lease rows in the recommendation estimate; not a distinct contract count"
+                }
+              },
+              {
+                "project": "Dezire Residences",
+                "project_key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_DEZIRE RESIDENCES",
+                "community": "Jumeirah Village Circle (JVC)",
+                "catalogue_status": "Secondary Ready",
+                "sales": {
+                  "statistic": "median",
+                  "window_months": 12,
+                  "count": 5,
+                  "bedrooms": 2,
+                  "median_aed": 1245000,
+                  "latest_recorded_sale": "2026-09-08"
+                },
+                "registered_leases": {
+                  "median_annual_aed": 89000,
+                  "count": 12,
+                  "window_months": 24,
+                  "bedrooms": 2,
+                  "gross_yield_pct": 7.1,
+                  "count_basis": "Qualifying registered lease rows in the recommendation estimate; not a distinct contract count"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "source": "propai_area_stats",
+          "data": {
+            "rows_returned": 1,
+            "sample": [
+              {
+                "a": "AL BARSHA SOUTH FOURTH",
+                "cover_object": "projects/p_ae0ea40bf2/00.jpg"
+              }
+            ],
+            "where": "upper(area) = any(%s) and cover_object is not null"
+          }
+        },
+        {
+          "source": "propai_project_images, propai_projects",
+          "data": {
+            "rows_returned": 0,
+            "sample": [],
+            "sorted_by": "upper(p.name",
+            "where": "upper(p.name) = any(%s)"
+          }
+        },
+        {
+          "source": "propai_project_images",
+          "data": {
+            "rows_returned": 136,
+            "sample": [
+              {
+                "object_name": "projects/p_8e48c8fdf9/00.jpg",
+                "project_key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_ACES CHATEAU"
+              },
+              {
+                "object_name": "projects/p_4cf57ad480/00.jpg",
+                "project_key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BINGHATTI CREST"
+              },
+              {
+                "object_name": "projects/p_4cf57ad480/01.jpg",
+                "project_key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BINGHATTI CREST"
+              },
+              {
+                "object_name": "projects/p_4cf57ad480/02.jpg",
+                "project_key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BINGHATTI CREST"
+              },
+              {
+                "object_name": "projects/p_7745ca8b58/00.jpg",
+                "project_key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BINGHATTI GATE"
+              },
+              {
+                "object_name": "projects/p_7745ca8b58/01.jpg",
+                "project_key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BINGHATTI GATE"
+              },
+              {
+                "object_name": "projects/p_7745ca8b58/02.jpg",
+                "project_key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BINGHATTI GATE"
+              },
+              {
+                "object_name": "projects/p_61c807d27b/00.jpg",
+                "project_key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BINGHATTI GEMS"
+              },
+              {
+                "object_name": "projects/p_61c807d27b/01.jpg",
+                "project_key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BINGHATTI GEMS"
+              },
+              {
+                "object_name": "projects/p_61c807d27b/02.jpg",
+                "project_key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BINGHATTI GEMS"
+              },
+              {
+                "object_name": "projects/p_3753fa8d56/00.jpg",
+                "project_key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BINGHATTI JASMINE"
+              },
+              {
+                "object_name": "projects/p_3753fa8d56/01.jpg",
+                "project_key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BINGHATTI JASMINE"
+              }
+            ],
+            "sorted_by": "project_key, position",
+            "where": "project_key = any(%s)"
+          }
+        },
+        {
+          "source": "propai_places",
+          "data": {
+            "rows_returned": 1,
+            "sample": [
+              {
+                "area": "AL BARSHA SOUTH FOURTH",
+                "label": "JUMEIRAH VILLAGE CIRCLE",
+                "master": "JUMEIRAH VILLAGE CIRCLE"
+              }
+            ],
+            "where": "level in ('area', 'master') and area is not null and ((label ILIKE ANY(%s::text[]) or area ILIKE ANY(%s::text[]) or master ILIKE ANY(%s::text[])) and not (upper(coalesce(label, '')) ~ ANY(%s::text[]) or upper(coalesce(area, '')) ~ ANY(%s::text[]) or upper(coalesce(master, '')) ~ ANY(%s::text[]))"
+          }
+        },
+        {
+          "source": "propai_rents",
+          "data": {
+            "rows_returned": 69,
+            "sample": [
+              {
+                "k": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_AL WALEED RESIDENCE",
+                "n": 17,
+                "rent": 110000
+              },
+              {
+                "k": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_ALCOVE",
+                "n": 3,
+                "rent": 93000
+              },
+              {
+                "k": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_AURA BY GROVY",
+                "n": 43,
+                "rent": 117000
+              },
+              {
+                "k": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BEVERLY RESIDENCE",
+                "n": 1,
+                "rent": 140000
+              },
+              {
+                "k": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BINGHATTI CORNER",
+                "n": 106,
+                "rent": 110000
+              },
+              {
+                "k": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BINGHATTI CRESCENT",
+                "n": 37,
+                "rent": 110000
+              },
+              {
+                "k": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BINGHATTI CREST",
+                "n": 28,
+                "rent": 95000
+              },
+              {
+                "k": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BINGHATTI EMERALD",
+                "n": 38,
+                "rent": 110000
+              },
+              {
+                "k": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BINGHATTI GATE",
+                "n": 33,
+                "rent": 87000
+              },
+              {
+                "k": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BINGHATTI GEMS",
+                "n": 33,
+                "rent": 85000
+              },
+              {
+                "k": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BINGHATTI HEIGHTS",
+                "n": 46,
+                "rent": 110000
+              },
+              {
+                "k": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BINGHATTI HOUSE",
+                "n": 43,
+                "rent": 120000
+              }
+            ],
+            "query_filters": [
+              2
+            ],
+            "sorted_by": "annual_amount",
+            "date_window": [
+              "current_date - interval '24 months'"
+            ],
+            "where": "location_key_project = any(%s) and deleted_at is null and annual_amount > 0 and coalesce(outlier_flag, '') <> '1' and contract_start_date between current_date - interval '24 months' and current_date and bedrooms = %s"
+          }
+        },
+        {
+          "source": "propai_sales",
+          "data": {
+            "rows_returned": 71,
+            "sample": [
+              {
+                "name": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_ACES CHATEAU",
+                "price": 1100000,
+                "sales": 1,
+                "last_sale": "2026-06-01",
+                "bedroom_max": 2,
+                "bedroom_min": 2
+              },
+              {
+                "name": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_AL WALEED RESIDENCE",
+                "price": 1275000,
+                "sales": 1,
+                "last_sale": "2026-08-14",
+                "bedroom_max": 2,
+                "bedroom_min": 2
+              },
+              {
+                "name": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_ALCOVE",
+                "price": 1400000,
+                "sales": 2,
+                "last_sale": "2026-08-05",
+                "bedroom_max": 2,
+                "bedroom_min": 2
+              },
+              {
+                "name": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_AURA BY GROVY",
+                "price": 1490000,
+                "sales": 6,
+                "last_sale": "2026-10-22",
+                "bedroom_max": 2,
+                "bedroom_min": 2
+              },
+              {
+                "name": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BEVERLY RESIDENCE",
+                "price": 1320000,
+                "sales": 1,
+                "last_sale": "2026-04-22",
+                "bedroom_max": 2,
+                "bedroom_min": 2
+              },
+              {
+                "name": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BINGHATTI CORNER",
+                "price": 1487500,
+                "sales": 14,
+                "last_sale": "2026-11-09",
+                "bedroom_max": 2,
+                "bedroom_min": 2
+              },
+              {
+                "name": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BINGHATTI CRESCENT",
+                "price": 1407500,
+                "sales": 4,
+                "last_sale": "2026-08-26",
+                "bedroom_max": 2,
+                "bedroom_min": 2
+              },
+              {
+                "name": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BINGHATTI CREST",
+                "price": 1240000,
+                "sales": 3,
+                "last_sale": "2026-10-29",
+                "bedroom_max": 2,
+                "bedroom_min": 2
+              },
+              {
+                "name": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BINGHATTI EMERALD",
+                "price": 1350000,
+                "sales": 5,
+                "last_sale": "2026-06-18",
+                "bedroom_max": 2,
+                "bedroom_min": 2
+              },
+              {
+                "name": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BINGHATTI GATE",
+                "price": 1030000,
+                "sales": 5,
+                "last_sale": "2026-10-23",
+                "bedroom_max": 2,
+                "bedroom_min": 2
+              },
+              {
+                "name": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BINGHATTI GEMS",
+                "price": 1125000,
+                "sales": 1,
+                "last_sale": "2026-02-02",
+                "bedroom_max": 2,
+                "bedroom_min": 2
+              },
+              {
+                "name": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_BINGHATTI HEIGHTS",
+                "price": 1330000,
+                "sales": 3,
+                "last_sale": "2026-10-30",
+                "bedroom_max": 2,
+                "bedroom_min": 2
+              }
+            ],
+            "query_filters": [
+              2
+            ],
+            "sorted_by": "sale_price",
+            "date_window": [
+              "current_date - interval '12 months'"
+            ],
+            "where": "bedrooms between 0 and 10) as bedroom_min, max(bedrooms) filter (where bedrooms between 0 and 10) as bedroom_max, max(instance_date) as last_sale from propai_sales where deleted_at is null and coalesce(outlier_flag, '') <> 'True' and sale_price >= 100000 and instance_date <= (now() at time zone 'Asia/Dubai')::date and (property_type = 'Land' or price_per_sqft is null or price_per_sqft >= 150) and not (coalesce(bedrooms, 0) >= 1 and coalesce(procedure_area_sqft, 9999) < 250) and instance_date >= current_date - interval '12 months' and upper(location_key_project) = any(%s) and (property_sub_type_en = 'Flat') and development_status = 'Existing' and bedrooms = %s"
+          }
+        },
+        {
+          "source": "propai_project_images, propai_projects, propai_sales",
+          "data": {
+            "rows_returned": 71,
+            "sample": [
+              {
+                "key": "AL BARSHA SOUTH FOURTH_JUMEIRAH VILLAGE CIRCLE_REGENT COURT",
+                "area": "Al Barsha South Fourth",
+                "name": "Regent Court",
+                "end_date": "2018-02-28T00:00:00",
+                "developer": "KOREK REAL ESTATE DEVELOPERS"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "bounded_sections": [
+      "verified_handler_evidence"
+    ],
+    "retrieved_passages": "",
+    "lookup_error": false
+  },
+  "deterministic": {
+    "requirements": [],
+    "conflicts": []
+  },
+  "candidate": "**Acot Recommend:** Sydney Tower\n\n**Why it made the shortlist:**\n- **Recorded sales:** Higher recorded sales activity (9 sales) than Marwa Heights (3 sales).\n\n**Trade-offs:**\n- **Price:** Marwa Heights: Lower price (AED 1,250,000 vs AED 1,254,000).\n- **Latest sale:** Marwa Heights: More recent recorded sale (09 Nov 2026 vs 25 Aug 2026).\n\nAlso worth reviewing: Marwa Heights, Dezire Residences.\n\n**Budget fit:** The recorded median for the matching 2-bedroom sales was **AED 1,254,000**, within your **AED 1,500,000** purchase budget.\n\n**Your shortlist**\n\nYou asked for a 2-bedroom in JVC. The options below are recorded 2-bedroom sales in JVC within your budget of AED 1,500,000\n\nShowing 3 ranked options.\n\n1. **Sydney Tower** — Jumeirah Village Circle (JVC) · median recent sale **AED 1,254,000** · 9 sales in the last 12 months · latest recorded sale Aug 2026 · typical registered rent **AED 100,000/year** (37 lease records in the last 24 months).\n2. **Marwa Heights** — Jumeirah Village Circle (JVC) · median recent sale **AED 1,250,000** · 3 sales in the last 12 months · latest recorded sale Nov 2026 · typical registered rent **AED 102,500/year** (26 lease records in the last 24 months).\n3. **Dezire Residences** — Jumeirah Village Circle (JVC) · median recent sale **AED 1,245,000** · 5 sales in the last 12 months · latest recorded sale Sep 2026 · typical registered rent **AED 89,000/year** (12 lease records in the last 24 months).\n\n**For gross rental yield:** Marwa Heights at **8.2%** (highest among the estimates shown). This estimate is before costs and vacancy.\n\n**Before deciding:** Confirm the current asking price and availability of the specific unit.",
+  "language": "en",
+  "one_sentence_requested": false
+}

@@ -13063,16 +13063,31 @@ async def _prepare_chat_turn_once(question, components, language, *, repair_deci
     return prepared
 
 
+
 async def _render_chat_answer(prepared):
+
+    # Temporary response debugging
+    print("\n========== RESPONSE DEBUG ==========")
+    print("Question Type:", prepared.get("question_type"))
+    print("Use Fast:", prepared.get("use_fast"))
+    print("Context Length:", len(prepared.get("context") or ""))
+
     if prepared["use_fast"]:
+        print("Response Mode: PYTHON FORMATTER")
         answer = prepared["fast_answer"]
     else:
+        print("Response Mode: LLM GENERATION")
+
         answer = await prepared["rag_chain"].generate_answer(
             question=prepared["standalone_question"],
             context=prepared["context"],
             question_type=prepared["question_type"]
         )
+
+    print("====================================\n")
+
     return answer if (answer or "").strip() else _NO_ANSWER
+
 
 
 def _with_requirement_coverage(prepared, answer):
@@ -13142,6 +13157,13 @@ async def _judged_candidate(question, working, language, *, streaming=False, rep
         prepared = (await _prepare_chat_turn(question, working, language, repair_decision=repair_plan)
                     if repair_plan is not None else await _prepare_chat_turn(question, working, language))
         prepared = _ensure_prepared_turn(prepared)
+        logging.getLogger("acot.validation").info(
+            "RESPONSE_DEBUG type=%s kind=%s mode=%s context_chars=%s",
+            prepared.get("question_type"),
+            prepared.get("advice_kind"),
+            "FAST_PREPARED_ANSWER" if prepared.get("use_fast") else "LLM_GENERATION",
+            len(prepared.get("context") or ""),
+        )
         if streaming and not prepared["use_fast"]:
             parts = [part async for part in prepared["rag_chain"].stream_answer(
                 question=prepared["standalone_question"],
