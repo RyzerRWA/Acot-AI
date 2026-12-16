@@ -25,7 +25,7 @@ flowchart LR
     Chat -->|Catalog, records and vectors| DB
     Chat -->|Planning and grounded answers| OpenAI[Configured OpenAI model]
     Video -->|Project facts and photos| DB
-    Video -->|Optional narration and motion| Media[Google Cloud TTS and Luma]
+    Video -->|Optional narration and motion| Media[Google Cloud TTS and Grok via Runway]
     Video --> MP4[Rendered MP4]
     MP4 --> Nest
 ```
@@ -59,7 +59,7 @@ Recorded sale medians and registered rents describe historical evidence. Current
 1. An agent opens a lead chat and selects **Generate video**. NestJS checks lead access and calls the video service for the editable project prompt.
 2. The agent uses the suggestions or enters project or community names manually, then chooses the narration settings.
 3. The video service resolves the selected projects in the catalog and assembles facts and photos. A named project can be rendered on its own. A comparison needs at least two qualifying projects. Ambiguous names and incomplete data are reported to the agent.
-4. The service builds template narration, optionally creates Google Cloud TTS audio, and renders the MP4 with Pillow and FFmpeg. Luma motion is optional when configured. Agent Reels use the 1080 × 1920 layout with a closing agent card when the job includes agent details.
+4. The service builds template narration, optionally creates Google Cloud TTS audio, and renders the MP4 with Pillow and FFmpeg. Grok Imagine Video 1.5 Lite via Runway can animate selected photos into five-second 720p clips. Missing credentials, disabled motion or a failed generation leave the photos on the local FFmpeg motion path. Agent Reels use the 1080 × 1920 layout with a closing agent card when the job includes agent details.
 5. NestJS exposes job status, preview/download and send-to-chat actions. The agent can preview the video before sharing it with the buyer.
 
 Video jobs move through `queued`, `rendering`, `ready` or `failed`. The Python job registry is in memory and the renderer writes files to `VIDEO_OUTPUT_DIR` when set. Keep job routing and file storage in mind when restarting or scaling the video service.
@@ -92,7 +92,7 @@ Set values in the appropriate local env file or process environment. The variabl
 | Python AI `.env` | `MARKET_REFRESH_ENABLED=false` | Disables the scheduled market refresh for a local test. |
 | Python video process | `VIDEO_OUTPUT_DIR`, `VIDEO_WIDTH`, `VIDEO_HEIGHT` | Output storage and default render dimensions. Agent Reels use the portrait dimensions described above. |
 | Python video process | `GOOGLE_CLOUD_API_KEY` or `GOOGLE_APPLICATION_CREDENTIALS` | Optional narration credentials. |
-| Python video process | `LUMA_AGENTS_API_KEY`, `VIDEO_LUMA_ENABLED` | Optional image-to-video motion. |
+| Python video process | `RUNWAYML_API_SECRET`, `VIDEO_GROK_ENABLED`, `VIDEO_GROK_MAX_SHOTS` | Optional paid motion. Set the Runway developer key in the Python service's local `.env` and restart the video process. Set `VIDEO_GROK_ENABLED=false` to disable it. The default limit is two new clips for a cinematic video without amenity photos and three otherwise. Cached clips are reused. |
 | NestJS `.env` | `DATABASE_URL`, `PORT=4000` | Application data and gateway port. |
 | NestJS `.env` | `AI_API_URL=http://127.0.0.1:8080`, `VIDEO_API_URL=http://127.0.0.1:8090` | Local Python services. Set the URLs explicitly to test locally. |
 | NestJS and Python video | `VIDEO_INTERNAL_KEY` | Shared value when internal video API authentication is enabled. |
