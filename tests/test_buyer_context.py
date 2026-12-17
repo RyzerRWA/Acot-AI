@@ -8,6 +8,38 @@ def edit(field, value, quote, operation='set'):
     return dict(field=field, value=str(value), quote=quote, operation=operation)
 
 
+def test_localized_buyer_quotes_keep_original_text_and_exact_value():
+    from app.answers.chat_language import _numbers
+
+    for amount, cap, bedrooms, beds, home, kind in [
+        ('१२ लाख दिरहम', 1200000, 'एक बेडरूम', 1, 'फ्लैट', 'apartment'),
+        ('1.25 करोड़', 12500000, 'चार बेडरूम', 4, 'विला', 'villa'),
+        ('AED 25 lakh', 2500000, 'do BHK', 2, 'townhouse', 'townhouse'),
+        ('AED 9 lakhs', 900000, 'स्टूडियो', 0, 'अपार्टमेंट', 'apartment'),
+    ]:
+        question = f'{amount} तक {bedrooms} {home}'
+        state, error = apply_updates({}, question, [
+            edit('budget_aed', cap, amount), edit('bedrooms', beds, bedrooms),
+            edit('property_type', kind, home)])
+        assert error is None
+        assert state['budget_aed'] == {'value': cap, 'quote': amount}
+        assert state['bedrooms']['value'] == beds
+        assert state['property_type']['value'] == kind
+        if beds:
+            assert _numbers(question) == _numbers(f'AED {cap} {beds} bedrooms')
+
+
+def test_invalid_localized_buyer_quotes_cannot_certify_wrong_filters():
+    for field, quote, value in [
+        ('budget_aed', '12 लाख दिरहम', 12), ('budget_aed', '१२ लाख रुपये', 1200000),
+        ('budget_aed', '12 lakh or 15 lakh', 1200000), ('bedrooms', 'दो या तीन बेडरूम', 2),
+        ('bedrooms', 'तीन बेडरूम', 1), ('property_type', 'फ्लैट नहीं', 'apartment'),
+        ('property_type', 'विला या फ्लैट', 'villa'),
+    ]:
+        state, error = apply_updates({}, quote, [edit(field, value, quote)])
+        assert error and not state
+
+
 def initial():
     q='For our family, need four bedrooms. Budget AED 2.4m including fees. School in Area S; work in Area W; keys within 45 days.'
     updates=[edit('purpose','family','For our family'), edit('bedrooms',4,'four bedrooms'),

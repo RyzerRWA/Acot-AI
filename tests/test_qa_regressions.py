@@ -53,7 +53,8 @@ def test_vacancy_does_not_return_historical_sale_cards(monkeypatch):
     assert not result["structured_summary"]["projects"]
 
 
-def test_live_availability_edits_keep_location_and_budget(monkeypatch):
+@pytest.mark.parametrize("chat_judge", [None, "VALID_LIMITATION"], indirect=True)
+def test_live_availability_edits_keep_location_and_budget(monkeypatch, chat_judge):
     memory = ConversationMemory(None)
     memory.set_dialogue_state({"action": "search", "place": "Arjan", "beds": 2, "budget_aed": 1_350_000})
     components = dict.fromkeys(("hybrid_retriever", "context_builder", "investment_analyzer", "rag_chain"))
@@ -65,6 +66,9 @@ def test_live_availability_edits_keep_location_and_budget(monkeypatch):
             "Actually make that a one-bedroom, same area and all-in budget. Can you confirm a vacant unit I can view Friday?",
             components,
         )
+        state = memory.get_dialogue_state()
+        assert state["action"] == "availability" and state["beds"] == 1
+        assert state["availability"]["all_in"] and not state["availability"]["occupied_ok"]
         second = await run.ask_acot(
             "We can now accept an occupied unit if the tenancy and move-out date are documented. Retain the other constraints.",
             components,
@@ -77,6 +81,11 @@ def test_live_availability_edits_keep_location_and_budget(monkeypatch):
     for result in (first, second):
         assert "Arjan" in result["answer"] and "AED 1,350,000 all-in" in result["answer"]
         assert not result["data"]["projects"]
+    state = memory.get_dialogue_state()
+    assert state["place"] == "Arjan" and state["budget_aed"] == 1_350_000 and state["beds"] == 1
+    assert state["availability"]["all_in"] and state["availability"]["occupied_ok"]
+    if chat_judge is not None:
+        assert chat_judge == [first["answer"], second["answer"]]
 
 
 def test_closing_cash_keeps_fees_when_deposit_changes_twice():
@@ -95,6 +104,7 @@ def test_closing_cash_keeps_fees_when_deposit_changes_twice():
     assert "AED 873,600" in result and "AED 120,000 more" in result
 
 
+@pytest.mark.parametrize("chat_judge", [None, "PASS"], indirect=True)
 @pytest.mark.parametrize(("question", "expected"), [
     ("An agent says I'll lose the unit unless I transfer a booking payment today. What missing evidence would make you walk away?", "payment beneficiary"),
     ("An agent cites an unnamed government report claiming 97% occupancy in JVC. Can you substantiate the rate?", "publication date"),
@@ -102,7 +112,7 @@ def test_closing_cash_keeps_fees_when_deposit_changes_twice():
     ("I have AED 1.25m for a rental investment or up to AED 2.3m for our primary home. What facts should I assess for both decisions before speaking to an agent?", "Primary home (AED 2.3m)"),
     ("I can buy in cash, but my minimum is 6.5% net income yield. Which exact documents should I check before an agent conversation?", "service-charge statement"),
 ])
-def test_evidence_questions_do_not_return_generic_agent_cards(question, expected, monkeypatch):
+def test_evidence_questions_do_not_return_generic_agent_cards(question, expected, monkeypatch, chat_judge):
     components = dict.fromkeys(("hybrid_retriever", "context_builder", "investment_analyzer", "rag_chain"))
     components["conversation_memory"] = ConversationMemory(None)
     monkeypatch.setattr(run, "_route_market_turn", lambda *args: pytest.fail("Evidence question fell through to agent lookup"))
@@ -110,6 +120,8 @@ def test_evidence_questions_do_not_return_generic_agent_cards(question, expected
     result = asyncio.run(run.ask_acot(question, components))
     assert expected in result["answer"]
     assert not result["data"].get("brokers")
+    if chat_judge is not None:
+        assert chat_judge == [result["answer"]]
 
 
 def test_chart_intent_requires_a_visualization_request():
@@ -117,7 +129,8 @@ def test_chart_intent_requires_a_visualization_request():
     assert run._CHART_ASK.search("Could you plot the latest sale prices?")
 
 
-def test_catalog_request_can_cancel_an_active_sales_task(monkeypatch):
+@pytest.mark.parametrize("chat_judge", [None, "VALID_LIMITATION"], indirect=True)
+def test_catalog_request_can_cancel_an_active_sales_task(monkeypatch, chat_judge):
     from app.retrieval import propai_catalog
 
     memory = ConversationMemory(None)
@@ -130,7 +143,10 @@ def test_catalog_request_can_cancel_an_active_sales_task(monkeypatch):
     result = asyncio.run(run.ask_acot("Now find projects in Motor City. I'm done looking at recent sales.", components))
     assert "Motor City" in result["answer"] and "Dubai Hills Estate" not in result["answer"]
     assert memory.get_dialogue_state()["action"] == "search"
+    assert memory.get_dialogue_state()["place"] == "Motor City"
     assert memory.get_dialogue_state()["beds"] is None
+    if chat_judge is not None:
+        assert chat_judge == [result["answer"]]
 
 
 def test_lookup_failure_is_different_from_no_signed_rents(monkeypatch):

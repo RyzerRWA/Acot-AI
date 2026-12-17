@@ -322,6 +322,7 @@ def test_ranked_recommendation_explains_only_verified_bedroom_budget_fit():
     answer = format_ranked_picks(ranking, **options)
     assert answer.startswith("**Acot Recommend:** Studio A")
     assert "matching studio sales was **AED 750,000**" in answer
+    assert "at **Studio A**, within your budget of **AED 800,000**" in answer
     assert "typical registered rent **AED 45,000/year** (52 lease records in the last 24 months)" in answer
     assert "vacancy" in answer and "net returns" in answer
     assert ranking["winner"]["row"]["price"] == 750_000
@@ -650,6 +651,7 @@ def test_filtered_in_budget_sales_keep_budget_explanation(monkeypatch):
         assert f"{budget:,}" in answer, question
         assert place in answer, question
         assert len(cards) == 3, question
+        assert f"at **{cards[0]['name']}**, within your budget of **AED {budget:,}**" in answer, question
         for row in cards:
             assert float(row["price"]) <= budget, question
             assert row["name"] in answer, question

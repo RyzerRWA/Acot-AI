@@ -936,7 +936,8 @@ def browse_projects_near_budget(
         filters, limit=limit, sort=sort, skip_names=skip_names
     )
     asked_max = filters.get("max_price")
-    if (rows or asked_max is None or filters.get("strict_developer") or filters.get("strict_budget")
+    # A nonempty result set with no remaining page is not a budget miss.
+    if (rows or total or asked_max is None or filters.get("strict_developer") or filters.get("strict_budget")
             or (filters.get("exclusive_max_price") and not filters.get("allow_related_results"))):
         return rows, total, None
     loose = {
@@ -1109,8 +1110,6 @@ def agent_projects(
     else:
         # most_recent_sale / cheapest / etc. re-ranked after sale facts attach.
         ranked = "name"
-    # Cap candidates before sale stats; ranking still uses the same pool size as before.
-    fetch_limit = 200
     query_params = [*params, name] if name else list(params)
     # A price filter (min / max) is decided in SQL from each project's recent median sale price, so it looks at every
     # project. Without this the 200 candidates were the first 200 by name and everything after "Ag..." was never seen.
@@ -1121,6 +1120,7 @@ def agent_projects(
         median = "percentile_cont(0.5) within group (order by sale_price)"
         band_where = [
             CLEAN_SALE, "coalesce(project_name_prop_ai, '') <> ''",
+            "nullif(btrim(location_key_project), '') is not null",
             f"instance_date >= current_date - interval '{int(RECENT_SALE_MONTHS)} months'",
             *sale_filters,
         ]
@@ -1134,14 +1134,13 @@ def agent_projects(
         if hi is not None:
             having.append(f"{median} {'<' if exclusive_max else '<='} %s")
             band_params.append(hi)
-        by_location = verify_scope or strict_developer or bool(sale_filters)
-        sale_key = "location_key_project" if by_location else "project_name_prop_ai"
-        project_key = "location_key" if by_location else "name"
+        # Project names can repeat across communities. Use the same identity for
+        # the eligibility join, count and displayed sale facts.
         band_having = f"having {' and '.join(having)}" if having else ""
         band_join = (
-            f"join (select upper({sale_key}) as band_key, {median} as band_price from propai_sales "
+            f"join (select upper(location_key_project) as band_key, {median} as band_price from propai_sales "
             f"where {' and '.join(band_where)} group by 1 {band_having}) band "
-            f"on band.band_key = upper(propai_projects.{project_key})"
+            "on band.band_key = upper(propai_projects.location_key)"
         )
         band_select = ", band_price"
         if sort == "priciest":
@@ -1149,9 +1148,14 @@ def agent_projects(
         elif sort == "cheapest":
             ranked = "band_price asc nulls last, name"
     distinct_project = "upper(location_key)" if area_targets else "upper(name)"
-    # A scoped browse must be able to page past the legacy candidate cap.
-    # Keep the existing ranking and use a stable tie-breaker for same-name projects.
-    limit_sql = "" if area_targets else "limit %s"
+    # Python eligibility checks must see the entire candidate set. For a plain
+    # catalog browse, keep the bounded fetch but make room for prior pages.
+    filter_after_fetch = bool(communities or area_targets or verify_scope or filters.get("ready_only")
+                              or filters.get("bedrooms") is not None or lo is not None or hi is not None)
+    fetch_limit = None if filter_after_fetch else max(200, limit + len(skip_names or ()))
+    limit_sql = "" if fetch_limit is None else "limit %s"
+    if fetch_limit is not None:
+        query_params.append(fetch_limit)
     if area_targets:
         ranked += ", location_key"
     rows = fetch(
@@ -1173,25 +1177,10 @@ def agent_projects(
         order by {ranked}
         {limit_sql}
         """,
-        tuple([*band_params, *query_params] + ([] if area_targets else [fetch_limit])),
+        tuple([*band_params, *query_params]),
     )
     if not rows:
         return [], 0
-    # Skip a second count scan when the page is already the full set.
-    if area_targets or len(rows) < fetch_limit:
-        total = len(rows)
-    elif band_join:
-        count = fetch(
-            f"select count(distinct {distinct_project})::int as n from {_UNIFIED_CATALOG_FROM} {band_join} where {where}",
-            tuple([*band_params, *params]),
-        )
-        total = count[0]["n"] if count else len(rows)
-    else:
-        count = fetch(
-            f"select count(distinct {distinct_project})::int as n from {_UNIFIED_CATALOG_FROM} where {where}",
-            tuple(params),
-        )
-        total = count[0]["n"] if count else len(rows)
     projects = []
     for row in rows:
         agent_price = row.get("agent_price_from")
@@ -1219,16 +1208,13 @@ def agent_projects(
             "brochure_url": None,
         })
     bedrooms = filters.get("bedrooms")
-    if verify_scope or strict_developer or sale_filters:
-        for project, row in zip(projects, rows):
-            project["location_key"] = row.get("location_key")
+    scoped = verify_scope or strict_developer or bool(sale_filters)
+    for project, row in zip(projects, rows):
+        key = row.get("location_key")
+        project["location_key"] = key if key and key.strip() else None
+        if scoped:
             project["sale_evidence_scoped"] = True
-        _add_sale_facts(projects, bedrooms=bedrooms, by_location=True, sale_filters=sale_filters)
-        if verify_scope and not area_targets:
-            _add_rent_yield(projects, bedrooms=bedrooms)
-    else:
-        _add_sale_facts(projects, bedrooms=bedrooms)
-        _add_rent_yield(projects, bedrooms=bedrooms)
+    _add_sale_facts(projects, bedrooms=bedrooms, by_location=True, sale_filters=sale_filters)
     if verify_scope:
         # Certify the actual recorded-sales cohort, including the bedroom category;
         # missing statistics from the catalog enrichment are not eligible.
@@ -1238,7 +1224,6 @@ def agent_projects(
             and (bedrooms is None or row.get("bedroom_min") == row.get("bedroom_max") == int(bedrooms))
         ]
     if communities:
-        before = len(projects)
         projects = drop_numbered_siblings(projects, communities)
         # Soft reject only: drop rows that clearly name a *different* marketing
         # place (e.g. Dubai South on a JVC ask). Do not require the marketing
@@ -1268,9 +1253,6 @@ def agent_projects(
                     continue
                 kept.append(project)
             projects = kept
-        # The page is capped at fetch_limit; keep the SQL count, less only what this filter dropped.
-        # ponytail: rows past the cap aren't rival-filtered, so the total can overstate slightly.
-        total = max(len(projects), total - (before - len(projects)))
     if bedrooms is not None:
         wanted = int(bedrooms)
         projects = [
@@ -1278,7 +1260,6 @@ def agent_projects(
             if project.get("bedroom_min") is not None
             and float(project["bedroom_min"]) <= wanted <= float(project.get("bedroom_max") or wanted)
         ]
-        total = len(projects)
     if filters.get("min_price") is not None or filters.get("max_price") is not None:
         lo = filters.get("min_price")
         hi = filters.get("max_price")
@@ -1290,7 +1271,6 @@ def agent_projects(
             # Budget answers only from recent recorded sales — never stale catalog.
             and (project.get("last_sold_on") or project.get("last_sale"))
         ]
-        total = len(projects) if len(rows) < fetch_limit or not band_join else max(total, len(projects))
     elif filters.get("ready_only"):
         # Ready list without budget: still prefer projects with present-window sales.
         with_sales = [
@@ -1299,7 +1279,14 @@ def agent_projects(
         ]
         if with_sales:
             projects = with_sales
-            total = len(projects)
+    # Count after eligibility, before excluding previously displayed projects.
+    total = len(projects)
+    if fetch_limit is not None and len(rows) == fetch_limit:
+        count = fetch(
+            f"select count(distinct {distinct_project})::int as n from {_UNIFIED_CATALOG_FROM} {band_join} where {where}",
+            tuple([*band_params, *params]),
+        )
+        total = count[0]["n"] if count else total
     for project in projects:
         for key in ("bedroom_min", "bedroom_max"):
             if project.get(key) is not None:
@@ -1313,12 +1300,15 @@ def agent_projects(
         prefer_bedrooms=filters.get("bedrooms"),
         skip_field="location_key" if area_targets else "name",
     )
-    if verify_scope and area_targets:
+    # Rental facts are display evidence, never a catalog sort or filter input.
+    if not scoped or verify_scope:
         _add_rent_yield(projects, bedrooms=bedrooms)
     _attach_photos(projects)
     _attach_brochures(projects)
     for project in projects:
         # The app's project page is keyed by the catalog key; the agent id is a one-way hash of it.
+        if not scoped and not area_targets:
+            project.pop("location_key", None)
         project["key"] = project["id"]
         project["id"] = _agent_id(str(project["id"]))
     return projects, total
@@ -2262,8 +2252,9 @@ def _place_label(value) -> str:
     return text.title() if text.isupper() else text
 
 
-def area_ranking(metric: str, beds: int | None = None, limit: int = 8) -> list[dict]:
-    """Dubai areas ranked over the last 12 months, apartments only so areas compare like for like.
+def area_ranking(metric: str, beds: int | None = None, limit: int = 8, *,
+                 purchase_scope: dict | None = None) -> list[dict]:
+    """Dubai areas ranked over the last 12 months, apartments unless a purchase scope specifies another type.
 
     cheapest_rent / priciest_rent: median yearly rent (registered contracts).
     cheapest_buy / priciest_buy: median sale price (recorded sales).
@@ -2272,30 +2263,51 @@ def area_ranking(metric: str, beds: int | None = None, limit: int = 8) -> list[d
     """
     place = "coalesce(nullif(btrim(master_project_prop_ai), ''), area_name_prop_ai)"
     bed_sql, bed_params = ("and bedrooms = %s", [int(beds)]) if beds is not None else ("", [])
+    # For purchase shortlists compare the same type of completed home across
+    # communities. Screen full medians, never medians of price-capped sales.
+    sale_type = "property_sub_type_en = 'Flat'"
+    rent_type, rent_params = "property_type = 'Apartment'", []
+    price_filter, price_params = "", []
+    if purchase_scope is not None:
+        home = purchase_scope["home_type"]
+        if home not in {"apartment", "villa", "townhouse"}:
+            raise ValueError("Unsupported community property type")
+        sale_type = _browse_sale_filters({"property_types": [home], "verify_apartment_type": True})[0]
+        rent_type, rent_params = "lower(btrim(property_type)) = %s", [home]
+        if purchase_scope.get("budget_aed"):
+            op = "<" if purchase_scope.get("exclusive") else "<="
+            price_filter = f"where price {op} %s"
+            price_params = [purchase_scope["budget_aed"]]
     rents = f"""
         select {place} as place, count(*) as rents,
                percentile_cont(0.5) within group (order by annual_amount) as rent
         from propai_rents
         where deleted_at is null and coalesce(outlier_flag, '') <> 'True' and annual_amount > 0
-          and property_type = 'Apartment' and contract_start_date between current_date - 365 and current_date
+          and {rent_type} and contract_start_date between current_date - 365 and current_date
           {bed_sql}
         group by 1 having count(*) >= 200"""
     # ponytail: name filter; labour-camp "apartments" in industrial zones are not homes people compare.
     rents = f"select * from ({rents}) all_rents where place !~* 'industrial'"
     # Yield compares rents with ready homes: off-plan launch prices are not what a rented flat costs.
-    ready_sql = "and development_status = 'Existing'" if metric == "best_yield" else ""
+    ready_sql = "and development_status = 'Existing'" if metric == "best_yield" or purchase_scope is not None else ""
+    if purchase_scope is not None:
+        ready_sql += " and instance_date <= current_date"
     sales = f"""
         select {place} as place, count(*) as sales,
                percentile_cont(0.5) within group (order by sale_price) as price
         from propai_sales
-        where {CLEAN_SALE} and property_sub_type_en = 'Flat' and instance_date >= current_date - 365
+        where {CLEAN_SALE} and {sale_type} and instance_date >= current_date - 365
           {ready_sql} {bed_sql}
         group by 1 having count(*) >= 100"""
     sales = f"select * from ({sales}) all_sales where place !~* 'industrial'"
     cap = max(1, min(int(limit), 15))
-    if metric in ("cheapest_rent", "priciest_rent"):
+    if purchase_scope is not None and metric == "ready_sales":
+        sql = f"""select place, sales, price::bigint as price from ({sales}) s
+                  {price_filter} order by sales desc, place limit %s"""
+        params = (*bed_params, *price_params, cap)
+    elif metric in ("cheapest_rent", "priciest_rent"):
         sql = f"select place, rents, rent::bigint as rent from ({rents}) r order by rent {'desc' if metric == 'priciest_rent' else 'asc'} limit %s"
-        params = (*bed_params, cap)
+        params = (*rent_params, *bed_params, cap)
     elif metric in ("cheapest_buy", "priciest_buy"):
         sql = f"select place, sales, price::bigint as price from ({sales}) s order by price {'desc' if metric == 'priciest_buy' else 'asc'} limit %s"
         params = (*bed_params, cap)
@@ -2303,8 +2315,8 @@ def area_ranking(metric: str, beds: int | None = None, limit: int = 8) -> list[d
         sql = f"""select r.place, r.rents, s.sales, r.rent::bigint as rent, s.price::bigint as price,
                          round((100 * r.rent / s.price)::numeric, 1)::float as yield_pct
                   from ({rents}) r join ({sales}) s using (place)
-                  order by yield_pct desc limit %s"""
-        params = (*bed_params, *bed_params, cap)
+                  {price_filter} order by yield_pct desc{', r.place' if purchase_scope is not None else ''} limit %s"""
+        params = (*rent_params, *bed_params, *bed_params, *price_params, cap)
     return [{**row, "place": _place_label(row["place"])} for row in fetch(sql, params)]
 
 

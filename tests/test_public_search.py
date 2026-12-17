@@ -21,6 +21,29 @@ def test_public_search_can_be_switched_off(monkeypatch):
     assert asyncio.run(run._public_search_turn("q", None, {}, "en", {"verdict": "FAIL"}, None)) is None
 
 
+@pytest.mark.parametrize(("verdict", "original", "sources", "expected_calls"), [
+    ("PASS", "I could not find a pool, but the gym is open.", True, []),
+    ("VALID_LIMITATION", "The gym has 12 machines. Hours unconfirmed.", True, ["Amenities"]),
+    ("VALID_LIMITATION", "Opening hours unconfirmed.", False, ["Amenities"]),
+])
+def test_public_recovery_protects_approved_answers_figures_and_citations(monkeypatch, verdict, original, sources, expected_calls):
+    calls = []
+
+    def lookup(question):
+        calls.append(question)
+        return {"text": "The gym opens on weekdays.", "sources": [["Gym", "https://example.org/gym"]] if sources else []}
+
+    async def unexpected_review(*_args):
+        pytest.fail("This replacement should not reach the judge")
+
+    monkeypatch.setenv("ACOT_PUBLIC_SEARCH", "1")
+    monkeypatch.setattr(web_context, "public_answer", lookup)
+    monkeypatch.setattr(response_validation, "review", unexpected_review)
+    memory = SimpleNamespace(llm_client=object())
+    assert asyncio.run(run._public_search_turn("Amenities", memory, {}, "en", {"verdict": verdict}, original)) is None
+    assert calls == expected_calls
+
+
 @pytest.mark.parametrize(("language", "body"), [
     ("en", "The developer lists **2 pools**. Current operating hours are unconfirmed."),
     ("hi", "डेवलपर ने **2 पूल** बताए हैं। खुलने के समय की पुष्टि नहीं हुई है।"),

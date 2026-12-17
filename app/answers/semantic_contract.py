@@ -40,6 +40,49 @@ def normalize_subject(decision):
     return decision
 
 
+def buyer_search_scope(question, decision):
+    """Bind a buyer statement's grounded search fields without editing the saved brief."""
+    from app.answers.buyer_context import apply_updates
+    from app.answers.intent_route import _BED_NAMED, _property_type_from_text
+    from app.answers.query_rewrite import has_exclusive_price_cap
+
+    edits = decision.get('constraints') or []
+    updates = decision.get('buyer_updates') or []
+    grounded, _ = apply_updates({}, question, updates)
+    cap = decision.get('budget_aed')
+    # A personal ceiling is usable as the search cap only when both values agree.
+    # Do not replace a separate price filter, an all-in limit or an optional preference.
+    bind_cap = (cap is not None and cap == grounded.get('budget_aed', {}).get('value')
+                and not any(e.get('field') in {'budget_aed', 'all_in'} for e in edits)
+                and 'budget_basis' not in grounded and decision.get('purpose') != 'rental_home')
+    text = decision.get('canonical_question') or question
+    # A bedroom count alone is not evidence of a property type.
+    inferred_type = (decision.get('task_relation') == 'new' and 'property_type' not in grounded
+                     and not _property_type_from_text(text) and not _property_type_from_text(question)
+                     and any(isinstance(u, dict) and u.get('field') == 'property_type' and u.get('operation') == 'set'
+                             and _BED_NAMED.fullmatch((u.get('quote') or '').strip()) for u in updates))
+    filters = []
+    for edit in edits:
+        field, op = edit.get('field'), edit.get('operation')
+        if inferred_type and field == 'property_type' and op == 'set':
+            continue
+        # Purpose describes the buyer, not a catalog eligibility filter.
+        if field == 'purpose' and op == 'set' and edit.get('value') == decision.get('purpose'):
+            continue
+        if (bind_cap and field == 'personal_budget_aed' and op in {'set', 'lt', 'lte'}
+                and str(edit.get('value')) == str(cap)):
+            if op == 'set':
+                op = 'lt' if has_exclusive_price_cap(text) else 'lte'
+            edit = {**edit, 'field': 'budget_aed', 'operation': op}
+        filters.append(edit)
+    result = {**decision, 'constraints': filters}
+    if inferred_type:
+        result['home_type'] = None
+        result['entities'] = [e for e in decision.get('entities') or []
+                              if not (e.get('kind') == 'property_type' and e.get('role') == 'target')]
+    return result
+
+
 def _invalid_metric_ids(decision):
     from app.answers.plan_scope import PROJECT_RECORD_METRICS
 

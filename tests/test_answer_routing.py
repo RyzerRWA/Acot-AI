@@ -236,6 +236,61 @@ def test_propai_browse_says_recent_sale_not_starting_price():
     assert "**Budget:** Recorded sale medians give you a price benchmark" in answer
 
 
+def test_browse_budget_intro_matches_executed_cap_and_eligible_prices(monkeypatch):
+    import run
+    from app.memory.conversation_memory import ConversationMemory
+    from app.retrieval import propai_catalog as catalog
+
+    cap = 1_375_000
+    rows = [
+        {"name": f"Tower {index}", "price": price, "price_kind": "recent_sale",
+         "bedroom_min": 2, "bedroom_max": 2}
+        for index, price in enumerate([cap - 1, cap, cap + 1])
+    ]
+    monkeypatch.setattr(catalog, "developers_in_question", lambda q: [])
+    monkeypatch.setattr(catalog, "browse_projects_near_budget", lambda *a, **kw: (rows, len(rows), None))
+    for op, expected, prices in [
+        ("lte", "at or below AED 1,375,000", [cap - 1, cap]),
+        ("lt", "under AED 1,375,000", [cap - 1]),
+    ]:
+        memory = ConversationMemory()
+        question = "I want a 2-bedroom in Motor City for AED 1,375,000 to buy."
+        memory.set_dialogue_state({
+            "action": "search", "place": "Motor City", "beds": 2, "budget_aed": cap,
+            "search_budget_operator": op, "strict_budget": True, "source_question": question,
+        })
+        turn = run._execute_search_from_state(question, memory)
+        summary = turn["structured_summary"]
+        assert [p["price"] for p in summary["projects"]] == prices
+        assert expected in summary["applied_filters"]
+        assert expected in turn["fast_answer"].splitlines()[0]
+        assert "Tower 2" not in turn["fast_answer"]
+
+
+def test_browse_budget_wording_without_applied_filters():
+    from app.answers.structured_answer import _filter_aware_browse_intro
+
+    for phrase, label in [
+        ("my budget is", "at or below"), ("up to", "at or below"),
+        ("under", "under"), ("less than", "under"), ("above", "from"),
+    ]:
+        question = f"Show projects in Dubai {phrase} AED 950,000"
+        intro = _filter_aware_browse_intro(question, [{}], {"catalog_place": "Dubai"})
+        assert f"{label} AED 950,000" in intro
+
+
+def test_budget_miss_explains_inclusive_cap_and_separates_alternatives():
+    from app.answers.structured_answer import _filter_aware_browse_intro
+
+    summary = {
+        "catalog_place": "Arjan", "budget_miss": True, "asked_max_price": 850_000,
+        "lowest_price": 875_000, "applied_filters": ["in Arjan", "at or below AED 850,000"],
+    }
+    intro = _filter_aware_browse_intro("Keep my budget and change the area", [{}], summary)
+    assert "at or below AED 850,000" in intro
+    assert "AED 875,000" in intro and "related options" in intro
+
+
 def test_budget_miss_browse_shows_closest_above():
     """Marina under 700k with no hits must show closest above-budget sales, not a dead end."""
     question = "Show only ready 1-bedroom apartments in Dubai Marina under AED 700,000"

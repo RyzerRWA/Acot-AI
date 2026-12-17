@@ -1368,7 +1368,7 @@ def format_explain_on_screen(
     if goal == "family":
         bed_bit = f"{beds}-bedroom " if beds is not None else "family-sized "
         lead = (
-            f"For a {bed_bit}home in {where}, use the recorded property details to narrow the shortlist. "
+            f"For a {bed_bit}home in {where}, compare the recorded details of these on-screen options. "
             "School access and other day-to-day needs require a separate check."
         )
     elif goal == "budget":
@@ -1782,8 +1782,13 @@ def format_ranked_picks(
             and winner_row.get("price_kind") == "recent_sale" and price and effective_budget and price <= effective_budget):
         category = "studio" if wanted == 0 else f"{wanted}-bedroom"
         price_label = _aed_text(price)
-        lines.extend([f"**Budget fit:** The recorded median for the matching {category} sales was **{price_label}**, "
-                      f"within your **AED {effective_budget:,}** purchase budget.", ""])
+        project_name = winner.get("name") or winner_row.get("name")
+        project_label = f" at **{project_name}**" if project_name else ""
+        lines.extend([
+            f"**Budget fit:** The recorded median for the matching {category} sales was **{price_label}**"
+            f"{project_label}, within your budget of **AED {effective_budget:,}**.",
+            "",
+        ])
     if opening:
         lines[0:0] = [opening, ""]
         lines.extend(["**Project details**", ""])

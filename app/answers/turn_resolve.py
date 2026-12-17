@@ -107,6 +107,72 @@ _ACTION_ROUTES = {
 _CONVERSATION_ACTIONS = frozenset({"recall", "acknowledge", "brief_create", "brief_update", "brief_review", "brief_check"})
 
 
+def normalize_buyer_route(question, decision):
+    """A buyer statement may supply context for a separate, explicitly planned operation."""
+    if not decision or decision.get("route") != "buyer_statement":
+        return decision
+    action = decision.get("requested_action")
+    # A new result set is an independent planner signal. Never infer a search
+    # just because a saved preference happens to contain all the filters.
+    if (action == "acknowledge" and decision.get("result_mode") == "start"
+            and decision.get("task_relation") == "new" and decision.get("place")
+            and decision.get("subject") in {None, "area", "unspecified"}
+            and decision.get("budget_aed") and decision.get("beds") is not None
+            and decision.get("purpose") != "rental_home"
+            and not any(decision.get(k) for k in ("actions", "secondary_actions", "recall_fields",
+                                                  "buyer_context_hypothetical", "project", "requested_metric"))):
+        from app.answers.buyer_context import apply_updates, contains_span, norm
+        from app.answers.chat_language import uses_hindi
+
+        facts, error = apply_updates({}, question, decision.get("buyer_updates") or [])
+        location = facts.get("location", {}).get("value")
+        place = decision["place"]
+        # A transliterated area can occur only in the English rendering.
+        same_place = location and (norm(location) == norm(place) or (
+            uses_hindi(location) and contains_span(decision.get("canonical_question"), place)))
+        if (not error and same_place and "budget_basis" not in facts
+                and facts.get("budget_aed", {}).get("value") == decision["budget_aed"]
+                and facts.get("bedrooms", {}).get("value") == decision["beds"]
+                and facts.get("property_type", {}).get("value") == decision.get("home_type")):
+            action = "search"
+            decision = {**decision, "requested_action": action}
+    if action in _CONVERSATION_ACTIONS or action is None:
+        return decision
+    sources = decision.get("evidence_sources") or []
+    if (action == "calculate" and decision.get("operands")
+            and not set(sources) - {"conversation", "user_inputs"}
+            and not decision.get("recall_fields") and not decision.get("secondary_actions")):
+        return {**decision, "route": "buyer_calculation", "information_source": "none",
+                "evidence_sources": ["user_inputs"]}
+    if (action not in {"search", "recommend", "all_in_search", "project_detail", "project_count",
+                       "sales_list", "sales_count", "sales_stat", "registered_rents", "rent_stat",
+                       "project_comparison", "area_comparison", "market_evidence"}
+            or decision.get("requested_metric") == "explain_comparison"
+            or decision.get("task_relation") == "review"):
+        return decision
+    mixed = decision.get("information_source") == "both" or "recall" in (decision.get("secondary_actions") or ())
+    if decision.get("recall_fields") and not mixed:
+        return decision
+    if action == "search":
+        from app.answers.semantic_contract import buyer_search_scope
+
+        decision = buyer_search_scope(question, decision)
+    if not mixed:
+        sources = [source for source in sources if source != "conversation"]
+        if not sources:
+            if action in {"search", "project_count", "project_detail", "recommend"}:
+                sources = ["catalog"]
+                if action == "search" and decision.get("budget_aed") is not None:
+                    sources.append("sales")
+            elif action in {"sales_list", "sales_count", "sales_stat"}:
+                sources = ["sales"]
+            elif action in {"registered_rents", "rent_stat"}:
+                sources = ["leases"]
+    route = "project_browse" if action == "search" else _ACTION_ROUTES.get(action, "delegate")
+    return {**decision, "route": route, "information_source": "both" if mixed else "market",
+            "evidence_sources": sources}
+
+
 def _context_schema() -> dict:
     from app.answers.conversation_recall import FIELDS
     from app.answers.requirement_coverage import KINDS
@@ -213,6 +279,8 @@ async def resolve_contextual_turn(question, memory, llm_generate, *, review=None
         market["page_started"] = True
     last = getattr(memory, "last_user_question", None)
     context = {"message": question}
+    if state.get("action") == "recommend" and (state.get("last_result") or {}).get("communities"):
+        context["recommended_communities"] = state["last_result"]["communities"]
     focused_project = (getattr(memory, "active_entities", None) or {}).get("project")
     if focused_project and ((last and focused_project.casefold() in last.casefold()) or state.get("sale_project_key")):
         context["focused_project"] = focused_project
@@ -244,7 +312,8 @@ async def resolve_contextual_turn(question, memory, llm_generate, *, review=None
     if scoped_comparison := (recent[-1].get("project_market_comparison") if recent else None):
         context["last_project_cohort"] = {
             "projects": [row["name"] for row in scoped_comparison["projects"]],
-            **{key: scoped_comparison.get(key) for key in ("bedrooms", "bedroom_groups", "home_type", "date_from", "date_to", "sales", "leases", "metric", "metrics")},
+            **({"yield_leader": scoped_comparison["yield_leader"]} if scoped_comparison.get("yield_leader") else {}),
+            **{key: scoped_comparison.get(key) for key in ("bedrooms", "bedroom_groups", "home_type", "sale_status", "date_from", "date_to", "sales", "leases", "metric", "metrics")},
         }
     if pending := getattr(memory, "pending_project_comparison", None):
         context["pending_project_comparison"] = {
@@ -315,8 +384,10 @@ select the requested aggregate. An explicit repeat refers to the assistant's pri
 Never inherit the prior statistic, price sort or execution action. If the buyer asks for an extremum or price-ranked
 examples, distinguish a single extremum (sales_stat with stat=cheapest or highest) from a ranked batch (sales_list,
 sale_order=price_asc or price_desc and stat=null). Quote the current-turn phrase that explicitly requests the sort
-in order_evidence. For a filter-only edit that asks for examples, use sales_list and leave sale_order null unless the
+in order_evidence. For a filter-only edit to a list of transactions, use sales_list and leave sale_order null unless the
 current user explicitly requests a particular sort. A next page reuses the saved order and leaves sale_order null.
+If the requested results are homes or projects, use search, project_browse and catalog evidence even
+when changing a personal budget or switching from transactions. Sales may inform prices without being the result.
 The subject field is a category, never an entity name. Give an entity's name in project/place and entities. Do not
 generate IDs or catalog keys. When asking for multiple recorded-sale metrics on the same cohort, set requested_metrics
 to their individual enum values, e.g. median_sale_price and sale_count. Do not concatenate metric identifiers. When
@@ -386,8 +457,9 @@ buyer requirements unless the buyer explicitly asks to reuse them.
 The saved buyer budget is the current absolute cap, including any confirmed relative edit already applied.
 When the user refers to the revised or current cap without a new amount, keep it unchanged.
 For personal feasibility, use buyer_context_action=feasibility; for explicit edits use update; for a request to
-recall current personal requirements or budget use recall; for candidate community screening under those
-requirements use screen. For current personal requirements recall set recall_fields to requirements and/or budget; do not claim absent budget when buyer_context contains a confirmed value. For conditional what-if scenarios, set buyer_context_hypothetical=true; do not replace
+recall current personal requirements or budget use recall; for personal feasibility screening of candidate
+communities use screen. For a market shortlist based on prices or rent use community_shortlist instead.
+For current personal requirements recall set recall_fields to requirements and/or budget; do not claim absent budget when buyer_context contains a confirmed value. For conditional what-if scenarios, set buyer_context_hypothetical=true; do not replace
 confirmed actual preferences with hypothetical ones. A possession deadline is not a travel limit. School and work are distinct roles.
 A no-car scenario retains the budget, bedrooms, destinations and deadline, but changes transport. Provide exactly two distinct plausible buyer_candidates for screening when asked for two communities, unless there is a genuine ambiguity; candidates are hypotheses, not verified commutes
 or current inventory. Do not use these modes for unrelated market analysis, calculations, explicit saved briefs,
@@ -467,6 +539,15 @@ request and uses rental_contract_count. Do not interpret yield after expenses as
 An open request for the best properties to buy is a purchase recommendation. Use requested_action=recommend
 and a null metric unless the buyer specifies a ranking metric. Use top_projects only when the current message
 explicitly asks for a ranking by recorded sales or gives that criterion. Buying a property does not imply that criterion.
+When the requested recommendations are communities to buy in, use recommend, route=delegate, subject=area,
+kind=community_shortlist, the current purpose, record_limit and applicable buyer filters. Leave place null for
+Dubai-wide options. Distinguish this from projects within a community and from a specific metric ranking.
+A change of purpose with the same budget keeps the confirmed purchase budget, not a hypothetical calculation price.
+Resolve ordinal community references from recommended_communities in display order. Use subject=area,
+result_positions with the one-based selection, and place for the selected name. Keep the buyer's cap.
+On follow-ups about selected projects retain their bedroom, completion and type filters unless expressly changed.
+Use last_project_cohort.yield_leader for a reference to the project just recommended for gross yield.
+Use subject=named_project and project for a single project's transactions. A new named choice takes priority.
 For a recommendation restricted to previously displayed projects, including a new evaluation objective for the same
 choices, use recommend, kind=shortlist, subject=shown_projects and result_mode=reuse. Set the user's current goal
 or purpose, and preserve selected positions or project references. A change of goal alone never starts another search.
@@ -577,8 +658,11 @@ buyer's own decision or signing status. Keep history for actual changes in crite
 asked to distinguish optional items from requirements, even if there is also a saved brief.
 For saved-brief reviews, use requirements for areas or other criteria, budget for the stated cap, and history
 when the user asks how it changed. Keep all explicitly requested recall components of a combined task.
-If the latest message supplies personal facts, preferences or a decision instead of asking about earlier facts,
-choose buyer_statement, source conversation. Use turn 0 in recall_evidence for exact quotes from the latest
+Use buyer_statement, source conversation, result_mode=null for personal facts or preferences alone, including
+explicit save-only instructions and requests to defer a search. In every language, a buyer describing the
+home they want to buy now with a location and price or bedroom criteria is seeking matches, even in a
+declarative sentence. Use search, project_browse, market, result_mode=start and the stated filters for that
+request. Preserve any different requested operation. Use turn 0 in recall_evidence for exact quotes from the latest
 message. Preserve whether a choice is hypothetical, an intention, or completed. Use this also to acknowledge
 optional preferences outside the editable structured brief. If it edits a supported brief field use brief_edit.
 
@@ -728,6 +812,7 @@ Conversation input:
 
     def normalize_item(item, source):
         item = normalize_subject(normalize_sale_operation(item))
+        item = normalize_buyer_route(source or question, item)
         evidence = item.get("order_evidence")
         if item.get("sale_order") in {"price_asc", "price_desc"} and (
                 not isinstance(evidence, str) or not evidence.strip() or evidence.strip().casefold() not in question.casefold()):
@@ -770,6 +855,7 @@ Conversation input:
             result["requested_action"] = action
     if (action == "search" and result.get("task_relation") == "continue"
             and state.get("action") in {"sales_list", "sales_count", "sales_stat"}
+            and result.get("route") != "project_browse" and "catalog" not in (result.get("evidence_sources") or ())
             and any(item.get("field") in {"month", "year", "months", "from_date", "to_date", "bedrooms", "budget_aed", "area"}
                     and item.get("operation") != "keep" for item in result.get("constraints") or [])):
         # A filter edit on a continued sales cohort still returns sale records.

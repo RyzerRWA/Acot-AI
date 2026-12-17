@@ -9,6 +9,8 @@ from decimal import Decimal, InvalidOperation
 import re
 import unicodedata
 
+from app.answers.chat_language import AMOUNT_SCALES, BEDROOM_NUMBERS, _SCALES
+
 FIELDS = ('purpose', 'budget_aed', 'budget_basis', 'bedrooms', 'property_type',
           'work_destination', 'school_destination', 'possession_deadline',
           'transport', 'school_transport', 'readiness', 'location', 'other_requirement')
@@ -16,10 +18,13 @@ LABELS = dict(zip(FIELDS, ('Purpose', 'Maximum budget', 'Budget basis', 'Bedroom
     'Property type', 'Work destination', 'School destination', 'Possession deadline',
     'Transport', 'School transport', 'Readiness', 'Preferred location', 'Other requirement')))
 ACTIONS = ('update', 'recall', 'feasibility', 'screen')
-_MONEY = re.compile(r'(?<![\w.])(?:AED\s*)?(\d[\d,]*(?:\.\d+)?)\s*(million|thousand|[mk])?\b', re.I)
-_WORDS = dict(zip('zero one two three four five six seven eight nine ten eleven twelve'.split(), range(13)))
+_MONEY = re.compile(rf'(?<![\w.])(?:AED\s*)?(\d[\d,]*(?:\.\d+)?)(?:\s*({_SCALES}))?(?![\w\u0900-\u0963])', re.I)
+# Python's \w separates Devanagari vowel signs from their consonants.
+_WORDS = re.compile(r'[\w\u0900-\u0963]+')
 _PROPERTY_TYPES = {'apartment': 'apartment', 'apartments': 'apartment', 'flat': 'apartment', 'flats': 'apartment',
-                   'villa': 'villa', 'villas': 'villa', 'townhouse': 'townhouse', 'townhouses': 'townhouse'}
+                   'villa': 'villa', 'villas': 'villa', 'townhouse': 'townhouse', 'townhouses': 'townhouse',
+                   'फ्लैट': 'apartment', 'फ़्लैट': 'apartment', 'अपार्टमेंट': 'apartment',
+                   'विला': 'villa', 'विलाज़': 'villa', 'टाउनहाउस': 'townhouse'}
 
 
 def norm(s):
@@ -168,13 +173,13 @@ def schema_fields():
 
 
 def _amount(quote):
-    if re.search(r'\b(?:USD|EUR|GBP|INR|dollars?|rupees?|euros?)\b|[$€£₹%]', quote, re.I):
+    if re.search(r'\b(?:USD|EUR|GBP|INR|dollars?|rupees?|euros?)\b|[$€£₹%]|रुपय|रुपए|डॉलर|यूरो|प्रतिशत', quote, re.I):
         return None
     hits = list(_MONEY.finditer(quote))
     if len(hits) != 1:
         return None
     try:
-        n = Decimal(hits[0][1].replace(',', '')) * {'m':1000000,'million':1000000,'k':1000,'thousand':1000,None:1}[hits[0][2].lower() if hits[0][2] else None]
+        n = Decimal(hits[0][1].replace(',', '')) * AMOUNT_SCALES.get((hits[0][2] or '').casefold(), 1)
     except (InvalidOperation, KeyError):
         return None
     return int(n) if n.is_finite() and n > 0 and n == n.to_integral_value() else None
@@ -187,14 +192,17 @@ def _value(field, quote, value):
         return supplied if _amount(quote) == supplied else None
     if field == 'bedrooms':
         nums = [int(n) for n in re.findall(r'\b(\d+)\b', quote)]
-        nums += [_WORDS[w] for w in re.findall(r'\b\w+\b', norm(quote)) if w in _WORDS]
-        if re.search(r'\bstudio\b', quote, re.I): nums.append(0)
+        words = _WORDS.findall(norm(quote))
+        nums += [BEDROOM_NUMBERS[w] for w in words if w in BEDROOM_NUMBERS]
+        if {'studio', 'स्टूडियो'} & set(words): nums.append(0)
         try: supplied = int(value)
         except (ValueError, TypeError): return None
         return supplied if nums == [supplied] and 0 <= supplied <= 20 else None
     if field == 'property_type' and (kind := property_type_value(value)):
-        kinds = {found for word in re.findall(r'\b\w+\b', norm(quote)) if (found := property_type_value(word))}
-        if kinds == {kind} and not re.search(r'\b(?:no|not|exclude|excluding|without|except|avoid)\b', norm(quote)):
+        words = _WORDS.findall(norm(quote))
+        kinds = {found for word in words if (found := property_type_value(word))}
+        excluded = {'no', 'not', 'exclude', 'excluding', 'without', 'except', 'avoid', 'नहीं', 'मत', 'नही', 'nahi', 'nahin'}
+        if kinds == {kind} and not excluded.intersection(words):
             return kind
         return None
     # Permit equivalent planner labels for a clearly stated residential purpose.

@@ -41,9 +41,10 @@ def test_agents_and_browse_narratives_are_fact_rich():
     browse = build_browse_narrative(
         place="Dubai Marina", total=133, shown=10, beds=2, more=False
     )
-    assert "133" in browse or "Dubai Marina" in browse
-    assert "recent" in browse.lower() or "sale" in browse.lower()
-    assert len(browse.split()) > 40
+    assert "133 projects" in browse and "Dubai Marina" in browse
+    assert "2-bedroom" in browse and "Here are 10" in browse
+    assert "recorded sale prices" in browse and "last 12 months" in browse
+    assert "where available" in browse
 
     motive = build_motive("recommend")
     assert "Acot Recommend" in motive
@@ -56,7 +57,28 @@ def test_agents_and_browse_narratives_are_fact_rich():
     assert "villa" in towers.lower()
 
 
-def test_format_ranked_picks_leads_with_understood():
+def test_project_browse_preserves_scope_order_and_price_basis():
+    from app.answers.structured_answer import _build_fast_structured_answer
+
+    summary = {
+        "catalog_place": "Dubai Marina",
+        "project_total": 133,
+        "search_page": {"bedrooms": 2, "more": False},
+        "projects": [
+            {"name": name, "price": price, "price_kind": "recent_sale",
+             "community": "Dubai Marina", "bedroom_min": 2, "bedroom_max": 2}
+            for name, price in [("Tower North", 1_500_000), ("Tower South", 1_400_000)]
+        ],
+    }
+    text = _build_fast_structured_answer("Show me 2-bedroom projects in Dubai Marina", summary)
+    assert "133 projects in Dubai Marina" in text and "2-bedroom" in text
+    assert "Here are 2 of them" in text
+    assert text.index("Tower North") < text.index("AED 1,500,000") < text.index("Tower South") < text.index("AED 1,400,000")
+    assert "median" in text.lower() and "last 12 months" in text
+    assert "current asking price" in text
+
+
+def test_format_ranked_picks_leads_with_recommendation_and_explains_tradeoff():
     projects = [
         {
             "name": "Tower A",
@@ -86,10 +108,13 @@ def test_format_ranked_picks_leads_with_understood():
         budget_aed=1_200_000,
         goal="budget",
     )
-    assert text.startswith("Understood:")
-    assert "Dubai Marina" in text.split("\n", 1)[0]
-    assert "Tower A" in text or "Tower B" in text
-    assert "**Acot Recommend:**" in text
+    assert text.splitlines()[0] == "**Acot Recommend:** Tower A"
+    assert "1-bedroom in Dubai Marina" in text and "AED 1,200,000" in text
+    assert "12 sales" in text and "8 sales" in text
+    tradeoff = text.split("**Trade-offs:**", 1)[1].split("\n\n", 1)[0]
+    assert "Tower B" in tradeoff and "Lower price" in tradeoff
+    assert "AED 1,050,000" in tradeoff and "AED 1,100,000" in tradeoff
+    assert text.index("1. **Tower A**") < text.index("2. **Tower B**")
 
 
 def test_clarify_leads_with_understood():

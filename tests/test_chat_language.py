@@ -12,7 +12,8 @@ from app.retrieval import propai_catalog as catalog
     "मुझे दुबई मैरीटाइम सिटी में हाल की बिक्री दिखाओ",
     "Dubai Maritime City mein recent sales dikhao",
 ])
-def test_hindi_sales_uses_same_area_and_speaks_the_same_facts(monkeypatch, question):
+@pytest.mark.parametrize("chat_judge", [None, "PASS"], indirect=True)
+def test_hindi_sales_uses_same_area_and_speaks_the_same_facts(monkeypatch, question, chat_judge):
     place = "Dubai Maritime City"
     memory = ConversationMemory(None)
     components = dict.fromkeys(("hybrid_retriever", "context_builder", "investment_analyzer", "rag_chain"))
@@ -56,11 +57,15 @@ def test_hindi_sales_uses_same_area_and_speaks_the_same_facts(monkeypatch, quest
     assert not written["data"]["projects"]
     assert "Dubai Maritime City में दर्ज बिक्री" in spoken
     assert "AED 2,150,000" in spoken and "2026-11-25" in spoken
-    assert "transaction details" in english["answer"]
+    assert "Latest **1 recorded sale** for Dubai Maritime City" in english["answer"]
+    assert "AED 2,150,000" in english["answer"] and "2026-11-25" in english["answer"]
+    if chat_judge is not None:
+        assert chat_judge == [written["answer"], english["answer"]]
     assert all(filters["place"] == place and filters["catalog_place_level"] == "master" for filters in calls)
 
 
-def test_hindi_project_request_uses_the_existing_area_filter(monkeypatch):
+@pytest.mark.parametrize("chat_judge", [None, "PASS"], indirect=True)
+def test_hindi_project_request_uses_the_existing_area_filter(monkeypatch, chat_judge):
     place = "Jumeirah Village Circle"
     calls = []
     monkeypatch.setattr(catalog, "exact_catalog_area", lambda value: (place, "master") if value == "JVC" else None)
@@ -79,6 +84,28 @@ def test_hindi_project_request_uses_the_existing_area_filter(monkeypatch):
     assert calls == [{"communities": [place], "catalog_place_level": "master"}]
     assert "12 प्रोजेक्ट" in out["answer"] and "AED 900,000" in out["answer"]
     assert [row["name"] for row in out["data"]["projects"]] == ["Tower A", "Tower B"]
+    if chat_judge is not None:
+        assert chat_judge == [out["answer"]]
+
+
+def test_hindi_sales_page_preserves_period_order_and_caveats(monkeypatch):
+    rows = [
+        {"project": "Older", "date": "2026-10-01", "price": 720_000, "bedrooms": 0},
+        {"project": "Newer", "date": "2026-11-01", "price": 980_000, "bedrooms": 1,
+         "size_sqft": 700, "price_per_sqft": 1400},
+    ]
+    memory = ConversationMemory(None)
+    memory.set_dialogue_state({"action": "sales_list", "place": "Meydan", "sales_window": {"months": 3}})
+    monkeypatch.setattr(catalog, "latest_sales", lambda **kw: {"sales": rows})
+    turn = run._execute_sales_from_state("Show recent sales", memory)
+    answer = asyncio.run(hindi_answer(turn["fast_answer"], turn, None))
+    assert answer.index("Newer") < answer.index("Older")
+    assert "AED 1,400 प्रति वर्ग फ़ुट" in answer and "700 वर्ग फ़ुट" in answer
+    assert "पिछले 3 महीने" in answer and "कुछ उदाहरण" in answer and "स्टूडियो" in answer
+    assert turn["structured_summary"]["transactions"] == rows
+    # Extra information must not disappear into the plain list renderer.
+    enriched = turn["fast_answer"] + "\n\nAdditional scope restriction."
+    assert asyncio.run(hindi_answer(enriched, turn, None)) == HINDI_RETRY
 
 
 def test_language_respects_explicit_choice_and_rejects_changed_figures():

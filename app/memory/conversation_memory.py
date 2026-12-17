@@ -1576,6 +1576,15 @@ Rules:
             retrieval_result
         )
 
+        # A new catalog page replaces the visible selection. A detail answer
+        # about one of those projects must still preserve the whole shortlist.
+        catalog_page = (retrieval_result or {}).get("_catalog_page")
+        if catalog_page:
+            self.active_candidates = []
+            self.active_entities.update(
+                community=None, sub_community=None, project=None, developer=None,
+            )
+
         previous_candidates = list(
             self.active_candidates or []
         )
@@ -1808,6 +1817,18 @@ Rules:
                     "city"
                 ),
             )
+
+        if catalog_page:
+            # A page can contain only one of several requested communities.
+            # Keep the search scope independent of the rows on this page.
+            state = self.get_dialogue_state()
+            areas = state.get("catalog_areas") or ()
+            if len(areas) > 1:
+                self.active_entities.update(community=None, sub_community=None)
+            else:
+                place = areas[0][0] if areas else state.get("place")
+                if place and place.casefold() != "dubai":
+                    self._set_entity("community", place)
 
         # ---------------------------------------------------------
         # Store conversation turn.

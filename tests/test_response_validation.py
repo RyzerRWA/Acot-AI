@@ -26,6 +26,63 @@ def _components(model=None):
     return {"conversation_memory": ConversationMemory(model)}
 
 
+@pytest.mark.parametrize("second", ["PASS", "FAIL"])
+def test_disputed_there_uses_latest_verified_sales_scope_without_requery(monkeypatch, second):
+    from app.retrieval import propai_catalog as catalog
+
+    first = _grade("FAIL", "conversation_context", context="fail")
+    first["reason"] = "The earlier community was JVC."
+    model = Model(first, _grade(second, "conversation_context", context="fail" if second == "FAIL" else "pass"))
+    components = _components(model)
+    memory = components["conversation_memory"]
+    for area in ("JVC", "Damac Hills", "Dubai Marina", "JVC", "Arjan", "Meydan"):
+        memory.set_dialogue_state({"action": "search", "place": area})
+        memory.update(user_question=f"Browse projects in {area}", answer=area, retrieval_result={"_catalog_page": True})
+    calls = []
+    sale = {"project": "Example Heights", "date": "2026-11-23", "price": 930000}
+    monkeypatch.setattr(catalog, "latest_sales", lambda **kw: calls.append(kw["place"]) or {"sales": [sale]})
+    monkeypatch.setattr("app.answers.query_rewrite.extract_place", lambda text: None)
+
+    async def prepare(question, working, language):
+        trial = working["conversation_memory"]
+        trial.set_dialogue_state({"action": "sales_list", "place": "Meydan", "catalog_place_level": "master"})
+        turn = run._execute_sales_from_state(question, trial)
+        turn["response_judge_router"] = {"requested_action": "sales_list", "subject": "area"}
+        return turn
+
+    async def unexpected_replan(*args, **kwargs):
+        pytest.fail("A prior community must not replace an independently verified reference")
+
+    monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
+    monkeypatch.setattr(turn_resolve, "resolve_contextual_turn", unexpected_replan)
+    question = "Give me recent sales there."
+    _, answer, _, status = asyncio.run(run._review_and_repair(question, components, memory, "en"))
+    assert calls == ["Meydan"] and len(model.review_calls) == 2
+    before, after = model.review_calls
+    assert before["conversation"]["recent_turns_order"] == "newest_first"
+    assert before["conversation"]["recent_turns"][0]["turns_ago"] == 1
+    assert after["conversation"]["resolved_area_reference"]["area"] == "Meydan"
+    assert before["candidate"] == after["candidate"] and before["evidence"] == after["evidence"]
+    assert before["question"] == after["question"] == question
+    if second == "PASS":
+        assert "Meydan" in answer and "AED 930,000" in answer
+    else:
+        assert answer is None and status["verdict"] == "FAIL"
+
+
+def test_sales_scope_dispute_does_not_lock_an_explicit_edit_or_wrong_query():
+    memory = ConversationMemory()
+    memory.set_dialogue_state({"action": "search", "place": "Meydan"})
+    memory.update(user_question="Projects in Meydan", retrieval_result={"_catalog_page": True})
+    receipt = {"place": "Meydan", "displayed_count": 1}
+    turn = {"structured_summary": {"transactions": [{"price": 1100000}]},
+            "response_judge_evidence": {"retrieval_receipts": [
+                {"source": "recorded_sales_page_scope", "data": receipt}]}}
+    assert validation.confirmed_sales_reference("What sold in JVC?", memory, turn) is None
+    receipt["place"] = "JVC"
+    assert validation.confirmed_sales_reference("What sold there recently?", memory, turn) is None
+
+
 def test_computed_winners_for_an_edit_can_change_for_one_measure_only():
     from app.answers.finance_calc import comparison_result
 
@@ -257,6 +314,34 @@ def test_retrieval_retry_uses_existing_router_and_discards_first_attempt(monkeyp
         assert not result.get("followups")
 
 
+def test_rejected_claim_never_reaches_voice_stream_or_memory(monkeypatch):
+    monkeypatch.setenv("ACOT_RESPONSE_JUDGE_ENABLED", "1")
+    monkeypatch.setenv("ACOT_DLD_QUERY", "0")
+    rejected = _grade("FAIL", "response_generation", facts="fail", faithfulness="fail", hallucinations="fail")
+    model = Model(rejected, rejected, repair="The project includes a private marina.")
+    components = _components(model)
+    memory = components["conversation_memory"]
+    memory.set_dialogue_state({"place": "Prior area"})
+
+    async def prepare(question, working, language):
+        working["conversation_memory"].set_dialogue_state({"place": "New area"})
+        record_evidence("catalog", {"amenities": ["gym"]})
+        return run._fast_answer(question, "Residents have a private beach.")
+
+    monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
+
+    async def collect():
+        return [item async for item in run.stream_acot("What facilities are included?", components, mode="voice")]
+
+    events = asyncio.run(collect())
+    assert len(model.review_calls) == 2 and len(model.repair_calls) == 1
+    assert events[-1][0] == "done"
+    assert "private beach" not in json.dumps(events) and "private marina" not in json.dumps(events)
+    assert validation.KEEP_CAVEAT not in events[-1][1]["answer"]
+    assert memory.get_dialogue_state()["place"] == "Prior area"
+    assert "private marina" not in json.dumps(memory.turns, default=str)
+
+
 def test_unavailable_judge_never_delivers_candidate(monkeypatch):
     async def prepare(question, *_args):
         return _prepared(question, "Unchecked output.")
@@ -278,11 +363,336 @@ def test_expired_review_falls_back_without_waiting_for_the_judge(monkeypatch):
 
     monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
     monkeypatch.setattr(validation, "timeout_seconds", lambda: 0.01)
+    monkeypatch.setattr(run, "_dld_query_rescue", _unexpected_recovery)
+    monkeypatch.setattr(run, "_public_search_turn", _unexpected_recovery)
     model = Model()
     model.generate_structured = never_returns
-    prepared, response = asyncio.run(run._validated_chat_turn("Question", _components(model), "en"))
+    prepared, response = asyncio.run(asyncio.wait_for(
+        run._validated_chat_turn("Question", _components(model), "en"), timeout=2,
+    ))
     assert prepared["response_judge_status"]["verdict"] == "UNAVAILABLE"
+    assert prepared["response_judge_status"]["reason"] == "review_timeout"
     assert "verify an answer" in response["answer"]
+    assert "Unchecked output" not in json.dumps(response)
+
+
+async def _unexpected_recovery(*args, **kwargs):
+    pytest.fail("A missing judge verdict is not a request for new evidence")
+
+
+@pytest.mark.parametrize("after_repair", [False, True])
+def test_review_outage_stops_recovery_even_after_a_repair(monkeypatch, after_repair):
+    async def prepare(question, *_args):
+        return _prepared(question, "Unchecked output.")
+
+    monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
+    monkeypatch.setattr(run, "_dld_query_rescue", _unexpected_recovery)
+    monkeypatch.setattr(run, "_public_search_turn", _unexpected_recovery)
+    grades = [_grade("FAIL", "response_generation")] if after_repair else []
+    model = Model(*grades, None, repair="Unchecked repair.")
+    staged, response = asyncio.run(run._validated_chat_turn("Question", _components(model), "en"))
+    assert staged["response_judge_status"]["verdict"] == "UNAVAILABLE"
+    assert len(model.review_calls) == 1 + int(after_repair)
+    assert len(model.repair_calls) == int(after_repair)
+    assert "Unchecked" not in json.dumps(response)
+
+
+def test_verified_limitation_survives_judge_timeout_without_new_lookups(monkeypatch):
+    text = "The route time has not been verified."
+
+    async def prepare(question, *_args):
+        record_evidence("commute_verification", {"live_route_verified": False})
+        return {**run._fast_answer(question, text), "advice_kind": "commute_verification"}
+
+    async def never_returns(*_args):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
+    monkeypatch.setattr(run, "_dld_query_rescue", _unexpected_recovery)
+    monkeypatch.setattr(run, "_public_search_turn", _unexpected_recovery)
+    monkeypatch.setattr(validation, "timeout_seconds", lambda: 0.01)
+    model = Model()
+    model.generate_structured = never_returns
+    staged, response = asyncio.run(run._validated_chat_turn("Check my commute", _components(model), "en", streaming=True))
+    assert staged["response_judge_status"]["verdict"] == "VALID_LIMITATION"
+    assert response["answer"] == text
+
+
+@pytest.mark.parametrize("stalled_stage", ["records", "public"])
+def test_recovery_deadline_keeps_verified_answer_and_stops_stalled_lookup(monkeypatch, stalled_stage):
+    text = "The project is listed. Opening hours are unconfirmed."
+    attempts = []
+
+    async def prepare(question, *_args):
+        return run._fast_answer(question, text)
+
+    async def records(*_args):
+        attempts.append("records")
+        if stalled_stage == "records":
+            await asyncio.Event().wait()
+
+    async def public(*_args):
+        attempts.append("public")
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
+    monkeypatch.setattr(run, "_dld_query_rescue", records)
+    monkeypatch.setattr(run, "_public_search_turn", public)
+    monkeypatch.setattr(validation, "timeout_seconds", lambda: 0.1)
+    model = Model(_grade("VALID_LIMITATION"))
+    staged, response = asyncio.run(asyncio.wait_for(
+        run._validated_chat_turn("What are the opening hours?", _components(model), "en", streaming=True), timeout=2,
+    ))
+    assert attempts == (["records"] if stalled_stage == "records" else ["records", "public"])
+    assert staged["response_judge_status"]["verdict"] == "VALID_LIMITATION"
+    assert "_review_deadline" not in staged["response_judge_status"]
+    assert response["answer"] == text
+
+
+def test_secondary_review_unavailable_retains_original_without_public_lookup(monkeypatch):
+    from app.retrieval import dld_query
+
+    text = "Rent could not be confirmed."
+
+    async def prepare(question, *_args):
+        return run._fast_answer(question, text)
+
+    async def records(*args):
+        return "Unreviewed rent."
+
+    monkeypatch.setenv("ACOT_DLD_QUERY", "1")
+    monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
+    monkeypatch.setattr(dld_query, "answer", records)
+    monkeypatch.setattr(run, "_public_search_turn", _unexpected_recovery)
+    model = Model(_grade("VALID_LIMITATION"), None)
+    staged, response = asyncio.run(run._validated_chat_turn("How much is rent?", _components(model), "en", streaming=True))
+    assert len(model.review_calls) == 2
+    assert staged["response_judge_status"]["verdict"] == "VALID_LIMITATION"
+    assert response["answer"] == text
+
+
+def test_genuine_gap_can_still_use_reviewed_public_evidence(monkeypatch):
+    from app.retrieval import dld_query, web_context
+
+    calls = []
+    text = "The operator lists weekday opening hours."
+
+    async def prepare(question, *_args):
+        return run._fast_answer(question, "Opening hours are unconfirmed.")
+
+    async def records(*args):
+        calls.append("records")
+        return None
+
+    def public(question):
+        calls.append("public")
+        return {"text": text, "sources": [["Operator", "https://example.org/hours"]]}
+
+    monkeypatch.setenv("ACOT_DLD_QUERY", "1")
+    monkeypatch.setenv("ACOT_PUBLIC_SEARCH", "1")
+    monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
+    monkeypatch.setattr(dld_query, "answer", records)
+    monkeypatch.setattr(web_context, "public_answer", public)
+    model = Model(_grade("VALID_LIMITATION"), _grade("PASS"))
+    staged, response = asyncio.run(run._validated_chat_turn("What are the opening hours?", _components(model), "en", streaming=True))
+    assert calls == ["records", "public"]
+    assert len(model.review_calls) == 2
+    assert staged["response_judge_status"]["resolution"] == "public_web_search"
+    assert response["answer"] == text
+
+
+@pytest.mark.parametrize("verdict", ["PARTIAL", "FAIL", "VALID_LIMITATION"])
+def test_public_candidate_must_pass_before_replacing_reviewed_limitation(monkeypatch, verdict):
+    from app.retrieval import web_context
+
+    original = "The gym is listed. Opening hours are unverified."
+
+    async def prepare(question, *_args):
+        return run._fast_answer(question, original)
+
+    monkeypatch.setenv("ACOT_DLD_QUERY", "0")
+    monkeypatch.setenv("ACOT_PUBLIC_SEARCH", "1")
+    monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
+    monkeypatch.setattr(web_context, "public_answer", lambda _: {
+        "text": "Only a partial public description.", "sources": [["Operator", "https://example.org/gym"]],
+    })
+    grade = _grade(verdict, None if verdict == "VALID_LIMITATION" else "response_generation")
+    model = Model(_grade("VALID_LIMITATION"), grade)
+    staged, response = asyncio.run(run._validated_chat_turn("What are the gym hours?", _components(model), "en", streaming=True))
+    assert len(model.review_calls) == 2
+    assert response["answer"] == original
+    assert staged["response_judge_status"]["verdict"] == "VALID_LIMITATION"
+
+
+@pytest.mark.parametrize("source", ["public", "records"])
+def test_incomplete_recovery_cannot_replace_failed_candidate_or_commit_state(monkeypatch, source):
+    from app.retrieval import dld_query, web_context
+
+    calls = []
+    partial = "Sales are available but rents were omitted."
+
+    async def prepare(question, working, *_args):
+        working["conversation_memory"].set_dialogue_state({"action": "search", "place": "New area"})
+        return run._fast_answer(question, "Unsupported claim.")
+
+    async def records(*_args):
+        calls.append("records")
+        if source == "records":
+            record_evidence("dld_query", {"rows_returned": 1})
+            return partial
+
+    def public(_question):
+        calls.append("public")
+        return {"text": partial, "sources": [["Source", "https://example.org/market"]]}
+
+    monkeypatch.setenv("ACOT_DLD_QUERY", "1")
+    monkeypatch.setenv("ACOT_PUBLIC_SEARCH", "1")
+    monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
+    monkeypatch.setattr(dld_query, "answer", records)
+    monkeypatch.setattr(web_context, "public_answer", public)
+    rejected = _grade("FAIL", "response_generation", facts="fail")
+    model = Model(rejected, rejected, _grade("PARTIAL", "response_generation", completeness="fail"))
+    components = _components(model)
+    memory = components["conversation_memory"]
+    memory.set_dialogue_state({"action": "search", "place": "Prior area"})
+    staged, response = asyncio.run(run._validated_chat_turn("Compare these figures.", components, "en", streaming=True))
+    assert calls == (["records"] if source == "records" else ["records", "public"])
+    assert len(model.review_calls) == 3
+    assert staged["advice_kind"] == "validation_limitation"
+    assert partial not in response["answer"]
+    assert memory.get_dialogue_state()["place"] == "Prior area"
+
+
+@pytest.mark.parametrize("plan", [
+    {"requested_action": "sales_list"},
+    {"requested_action": "registered_rents"},
+    {"route": "area_sales"},
+    {"route": "registered_rents"},
+    {"requested_metric": "registered_annual_rent"},
+    {"requested_metric": "registered_rent"},
+    {"requested_action": "data_freshness", "requested_metric": "latest_sale_record"},
+    {"requested_action": "area_rank", "kind": "best_yield"},
+    {"requested_action": "project_comparison", "requested_metric": "gross_yield"},
+    {"requested_action": "area_comparison", "requested_metric": "recorded_sale_median"},
+    {"actions": [{"requested_action": "project_detail"}, {"metric": "lease_count"}]},
+    {"requested_metric": "latest_sale_date"},
+    {"actions": [{"requested_action": "project_detail"}, {"evidence_sources": ["leases"]}]},
+    {"requested_metrics": ["median_sale_price", "rental_contract_count"]},
+])
+def test_registered_scope_can_retry_internal_records_but_never_use_asking_prices(monkeypatch, plan):
+    from app.retrieval import dld_query
+
+    original = "I could not verify matching transactions."
+    attempts = []
+
+    async def prepare(question, *_args):
+        return {**run._fast_answer(question, original), "response_judge_router": plan}
+
+    async def records(*_args):
+        attempts.append("records")
+
+    monkeypatch.setenv("ACOT_DLD_QUERY", "1")
+    monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
+    monkeypatch.setattr(dld_query, "answer", records)
+    monkeypatch.setattr(run, "_public_search_turn", _unexpected_recovery)
+    model = Model(_grade("VALID_LIMITATION"))
+    _, response = asyncio.run(run._validated_chat_turn("Check those figures.", _components(model), "en", streaming=True))
+    assert response["answer"] == original and attempts == ["records"]
+
+
+@pytest.mark.parametrize("decision", ["timeout", "malformed", "out_of_scope"])
+def test_stream_distinguishes_failed_records_check_from_public_gap(monkeypatch, decision):
+    from app.retrieval import dld_query, web_context
+
+    original = "Opening hours are unconfirmed."
+    public = "The operator confirms weekday opening hours."
+    calls = []
+
+    class RecordsModel(Model):
+        async def generate_structured(self, prompt, schema):
+            if schema != dld_query.spec_schema():
+                return await super().generate_structured(prompt, schema)
+            calls.append("records")
+            if decision == "timeout":
+                raise TimeoutError("Simulated records timeout")
+            return "{}" if decision == "malformed" else json.dumps({"answerable": False})
+
+    async def prepare(question, *_args):
+        return run._fast_answer(question, original)
+
+    def lookup(_question):
+        calls.append("public")
+        return {"text": public, "sources": [["Operator", "https://example.org/hours"]]}
+
+    async def stream():
+        return [event async for event in run.stream_acot("When does the gym open?", _components(model))]
+
+    monkeypatch.setenv("ACOT_RESPONSE_JUDGE_ENABLED", "1")
+    monkeypatch.setenv("ACOT_DLD_QUERY", "1")
+    monkeypatch.setenv("ACOT_PUBLIC_SEARCH", "1")
+    monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
+    monkeypatch.setattr(web_context, "public_answer", lookup)
+    monkeypatch.setattr("app.listings.tools.latest_sale_date", lambda: None)
+    model = RecordsModel(_grade("VALID_LIMITATION"), _grade("PASS"))
+    events = asyncio.run(stream())
+    gap = decision == "out_of_scope"
+    assert calls == (["records", "public"] if gap else ["records"])
+    assert len(model.review_calls) == (2 if gap else 1)
+    assert events[-1][0] == "done"
+    delivered = "".join(event["text"] for kind, event in events if kind == "delta")
+    assert delivered == events[-1][1]["answer"] == (public if gap else original)
+
+
+@pytest.mark.parametrize("plan", [
+    {"requested_metric": "annual_rent", "evidence_sources": ["listings"]},
+    {"requested_metric": "sale_price", "evidence_sources": ["user_inputs"]},
+    {"requested_action": "local_amenity", "information_source": "market"},
+])
+def test_non_register_requests_are_not_mistaken_for_transactions(plan):
+    assert not run._requires_registered_records(plan)
+
+
+@pytest.mark.parametrize("failure", ["initial", "records", "compound"])
+def test_lookup_error_is_not_a_public_information_gap(monkeypatch, failure):
+    from app.retrieval import dld_query
+
+    original = "The lookup could not be completed."
+
+    async def prepare(question, *_args):
+        prepared = run._fast_answer(question, original)
+        if failure == "initial":
+            record_property_rows("SELECT * FROM propai_projects")
+        if failure == "compound":
+            prepared["compound_execution_failures"] = [{"kind": "lookup_failed"}]
+        return prepared
+
+    async def records(*_args):
+        if failure == "records":
+            record_property_rows("SELECT * FROM propai_sales")
+
+    monkeypatch.setenv("ACOT_DLD_QUERY", "1")
+    monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
+    monkeypatch.setattr(dld_query, "answer", records)
+    monkeypatch.setattr(run, "_public_search_turn", _unexpected_recovery)
+    model = Model(_grade("VALID_LIMITATION"))
+    _, response = asyncio.run(run._validated_chat_turn("What is known?", _components(model), "en", streaming=True))
+    assert response["answer"] == original
+
+
+def test_verified_compound_part_is_preserved_when_another_part_is_unavailable(monkeypatch):
+    original = "Registered median rent was AED 72,000. Service charges are unconfirmed."
+
+    async def prepare(question, *_args):
+        return {**run._fast_answer(question, original), "requested_action_coverage": [
+            {"request": "rent", "status": "verified"}, {"request": "charges", "status": "unavailable"},
+        ]}
+
+    monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
+    monkeypatch.setattr(run, "_dld_query_rescue", _unexpected_recovery)
+    monkeypatch.setattr(run, "_public_search_turn", _unexpected_recovery)
+    model = Model(_grade("VALID_LIMITATION"))
+    _, response = asyncio.run(run._validated_chat_turn("Rent and charges?", _components(model), "en", streaming=True))
+    assert response["answer"] == original and len(model.review_calls) == 1
 
 
 def test_weak_explanation_does_not_veto_a_correct_answer():
@@ -389,6 +799,47 @@ def test_service_charge_proof_overrides_only_a_judges_arithmetic_disagreement():
     assert validation.verified_template_verdict(
         prepared, answer, payload, _grade("FAIL", "calculation", entities_and_constraints="fail"),
     ) is None
+
+
+def test_catalog_repair_cannot_replace_requested_homes_with_transactions(monkeypatch):
+    model = Model(_grade("FAIL", "intent_routing", relevance="fail"))
+    components = _components(model)
+    memory = components["conversation_memory"]
+    question = "Find one-bedroom apartments within my revised maximum."
+
+    async def prepare(question, working, language):
+        turn = run._fast_answer(question, "Unverified")
+        turn["response_judge_router"] = {"requested_action": "search", "evidence_sources": ["catalog", "sales"]}
+        return turn
+
+    async def drift(*args, **kwargs):
+        return {"requested_action": "sales_list", "route": "area_sales"}
+
+    monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
+    monkeypatch.setattr(turn_resolve, "resolve_contextual_turn", drift)
+    _, answer, _, status = asyncio.run(run._review_and_repair(question, components, memory, "en"))
+    assert answer is None and status["repair_attempted"]
+    assert len(model.review_calls) == 1
+
+
+def test_transaction_rescue_cannot_replace_catalog_results(monkeypatch):
+    from app.retrieval import dld_query
+
+    model = Model(_grade("PASS"))
+    components = _components(model)
+    memory = components["conversation_memory"]
+    memory.last_understanding = {"requested_action": "search"}
+    called = []
+
+    async def transaction_page(*args):
+        called.append(True)
+        record_evidence("dld_query", {"spec": {"table": "sales", "mode": "rows", "group_by": []}})
+        return "Five recorded sales"
+
+    monkeypatch.setenv("ACOT_DLD_QUERY", "1")
+    monkeypatch.setattr(dld_query, "answer", transaction_page)
+    result = asyncio.run(run._dld_query_rescue("List homes", memory, components, "en", {}, None))
+    assert called and result is None and not model.review_calls
 
 
 def test_sales_repair_resolves_developer_qualified_project(monkeypatch):

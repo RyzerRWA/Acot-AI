@@ -294,7 +294,9 @@ def recommend_data_turn(question: str, conversation_memory=None, route: dict | N
         route = dict(route)
         route["kind"] = "filtered"
         kind = "filtered"
-    if kind == "family_areas":
+    if kind == "community_shortlist":
+        turn = _open_best_turn(question, route, conversation_memory)
+    elif kind == "family_areas":
         turn = _family_areas_turn(question, route, conversation_memory)
     elif kind == "yield_areas":
         turn = _yield_areas_turn(question, route, conversation_memory)
@@ -315,6 +317,9 @@ def recommend_data_turn(question: str, conversation_memory=None, route: dict | N
     if turn is not None:
         projects = (turn.get("structured_summary") or {}).get("projects") or []
         _remember_recommend_state(conversation_memory, route, projects)
+        if kind == "community_shortlist" and hasattr(conversation_memory, "patch_dialogue_state"):
+            names = [row["name"] for row in turn["structured_summary"]["community"]]
+            conversation_memory.patch_dialogue_state({"last_result": {"communities": names}})
         if kind == "filtered" and projects:
             turn["recommendation_evidence"] = record_project_recommendation_evidence(projects, route)
     return turn
@@ -354,6 +359,51 @@ def record_project_recommendation_evidence(projects, scope):
 
 
 def _open_best_turn(question: str, route: dict | None = None, conversation_memory=None) -> dict:
+    if (route or {}).get("kind") == "community_shortlist":
+        from app.retrieval.evidence_capture import record_evidence
+        from app.retrieval.propai_catalog import area_ranking
+
+        beds = route.get("bedrooms")
+        home = route.get("property_type") or "apartment"
+        investing = route.get("goal") == "invest"
+        cap = route.get("budget_aed")
+        exclusive = route.get("search_budget_operator") == "lt"
+        scope = {"budget_aed": cap, "exclusive": exclusive, "home_type": home,
+                 "bedrooms": beds, "status": "Existing", "days_back": 365}
+        metric = "best_yield" if investing else "ready_sales"
+        rows = area_ranking(metric, beds, limit=route.get("limit") or 3, purchase_scope=scope)
+        unit = ("studio " if beds == 0 else f"{beds}-bedroom " if beds is not None else "") + home
+        ceiling = (f" {'below' if exclusive else 'at or below'} AED {cap:,}" if cap else "")
+        basis = f"completed {unit} sales over the past year, with median prices{ceiling}" if cap else f"completed {unit} sales over the past year"
+        lines = []
+        if rows:
+            lines.append(f"I’d start with **{rows[0]['place']}** " + (
+                "for its indicative gross rental yield." if investing else
+                "for the largest number of comparable sales in this shortlist."
+            ))
+            lines.extend(["", f"These communities were screened using {basis}.", ""])
+            for i, row in enumerate(rows, 1):
+                reason = (f" Median annual rent was **AED {row['rent']:,}** across {row['rents']:,} registered rentals, "
+                          f"giving an indicative gross yield of **{row['yield_pct']:g}%**." if investing else "")
+                lines.append(f"{i}. **{row['place']}** — median price **AED {row['price']:,}** "
+                             f"across {row['sales']:,} sales.{reason}")
+            lines.extend(["", "These are recorded prices. Check current asking prices and availability for the specific home."])
+            if investing:
+                lines.append("Yield compares area median annual rent with median sale price. The homes may differ. "
+                             "Vacancy, maintenance and service charges reduce your return.")
+            elif route.get("goal") == "family":
+                lines.append("More sales give you more price comparisons. For family fit, check school access, "
+                             "layout and commuting time for each building.")
+        else:
+            lines.append(f"I couldn’t confirm a community with enough comparable records for {basis}. "
+                         "Individual homes may still be available. Which requirement can you adjust?")
+        turn = _turn(question, "\n".join(lines), [])
+        communities = [{"name": row["place"], "signals": row} for row in rows]
+        turn["structured_summary"]["community"] = communities
+        turn["retrieval_result"]["structured_data"]["community"] = communities
+        record_evidence("purchase_community_shortlist", {"metric": metric, "scope": scope, "areas": rows})
+        turn["recommendation_evidence"] = bool(rows)
+        return turn
     skip = _shown_labels(conversation_memory) if (route or {}).get("more") else set()
     areas = []
     try:

@@ -10,6 +10,22 @@ _LOG = logging.getLogger(__name__)
 _HINDI = re.compile(r"[\u0904-\u0939]")
 _ROMAN_HINDI = re.compile(r"\b(?:dikhao|dikha(?:iye|o)|batao|bataiye|chahiye|kitna|kitni|kitne|kya hai|kripya|mujhe|namaste|dhanyavad)\b", re.I)
 _DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
+BEDROOM_NUMBERS = {
+    word: n for words in (
+        "zero one two three four five six seven eight nine ten eleven twelve",
+        "शून्य एक दो तीन चार पाँच छह सात आठ नौ दस ग्यारह बारह",
+        "shunya ek do teen chaar paanch chhe saat aath nau das gyarah barah",
+    ) for n, word in enumerate(words.split())
+}
+BEDROOM_NUMBERS.update({"पांच": 5, "छः": 6, "char": 4, "panch": 5})
+AMOUNT_SCALES = {
+    "lakh": 100_000, "lakhs": 100_000, "लाख": 100_000,
+    "crore": 10_000_000, "crores": 10_000_000, "करोड़": 10_000_000,
+    "million": 1_000_000, "thousand": 1000, "हज़ार": 1000, "हजार": 1000,
+    "k": 1000, "m": 1_000_000,
+}
+_SCALES = "|".join(sorted(AMOUNT_SCALES, key=len, reverse=True))
+_AMOUNT = re.compile(rf"(\d+(?:\.\d+)?)(?:\s*({_SCALES})(?![\w\u0900-\u0963]))?", re.I)
 _AREAS = {
     "दुबई मैरीटाइम सिटी": "Dubai Maritime City", "दुबई मेरिटाइम सिटी": "Dubai Maritime City",
     "दुबई मैरिटाइम सिटी": "Dubai Maritime City", "दुबई मरीना": "Dubai Marina",
@@ -68,16 +84,11 @@ def simple_search_question(question: str) -> str | None:
 
 def _numbers(value: str) -> Counter:
     value = value.translate(_DIGITS).replace(",", "")
-    bedroom_numbers = {"one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
-                       "एक": "1", "दो": "2", "तीन": "3", "चार": "4", "पाँच": "5", "पांच": "5"}
     unit_words = r"bedrooms?|beds?|bhk|बेडरूम|बेड|शयनकक्ष"
-    value = re.sub(rf"(?<!\S)({'|'.join(bedroom_numbers)})(?=\s*-?\s*(?:{unit_words})(?:\s|\b|$))",
-                   lambda match: bedroom_numbers[match[1].lower()], value, flags=re.I)
-    scales = {"lakh": 100_000, "लाख": 100_000, "crore": 10_000_000, "करोड़": 10_000_000,
-              "million": 1_000_000, "thousand": 1000, "हज़ार": 1000, "हजार": 1000, "k": 1000, "m": 1_000_000}
-    pattern = r"(\d+(?:\.\d+)?)(?:(k|m)\b|\s*(lakh|लाख|crore|करोड़|million|thousand|हज़ार|हजार)(?!\w))?"
-    return Counter(Decimal(match[1]) * scales.get((match[2] or match[3] or "").casefold(), 1)
-                   for match in re.finditer(pattern, value, re.I))
+    value = re.sub(rf"(?<!\S)({'|'.join(BEDROOM_NUMBERS)})(?=\s*-?\s*(?:{unit_words})(?:\s|\b|$))",
+                   lambda match: str(BEDROOM_NUMBERS[match[1].casefold()]), value, flags=re.I)
+    return Counter(Decimal(match[1]) * AMOUNT_SCALES.get((match[2] or "").casefold(), 1)
+                   for match in _AMOUNT.finditer(value))
 
 
 def _translation_fallback(answer, prepared):
@@ -108,8 +119,14 @@ async def english_search_question(question: str, generate) -> str | None:
 
 
 def validated_english_question(question: str, text: str | None) -> str | None:
-    if not text or uses_hindi(text) or _numbers(question) != _numbers(text):
+    if not text or uses_hindi(text):
         return None
+    if _numbers(question) != _numbers(text):
+        # A pasted numbered list can lose its item marker in translation.
+        # Keep checking every amount, bedroom count and date in the request.
+        body = re.sub(r"^\s*\d{1,2}[.)]\s+(?=[\u0900-\u097f])", "", question)
+        if body == question or _numbers(body) != _numbers(text):
+            return None
     from app.answers.intent_route import extract_place
 
     area = extract_place(question)
@@ -118,18 +135,26 @@ def validated_english_question(question: str, text: str | None) -> str | None:
     return text
 
 
-def _hindi_sales(summary, answer: str) -> str | None:
+def _hindi_sales(summary, answer: str, page=None) -> str | None:
     # Only render the standard sale list. Analytical answers still need their explanations.
     rows = summary.get("transactions") or []
-    if not rows or not answer.startswith(("Here are the recent transaction details for ",
-                                          "Here are more recent transaction details for ")):
+    if not rows:
         return None
-    header = answer.splitlines()[0].removesuffix(":").split(" transaction details for ", 1)[1]
-    limit = re.match(r"the last (\d+) (.+)", header, re.I)
-    if limit:
-        header = limit[2]
-    if re.search(r"\b(?:sales in|bedroom)\b", header, re.I):
-        return None  # The translated answer will retain these richer scope descriptions.
+    if page:
+        if answer != page["answer"]:
+            return None  # Do not drop a later clarification or added evidence.
+        header = page["place"]
+        rows = sorted(rows, key=lambda row: str(row.get("date") or ""), reverse=True)
+    elif answer.startswith(("Here are the recent transaction details for ",
+                            "Here are more recent transaction details for ")):
+        header = answer.splitlines()[0].removesuffix(":").split(" transaction details for ", 1)[1]
+        limit = re.match(r"the last (\d+) (.+)", header, re.I)
+        if limit:
+            header = limit[2]
+        if re.search(r"\b(?:sales in|bedroom)\b", header, re.I):
+            return None  # The translated answer will retain these richer scope descriptions.
+    else:
+        return None
     if header == "these projects":
         label = "इन प्रोजेक्टों में दर्ज बिक्री"
     elif header.startswith("the projects in "):
@@ -137,6 +162,9 @@ def _hindi_sales(summary, answer: str) -> str | None:
     else:
         label = f"{header} में दर्ज बिक्री"
     lines = [f"**{label}**", ""]
+    if page:
+        which = "अगले" if page["more"] else "सबसे हाल के"
+        lines.extend([f"{which} {len(rows)} सौदे, नई तारीख पहले।", ""])
     for row in rows:
         if row.get("price") is None or not row.get("date"):
             return None
@@ -148,9 +176,18 @@ def _hindi_sales(summary, answer: str) -> str | None:
             detail.append("स्टूडियो" if beds == 0 else f"{beds} बेडरूम")
         if row.get("size_sqft"):
             detail.append(f"{row['size_sqft']:,} वर्ग फ़ुट")
+        if page and (psf := row.get("price_per_sqft")) is not None:
+            amount = psf if isinstance(psf, str) else f"{psf:,}"
+            detail.append(f"AED {amount} प्रति वर्ग फ़ुट")
         lines.append("- " + " · ".join(detail))
-    period = re.search(r"Period: last (\d+) months", answer, re.I)
-    if period:
+    if page:
+        if len({r["bedrooms"] for r in rows if r.get("bedrooms") is not None}) > 1:
+            lines.extend(["", "एक जैसे बेडरूम वाले घरों की तुलना करें। अलग आकार के घरों के लिए प्रति वर्ग फ़ुट कीमत देखें।"])
+        lines.extend(["", "ये दर्ज बिक्री के कुछ उदाहरण हैं। इस अवधि में हुई सभी बिक्री की संख्या इससे पता नहीं चलती। "
+                      "आज की माँगी गई कीमत अलग से जाँचें।"])
+        if page["months"]:
+            lines.extend(["", f"अवधि पिछले {page['months']} महीने। इससे पुराने सौदे शामिल नहीं हैं।"])
+    elif period := re.search(r"Period: last (\d+) months", answer, re.I):
         lines += ["", f"अवधि पिछले {period[1]} महीने।"]
     return "\n".join(lines)
 
@@ -212,7 +249,7 @@ async def hindi_answer(answer: str, prepared: dict, generate) -> str:
     if answer in {HINDI_RETRY, HINDI_CLARIFY}:
         return answer
     summary = prepared.get("structured_summary") or {}
-    templated = _hindi_sales(summary, answer) or _hindi_projects(summary, answer)
+    templated = _hindi_sales(summary, answer, prepared.get("_plain_sales_page")) or _hindi_projects(summary, answer)
     if templated:
         return templated
     if generate is None:

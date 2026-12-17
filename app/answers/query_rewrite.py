@@ -136,7 +136,12 @@ def rewrite_market_scope(question: str, memory) -> str:
     if not (reference or forecast) or extract_place(question):
         return question
     entities = getattr(memory, "active_entities", None) or {}
-    place = entities.get("community") or entities.get("sub_community") or state.get("place")
+    place = entities.get("community") or entities.get("sub_community")
+    if not place and len(state.get("catalog_areas") or ()) > 1:
+        # A combined display label is not one location. A later project
+        # selection can still establish its own verified community above.
+        return question
+    place = place or state.get("place")
     if not place or place.casefold() == "dubai":
         return question
     if forecast:

@@ -133,12 +133,44 @@ def _section(value, budget, **limits):
 
 
 def conversation_context(memory):
+    turns = (getattr(memory, "turns", None) or [])[-6:]
+    fields = ("user_question", "answer", "intent_attempt", "buyer_statements")
     return {
+        "recent_turns_order": "newest_first",
         "state": memory.get_dialogue_state() if hasattr(memory, "get_dialogue_state") else {},
         "buyer_brief": getattr(memory, "buyer_brief", None),
-        "recent_turns": [{key: row[key] for key in ("user_question", "answer", "intent_attempt", "buyer_statements")
-                          if key in row} for row in reversed((getattr(memory, "turns", None) or [])[-6:])],
+        "recent_turns": [{"turns_ago": age, **{key: row[key] for key in fields if key in row}}
+                         for age, row in enumerate(reversed(turns), 1)],
     }
+
+
+def confirmed_sales_reference(question, memory, prepared):
+    """Resolve a disputed area only when the last turn and the actual lookup agree."""
+    from app.answers.chat_language import simple_search_question
+    from app.answers.query_rewrite import rewrite_market_scope, validate_rewrite
+
+    state = memory.get_dialogue_state() if hasattr(memory, "get_dialogue_state") else {}
+    turns = getattr(memory, "turns", None) or []
+    place = state.get("place")
+    plan = prepared.get("response_judge_router") or {}
+    if (not turns or not place or state.get("action") not in {"search", "sales_list"}
+            or len(state.get("catalog_areas") or ()) > 1 or state.get("sale_project_key")
+            or (turns[-1].get("active_entities") or {}).get("community") != place
+            or plan.get("requested_action") not in (None, "sales_list")
+            or plan.get("subject") not in (None, "area", "unspecified")
+            or plan.get("project") or plan.get("secondary_actions") or len(plan.get("actions") or ()) > 1):
+        return None
+    rows = (prepared.get("structured_summary") or {}).get("transactions")
+    receipts = (prepared.get("response_judge_evidence") or {}).get("retrieval_receipts") or []
+    scopes = [entry["data"] for entry in receipts if entry.get("source") == "recorded_sales_page_scope"]
+    if (not rows or len(scopes) != 1 or scopes[0].get("place") != place
+            or scopes[0].get("project_key") or scopes[0].get("displayed_count") != len(rows)):
+        return None
+    text = simple_search_question(question) or question
+    resolved = validate_rewrite(text, rewrite_market_scope(text, memory))
+    if resolved != text and place.casefold() in resolved.casefold():
+        return {"area": place, "resolved_question": resolved, "previous_request": turns[-1].get("user_question")}
+    return None
 
 
 def _document_evidence(documents):
@@ -649,9 +681,7 @@ async def regenerate(payload, verdict, generate):
     ) or "").strip()
 
 
-# When the judge is not satisfied, a dead-end "I couldn't verify" reply is worse for the buyer than an
-# evidence-backed answer with a caveat. Keep the answer only when the judge found the question understood,
-# the numbers and the entities/filters right, and code confirms every number appears in the recorded evidence.
+# A caveat can qualify wording or missing detail, but cannot make a disputed claim safe.
 _UNDERSTANDING_STAGES = frozenset({"question_understanding", "intent_routing", "conversation_context"})
 KEEP_CAVEAT = ("\n\n_Note: this answer is drawn from the records on file, but part of its wording or scope could not be "
                "fully confirmed. Ask me to narrow it down if you need a confirmed figure._")
@@ -663,14 +693,22 @@ _ALREADY_LIMITATION = re.compile(r"\s*I (?:couldn|could not|can(?:no|['’])t)|\
 def keep_with_caveat(review, prepared, answer, question) -> bool:
     from app.answers.project_facts import has_unverified_numbers
 
-    if not review or not answer or review.get("stage") in _UNDERSTANDING_STAGES:
+    if not review or not prepared or not answer or review.get("stage") in _UNDERSTANDING_STAGES:
         return False
     if _ALREADY_LIMITATION.match(answer):  # a dead end gains nothing from a caveat
         return False
     checks = review.get("checks") or {}
-    if checks.get("numbers") == "fail" or checks.get("entities_and_constraints") == "fail":
+    if any(checks.get(key) != "pass" for key in ("facts", "faithfulness", "hallucinations")):
         return False
-    evidence = (prepared or {}).get("response_judge_evidence") or {}
+    for key in CHECKS:
+        if key == "completeness" and review.get("verdict") == "PARTIAL":
+            continue
+        if checks.get(key) not in ("pass", "not_applicable"):
+            return False
+    # A deterministic rejection can override the verdict without changing the model's checks.
+    if deterministic_conflicts(prepared, answer):
+        return False
+    evidence = prepared.get("response_judge_evidence") or {}
     receipts = [row for row in evidence.get("retrieval_receipts") or []
                 if row.get("data") and row.get("source") != "property_lookup_error"]
     if not receipts:

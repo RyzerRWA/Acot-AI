@@ -460,8 +460,10 @@ async def answer(question: str, structured, generate, today: date | None = None)
     today = today or date.today()
     try:
         spec = json.loads(await structured(SPEC_PROMPT.format(today=today.isoformat(), question=question), spec_schema()))
-        if not spec.get("answerable"):
+        if spec.get("answerable") is False:
             return None
+        if spec.get("answerable") is not True:
+            raise ValueError("Missing or invalid DLD answerability decision")
         from app.core.progress import report
 
         report("fetching", f"Querying {describe(spec, today)}")
@@ -494,6 +496,8 @@ async def answer(question: str, structured, generate, today: date | None = None)
                                                     "metrics": [{"fn": "count", "field": "none"}]}, today)
             total = int((await asyncio.to_thread(fetch, count_sql, count_params))[0]["metric_1_count_none"])
     except Exception:
+        # Distinguish a failed request from an explicit decision that this is outside the registers.
+        record_evidence("dld_query_error", {"failed": True})
         _LOG.warning("DLD query failed for %r", question, exc_info=True)
         return None
     rows = [{re.sub(r"_none$", "", re.sub(r"^metric_\d+_", "", k)):
