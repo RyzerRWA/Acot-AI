@@ -902,3 +902,66 @@ def results_block(plan_text: str | None) -> str | None:
             name = name if "%" in name else f"{name} (%)"
         lines.append(f"- {name}: {expr} = {_format(value)}")
     return "\n".join(lines) or None
+
+
+# CBUAE mortgage rules (2013 regulation): debt repayments ≤ 50% of income, tenor ≤ 25 years, expat first-home
+# LTV 80% up to AED 5m and 70% above. Rates are not ours to know, so the answer shows a range unless the buyer gives one.
+_INCOME = re.compile(
+    r"\b(?:earn(?:ing)?|mak(?:e|ing)|salary|income|take[- ]home|paid)\b[^.?!]{0,30}?(?:AED\s*)?(\d[\d,]*(?:\.\d+)?)\s*"
+    r"(k|thousand|m|million)?\b[^.?!\d]{0,15}?\b(month|monthly|year|yearly|annual|annually|annum)\b", re.I)
+_AFFORD_ASK = re.compile(r"\b(?:afford|borrow|qualify|how much (?:can|could) I (?:buy|spend|get)|"
+                         r"max(?:imum)? (?:loan|mortgage|price|budget))\b", re.I)
+
+
+def affordability_limits(text: str) -> dict | None:
+    """Borrowing and price limits from a stated income: {"income", "installment", "years", "rows": [(rate, loan, price)]}."""
+    income = _INCOME.search(text or "")
+    if not income or not _AFFORD_ASK.search(text):
+        return None
+    monthly = float(_amount(income))
+    if income[3].lower().startswith(("year", "annu")):
+        monthly /= 12
+    if monthly < 1000:
+        return None
+    years = next((int(y) for y in re.findall(r"\b(\d{1,2})\s*(?:-\s*)?years?\b", text) if 1 <= int(y) <= 25), 25)
+    rates = [float(r) for r in re.findall(_PERCENT, text) if 0 < float(r) < 20][:1] or [4.0, 5.0, 6.0]
+    installment = monthly * 0.5
+    rows = []
+    for rate in rates:
+        loan = pv(rate / 1200, years * 12, installment)
+        price = loan / 0.8
+        if price > 5_000_000:
+            price = max(5_000_000, loan / 0.7)
+        rows.append((rate, loan, price))
+    return {"income": monthly, "installment": installment, "years": years, "rows": rows}
+
+
+def render_affordability(limits: dict, place: str | None = None, market: list[dict] | None = None,
+                         within: dict | None = None) -> VerifiedCalculation:
+    k = lambda v: f"AED {round(v, -3):,.0f}"
+    rate, loan, price = limits["rows"][len(limits["rows"]) // 2]
+    lines = [
+        f"**On AED {limits['income']:,.0f} a month, you could likely borrow up to about {k(loan)}, for a home priced up to about "
+        f"{k(price)}** (at {rate:g}% over {limits['years']} years, assuming no other loans).",
+        "",
+        f"- **Monthly repayment limit:** the UAE Central Bank caps all debt repayments at 50% of income, so "
+        f"AED {limits['income']:,.0f} × 50% = **AED {limits['installment']:,.0f}** a month.",
+        "- **Loan size:** the loan that repayment can service. **Price:** for an expat's first home up to AED 5 million, "
+        "banks lend up to 80% of the price.",
+        "",
+        "| Interest rate | Max loan | Max price | Down payment |",
+        "|---:|---:|---:|---:|",
+        *(f"| {r:g}% | {k(l)} | {k(p)} | {k(p - l)} |" for r, l, p in limits["rows"]),
+    ]
+    if market:
+        label = lambda b: "Studio" if b == 0 else f"{int(b)} bed" if b is not None else "Unspecified"
+        lines += ["", f"**{place}: DLD-registered sales in the last 12 months** (prices within your {k(price)} limit):", "",
+                  "| Bedrooms | Sales | Median price | Sales within your limit |", "|---|---:|---:|---:|"]
+        lines += [f"| {label(row['bedrooms'])} | {int(row['metric_1_count_none']):,} | {k(row['metric_2_median_price'])} | "
+                  f"{int((within or {}).get(row['bedrooms'], 0)):,} |" for row in market
+                  if row["bedrooms"] is None or row["bedrooms"] <= 10]
+    lines += ["", "**Before you rely on this:** the rate is an assumption, so use your bank's quote. Existing loans, car "
+              "finance and credit card limits reduce the 50% allowance. Off-plan homes usually need a larger down payment. "
+              "On top of the down payment, budget for the 4% DLD transfer fee and bank, registration and agent costs. "
+              "A bank pre-approval gives your real limit. This is not financial advice."]
+    return VerifiedCalculation("\n".join(lines))

@@ -144,9 +144,15 @@ def update_active_purchase(memory, previous, current):
         changes.update(strict_budget=True, search_budget_operator=state.get('search_budget_operator') or 'lte')
     elif 'budget_aed' in changes:
         changes.update(strict_budget=False, search_budget_operator=None)
-    memory.set_dialogue_state({**state, **changes, 'exclude_names': [], 'offset': 0, 'last_result': None})
-    if getattr(memory, 'project_browse', None) and set(changes) - {'goal'}:
-        memory.project_browse = None  # Start the changed purchase scope on its first page.
+    browse = getattr(memory, 'project_browse', None)
+    reset_cursor = bool(set(changes) - {'goal'})
+    updates = {**state, **changes}
+    if reset_cursor:
+        updates.update(exclude_names=[], offset=0, last_result=None)
+    memory.set_dialogue_state(updates)
+    if browse and reset_cursor and browse['scope'].get('place') == state.get('place'):
+        pages = browse['pages']
+        memory.project_browse = {'scope': memory.get_dialogue_state(), 'pages': pages, 'cursor_start': len(pages)}
 
 def schema_fields():
     return {

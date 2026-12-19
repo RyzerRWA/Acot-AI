@@ -101,7 +101,10 @@ def test_budget_edit_updates_active_purchase_only_and_restarts_old_cursor():
     state = memory.get_dialogue_state()
     assert (state["place"], state["beds"], state["ready_only"], state["search_property_type"],
             state["budget_aed"], state["search_budget_operator"]) == ("Area A", 2, True, "apartment", 2_000_000, "lt")
-    assert state["offset"] == 0 and state["exclude_names"] == [] and memory.project_browse is None
+    assert state["offset"] == 0 and state["exclude_names"] == []
+    assert memory.project_browse["scope"] == state
+    assert memory.project_browse["cursor_start"] == 1
+    assert memory.project_browse["pages"] == [[{"name": "Old page"}]]
     from app.answers.turn_resolve import contextual_market_resolution
 
     search = {"requested_action": "search", "subject": "area", "task_relation": "continue",

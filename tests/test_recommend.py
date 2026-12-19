@@ -304,6 +304,34 @@ def test_offplan_still_shows_future_handover():
     assert "latest recorded sale Sep 2026" in text
 
 
+def test_ranked_recommendation_explains_only_verified_bedroom_budget_fit():
+    project = {
+        "id": "studio-a",
+        "name": "Studio A",
+        "price": 750_000,
+        "price_kind": "recent_sale",
+        "sale_evidence_scoped": True,
+        "bedroom_min": 0,
+        "bedroom_max": 0,
+        "sales_count": 14,
+        "median_rent_aed": 45_000,
+        "rent_contracts": 52,
+    }
+    ranking = rank_projects([project], wanted_beds=0, attach_sales=False, goal="invest")
+    options = {"intro": "For studios in this area,", "beds": 0, "budget_aed": 800_000, "goal": "invest"}
+    answer = format_ranked_picks(ranking, **options)
+    assert answer.startswith("**Acot Recommend:** Studio A")
+    assert "matching studio sales was **AED 750,000**" in answer
+    assert "typical registered rent **AED 45,000/year** (52 lease records in the last 24 months)" in answer
+    assert "vacancy" in answer and "net returns" in answer
+    assert ranking["winner"]["row"]["price"] == 750_000
+
+    project_wide = rank_projects(
+        [{**project, "sale_evidence_scoped": False}], wanted_beds=0, attach_sales=False, goal="invest",
+    )
+    assert "Budget fit" not in format_ranked_picks(project_wide, **options)
+
+
 def test_compare_table_mentions_acot_recommend():
     projects = [
         {"name": "Bayshore", "price": 1_600_000, "size_sqft": 694, "sales_count": 53, "rent_count": 249, "handover_time": "2022-10-01"},

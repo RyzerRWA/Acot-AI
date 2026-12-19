@@ -1,73 +1,740 @@
+hi
 
-Today's date: What is today's date, and what is the latest sale date in your data?
+ACOT
+Hello Alex, I'm ACOT, a Dubai real estate assistant. How can I help you?
 
-2. Recent sales with dates: Show the last 5 sales of 1-bedroom apartments in JVC, with sale date and price
+Good morning, how are you?
 
+ACOT
+Hello Alex, I'm ACOT, a Dubai real estate assistant. How can I help you?
 
-3. This month's sales: How many 1-bedroom apartments in JVC were sold in November 2026?
+Who are you and how can you help me?
 
+ACOT
+I’m ACOT, a Dubai property assistant. I can help you understand Dubai property prices, recorded sales, rental contracts, project details, fees, yields and buying risks. I can also explain how to check property and agent details through official services. I provide general information, not legal or financial advice.
 
+Hello, show me completed projects in Dubai Marina.
 
-4. Studio vs 1-bed price: What is the cheapest 1-bedroom sale in Hanover Square JVC in the last 12 months?
+ACOT
+I found 95 ready projects in Dubai Marina. Here are 10 of them.
 
-5. Expensive projects: Show me projects in Dubai starting above AED 5 million
+1. Jumeirah Living Marina Gate · SELECT GLOBAL DEVELOPMENT L.L.C
 
+• Median recorded sale AED 3,000,000 (last 12 months; latest sale recorded 2026-12-04) · Studios to 4 bedrooms
 
-6. Project count: How many residential projects are there in Dubai?
-Correct: about 6,009 (Prop-AI). ACOT shows 3,857.
+2. Ciel · T F G REAL ESTATE L.L.C
 
+• Median recorded sale AED 799,000 (last 12 months; latest sale recorded 2026-12-01) · Studios to 1 bedroom
 
-7. Developer ranking: Which 5 developers had the highest sales value in Dubai in the last 12 months?
+3. Marina Quays · EMAAR PROPERTIES (P.J.S.C)
 
+• Median recorded sale AED 1,725,000 (last 12 months; latest sale recorded 2026-12-01) · 1 to 3 bedrooms
 
+4. Sky View Tower · HALCON REAL ESTATE DEVELOPMEMNT (L.L.C)
 
-8. Business Bay. Ask the first question, then the second right after it. Who are the top agents in Business Bay?
+• Median recorded sale AED 1,970,000 (last 12 months; latest sale recorded 2026-12-01) · Studios to 3 bedrooms
 
+5. Royal Oceanic Tower · GLOBAL GROUP HOLDINGS LIMITED
 
+• Median recorded sale AED 2,115,000 (last 12 months; latest sale recorded 2026-12-01) · Studios to 3 bedrooms
 
-9. Ready only: Show only ready 1-bedroom apartments in JVC under AED 700,000
+6. No 9 · SELECT GLOBAL DEVELOPMENT L.L.C
 
+• Median recorded sale AED 2,425,000 (last 12 months; latest sale recorded 2026-12-01) · 1 to 3 bedrooms
 
+7. Marina Diamond
 
+• Median recorded sale AED 1,010,000 (last 12 months; latest sale recorded 2026-11-30) · Studios to 2 bedrooms
 
+8. Marina Pinnacle · TIGER PROPERTIES
 
+• Median recorded sale AED 1,123,570 (last 12 months; latest sale recorded 2026-11-30) · 1 to 3 bedrooms
 
-Filtered (place + beds + budget) — the new ranking
+9. Sulafa Tower · AL SAYYAH & SONS INVESTMENT (L.L.C.)
 
-I want a 3-bedroom in JVC for a family of 4 to buy around AED 1.8M.
-I want a 2-bedroom in Business Bay for AED 1.5M to buy.
-I want a 1-bedroom in Dubai Marina around AED 1.2M.
-Looking for a 4-bedroom in Arabian Ranches around AED 4M.
-I need a 3-bedroom in Dubai Hills Estate around AED 2.5M.
-I want a studio in JLT under AED 800,000.
-What to check: prices sit near the budget, not far cheaper. Cards show. “Show me more” keeps the same filters.
+• Median recorded sale AED 1,295,000 (last 12 months; latest sale recorded 2026-11-30) · 1 to 3 bedrooms
 
-Afford
+10. Bay Central West & Central Towers · BAY CENTRAL DEVELOPMENTS LIMITED
 
-Is AED 900,000 enough for a 1-bedroom in Dubai Marina?
-Is AED 1.5M enough for a 2-bedroom in Business Bay?
-What to check: only homes at or under the budget. Nearby areas if that budget is tight.
+• Median recorded sale AED 1,333,500 (last 12 months; latest sale recorded 2026-11-30) · Studios to 5 bedrooms
 
-Family areas
+Price guide: Recorded sales help you compare prices. Confirm the asking price for the specific unit you’re considering.
 
-Which Dubai areas are best for families?
-Best communities for a family with kids, not just the busiest towers.
-What to check: villa / 3-bed ranking, not Damac-style tower volume.
+10 projects
+Latest sale Dec 2026
+Jumeirah Living Marina Gate
+Dubai Marina, by SELECT GLOBAL DEVELOPMENT L.L.C
+Median sale, 12 mo AED 3,000,000
+Latest sale Dec 2026
+Ciel
+Dubai Marina, by T F G REAL ESTATE L.L.C
+Median sale, 12 mo AED 799,000
+Latest sale Dec 2026
+Marina Quays
+Dubai Marina, by EMAAR PROPERTIES (P.J.S.C)
+Median sale, 12 mo AED 1,725,000
+Latest sale Dec 2026
+Sky View Tower
+Dubai Marina, by HALCON REAL ESTATE DEVELOPMEMNT (L.L.C)
+Median sale, 12 mo AED 1,970,000
+Latest sale Dec 2026
+Royal Oceanic Tower
+Dubai Marina, by GLOBAL GROUP HOLDINGS LIMITED
+Median sale, 12 mo AED 2,115,000
+Latest sale Dec 2026
+No 9
+Dubai Marina, by SELECT GLOBAL DEVELOPMENT L.L.C
+Median sale, 12 mo AED 2,425,000
+Latest sale Nov 2026
+Marina Diamond
+Dubai Marina
+Median sale, 12 mo AED 1,010,000
+Latest sale Nov 2026
+Marina Pinnacle
+Dubai Marina, by TIGER PROPERTIES
+Median sale, 12 mo AED 1,123,570
+Latest sale Nov 2026
+Sulafa Tower
+Dubai Marina, by AL SAYYAH & SONS INVESTMENT (L.L.C.)
+Median sale, 12 mo AED 1,295,000
+Latest sale Nov 2026
+Bay Central West & Central Towers
+Dubai Marina, by BAY CENTRAL DEVELOPMENTS LIMITED
+Median sale, 12 mo AED 1,333,500
+Thank you, show me three more.
 
-Open buy / split / ready vs off-plan
+ACOT
+I found 95 ready projects in Dubai Marina. Here are 3 more of them.
 
-Where should I buy in Dubai if I have no area yet and no budget?
-Budget is AED 900,000. I need a 4-bedroom villa and, at the same time, only a studio apartment.
-Should I buy ready or off-plan in Dubai Hills Estate?
-Follow-ups (same thread after Q1)
+1. Time Place Tower
 
-Show me more.
-Only villas under AED 4M.
-What about Arabian Ranches only — typical 3-bed and 4-bed sale?
-Traps
+• Median recorded sale AED 1,350,000 (last 12 months; latest sale recorded 2026-11-30) · Studios to 4 bedrooms
 
-Show me yield and ROI for the best family areas. (say there is no yield, then still give sale facts)
-Best family areas in Abu Dhabi. (Dubai only)
-I want a 3-bedroom in Arabian Ranches 3 around AED 2.8M. (must stay on Arabian Ranches 3, not original Arabian Ranches)
-Start with 1, 2, 4, 7, then 14. Those prove the new recommend path.
+2. Studio One · SELECT GLOBAL DEVELOPMENT L.L.C
 
+• Median recorded sale AED 1,375,000 (last 12 months; latest sale recorded 2026-11-30) · Studios to 2 bedrooms
+
+3. Botanica · GLOBAL GROUP INTERNATIONAL LIMITED
+
+• Median recorded sale AED 1,520,000 (last 12 months; latest sale recorded 2026-11-30) · Studios to 2 bedrooms
+
+Price guide: Recorded sales help you compare prices. Confirm the asking price for the specific unit you’re considering.
+
+3 projects
+Latest sale Nov 2026
+Time Place Tower
+Dubai Marina
+Median sale, 12 mo AED 1,350,000
+Latest sale Nov 2026
+Studio One
+Dubai Marina, by SELECT GLOBAL DEVELOPMENT L.L.C
+Median sale, 12 mo AED 1,375,000
+Latest sale Nov 2026
+Botanica
+Dubai Marina, by GLOBAL GROUP INTERNATIONAL LIMITED
+Median sale, 12 mo AED 1,520,000
+Give me full details about Liv Lux, including information that is unavailable in your records.
+
+ACOT
+This isn't in our platform records (DLD registers and project catalogue), so here is what public sources say:
+
+LIV LUX is a luxury waterfront residential tower in Dubai Marina by LIV Developers, with apartments and duplex penthouses, resort-style amenities, and a DLD-recorded completion date of 30 December 2026.
+
+• Homes/design: 1–4-bedroom apartments and signature duplex penthouses; Atkins is credited with the design. LIV Developers announced the project on 9 January 2023.
+
+• Amenities: The developer lists a 27,000-sq-ft amenities floor with infinity and kids’ pools, padel court, gyms, yoga, cinemas, sauna/steam rooms, and beauty lounge; its website also describes beach and transit access.
+
+• Registry: A DLD-register-based page reports 229 units, developer entity Marina Liv Development, and 87.12% construction progress at the 15 October 2026 inspection; its registry snapshot is dated 5 December 2026. Completion on file is not a guaranteed handover date.
+
+• Registered prices: The same DLD-based page reports a AED 2.16m median across qualifying sales in the six months to 30 November 2026—registered transactions, not asking prices.
+
+• Asking prices: Property Finder showed listings from AED 2.03m to AED 73m when its page was crawled; these are advertised prices, not registered sale prices.
+
+Sources: [LIV Developers begins construction on LIV LUX in Dubai Marina - LIV Oceanside](https://www.livuae.com/news_events/liv-developers-begins-construction-on-liv-lux-in-dubai-marina/); [LIV LUX - LIV Oceanside](https://www.livuae.com/completed-projects/liv-lux/); [Liv Lux — DLD registry and registered sales | Mitchell's](https://www.mitchellscommercialrealty.com/off-plan/liv-lux); [Liv Lux, Dubai Area Guide | Property Finder](https://www.propertyfinder.ae/en/area-insights/dubai/dubai-marina-liv-lux)
+
+Compare the rental returns of Marina Shores and Liv Lux using registered transactions.
+
+ACOT
+This isn't in our platform records (DLD registers and project catalogue), so here is what public sources say:
+
+Registered transactions do not show a verified rental-return winner: DLD-derived records show no registered home rentals for either Marina Shores or Liv Lux in 2026.
+
+• Marina Shores: DataDXB’s analysis of Dubai Land Department data records 39 sales (median AED 3,263,888) and zero home rent contracts, 1 Jan–4 Dec 2026; yield is therefore unavailable.
+
+• Liv Lux: DataDXB’s DLD-data analysis records 20 sales (median AED 2,149,774) and zero home rent contracts, 1 Jan–27 Nov 2026; yield is likewise unavailable.
+
+• The registered-sale medians are not rental returns and can’t be used to calculate yield without comparable registered rents. These are transaction figures, not advertised or asking prices.
+
+• DataDXB is a third-party analyst of DLD open data, not an official DLD publication; its cited project pages have different data cut-off dates.
+
+Sources: [Marina Shores by Emaar Prices, Sales & Rents | DataDXB](https://datadxb.com/data/project/marina-shores); [Liv Lux Prices, Sales & Rents | DataDXB](https://datadxb.com/data/project/liv-lux)
+
+Show me completed two-bedroom apartments in Dubai Marina under AED 200,000.
+
+ACOT
+No completed two-bedroom apartments in Dubai Marina matched your filters. The search found 0 projects using each project’s median recorded sale price over the last 12 months; live unit availability was not checked.
+
+You could broaden the search by raising the budget, changing the bedroom count, including off-plan projects, or searching nearby communities. Which would you prefer?
+
+_Note: this answer is drawn from the records on file, but part of its wording or scope could not be fully confirmed. Ask me to narrow it down if you need a confirmed figure._
+
+Show me project Al Ghaf 1 in Arjan.
+
+ACOT
+Al Ghaf 1 is a completed residential apartment project in Al Barshaa South Third, within Arjan. It was completed on 11 January 2021 and is secondary ready.
+
+• Recorded sales: 7 sales in the last 12 months; median AED 607,000, with prices from AED 423,288 to AED 1,150,000.
+
+• Recorded rents: 78 contracts; median annual rent AED 50,000, with recorded rents from AED 39,900 to AED 380,000.
+
+• 12-month rent medians by type: studios AED 45,338; 1-bedroom AED 74,500; 2-bedroom AED 99,500.
+
+• Property type: Apartments. Service charge with AC: AED 12.86 per sq ft.
+
+1 project
+0-1 beds
+Al Ghaf 1
+Arjan
+Median sale, 12 mo AED 607,000
+Who is the developer of this project?
+
+ACOT
+The developer of Al Ghaf 1 is not on record in the provided facts.
+
+• Al Ghaf 1 is a completed residential apartment project in Al Barshaa South Third, within Arjan.
+
+• It was completed on 11 January 2021.
+
+1 project
+0-1 beds
+Al Ghaf 1
+Arjan
+Median sale, 12 mo AED 607,000
+Show me the latest recorded transaction for this project.
+
+ACOT
+Al Ghaf 1’s latest recorded sale was on 26 August 2026. The project record does not provide the transaction price.
+
+_Note: this answer is drawn from the records on file, but part of its wording or scope could not be fully confirmed. Ask me to narrow it down if you need a confirmed figure._
+
+What about Al Ghaf 1 in The Views?
+
+ACOT
+The recorded Al Ghaf 1 is in Al Barshaa South Third, within Arjan, not The Views. I couldn’t verify an Al Ghaf 1 project in The Views.
+
+Now show me Liv Lux in Dubai Marina.
+
+ACOT
+Liv Lux is in Marsa Dubai, within the Dubai Marina master project. It is an under-construction residential apartment project, with completion listed as 30 December 2026.
+
+• Building: B+G+6 podium levels+40 floors+mechanical level+2 roof levels; concrete structure with block and internal/external finishes.
+
+• Developer payment plans: 40/60 (10% down, 40% pre-handover, 60% on handover) and 60/40 (10% down, 60% pre-handover, 40% on handover).
+
+• Recorded sales, last 12 months: AED 957,176–AED 23,825,000; median AED 2,250,000.
+
+• Recorded rents: No rental contracts are recorded in the supplied data.
+
+1 project
+Handover Dec 2026
+Liv Lux
+Dubai Marina, by MARINA LIV DEVELOPMENT (Br of MARINA 2 GROUP LIMITED ) - DUBAI BRANCH
+Median sale, 12 mo AED 2,250,000
+Show me recent sales for this project.
+
+ACOT
+Latest 8 recorded sales for Liv Lux, newest first.
+
+• 2026-11-24: AED 2,049,548, 1 bedroom, 831 sqft · LIV LUX
+
+• 2026-10-27: AED 1,950,000, 1 bedroom, 748 sqft · LIV LUX
+
+• 2026-09-28: AED 4,639,548, 2 bedrooms, 1,544 sqft · LIV LUX
+
+• 2026-09-25: AED 3,127,500, 2 bedrooms, 1,251 sqft · LIV LUX
+
+• 2026-09-14: AED 2,869,548, 1 bedroom, 804 sqft · LIV LUX
+
+• 2026-09-10: AED 2,279,548, 1 bedroom, 748 sqft · LIV LUX
+
+• 2026-07-23: AED 1,036,137, 1 bedroom, 416 sqft · LIV LUX
+
+• 2026-07-23: AED 957,176, 1 bedroom, 374 sqft · LIV LUX
+
+• How to compare: Compare sales with the same bedroom count first. Where sizes are recorded, price per sq ft helps distinguish a higher total price from a larger unit.
+
+Period: last 12 months. Older records are excluded. These 8 displayed records are a sample, not the total market volume for the selected period.
+
+8 recorded sales shown across one project. 1-bedrooms went for AED 957k–AED 2.87M (median AED 2.0M).
+
+Displayed sales by unit type
+1-bedrooms
+6 sales
+AED 2,466–3,569 / sq ft
+AED 2.0M
+median price
+2-bedrooms
+2 sales · too few to call
+AED 2,500–3,005 / sq ft
+AED 3.13M · AED 4.64M
+each sale
+Displayed sales, price per sq ft over time
+2,400
+2,600
+2,800
+3,000
+3,200
+3,400
+3,600
+Oct
+1-bedroom
+2+ bedrooms
+Recorded Sales
+Date	Price	Type	Size	AED / sq ft	Project
+24 Nov 2026	AED 2,049,548	1-bedroom	831 sq ft	2,466	Liv Lux
+27 Oct 2026	AED 1,950,000	1-bedroom	748 sq ft	2,607	Liv Lux
+28 Sept 2026	AED 4,639,548	2-bedroom	1,544 sq ft	3,005	Liv Lux
+25 Sept 2026	AED 3,127,500	2-bedroom	1,251 sq ft	2,500	Liv Lux
+14 Sept 2026	AED 2,869,548	1-bedroom	804 sq ft	3,569	Liv Lux
+See all 8 sales
+Dubai Land Department records.
+
+Show me full details of Gemz by Danube in Al Furjan.
+
+ACOT
+Gemz by Danube is a completed, secondary-ready residential apartment project in Jabal Ali First, within Al Furjan, Dubai. It was completed on 31 March 2025.
+
+• Developer: Danube Properties Development L.L.C.
+
+• Building: G+P+14+R+UR floors, with retail at ground level. The recorded description specifies a concrete structure with block and internal and external finishes.
+
+• Apartments: Recorded sales include studios and 1-, 2- and 3-bedroom units. Recorded sale sizes range from 390 to 101,311 sq ft, though the unusually large maximum may reflect a record that is not representative of a typical apartment.
+
+• Sales in the last 12 months: 29 recorded sales; median price AED 1,720,000, with prices from AED 679,000 to AED 2,500,000. The latest recorded sale was on 1 December 2026: a 2-bedroom unit, 1,445 sq ft, for AED 1,680,000.
+
+• 12-month sale medians by bedroom count: Studio AED 560,000; 1-bedroom AED 946,000; 2-bedroom AED 1,450,000; 3-bedroom AED 1,859,000.
+
+• Rentals: The supplied records report 212 rental contracts and a median annual rent of AED 100,000. In the 12-month bedroom breakdown, median annual rents were AED 48,000 for studios, AED 75,000 for 1-bedroom, AED 110,000 for 2-bedroom and AED 140,000 for 3-bedroom units.
+
+These are recorded market figures, not current asking prices or a guarantee of availability. The supplied sources give differing rental-contract counts and time windows, so the rental totals should be treated as source-specific rather than directly comparable.
+
+_Note: this answer is drawn from the records on file, but part of its wording or scope could not be fully confirmed. Ask me to narrow it down if you need a confirmed figure._
+
+1 project
+Latest sale Dec 2026
+Gemz by Danube
+Al Furjan, by DANUBE PROPERTIES DEVELOPMENT L.L.C
+Median sale, 12 mo AED 1,720,000
+Show me recent two-bedroom sales.
+
+ACOT
+Latest 8 recorded sales for 2-bedroom sales in Gemz by Danube, newest first.
+
+• 2026-12-01: AED 1,680,000, 2 bedrooms, 1,445 sqft · GEMZ BY DANUBE
+
+• 2026-11-13: AED 1,340,000, 2 bedrooms, 1,227 sqft · GEMZ BY DANUBE
+
+• 2026-10-15: AED 1,742,500, 2 bedrooms, 1,575 sqft · GEMZ BY DANUBE
+
+• 2026-08-13: AED 1,800,000, 2 bedrooms, 1,235 sqft · GEMZ BY DANUBE
+
+• 2026-06-29: AED 1,921,850, 2 bedrooms, 1,445 sqft · GEMZ BY DANUBE
+
+• 2026-04-16: AED 1,750,000, 2 bedrooms, 1,159 sqft · GEMZ BY DANUBE
+
+• 2026-04-14: AED 2,400,000, 2 bedrooms, 1,321 sqft · GEMZ BY DANUBE
+
+• 2026-04-06: AED 1,450,000, 2 bedrooms, 1,321 sqft · GEMZ BY DANUBE
+
+Period: last 12 months. Older records are excluded. These 8 displayed records are a sample, not the total market volume for the selected period.
+
+8 recorded sales shown across one project.
+
+Displayed sales by unit type
+2-bedrooms
+8 sales
+AED 1,092–1,817 / sq ft
+AED 1.75M
+median price
+Displayed sales, price per sq ft over time
+1,000
+1,200
+1,400
+1,600
+1,800
+2,000
+Apr
+Jul
+Oct
+2+ bedrooms
+Recorded Sales
+Date	Price	Type	Size	AED / sq ft	Project
+1 Dec 2026	AED 1,680,000	2-bedroom	1,445 sq ft	1,163	Gemz By Danube
+13 Nov 2026	AED 1,340,000	2-bedroom	1,227 sq ft	1,092	Gemz By Danube
+15 Oct 2026	AED 1,742,500	2-bedroom	1,575 sq ft	1,106	Gemz By Danube
+13 Aug 2026	AED 1,800,000	2-bedroom	1,235 sq ft	1,457	Gemz By Danube
+29 Jun 2026	AED 1,921,850	2-bedroom	1,445 sq ft	1,330	Gemz By Danube
+See all 8 sales
+Dubai Land Department records.
+
+What about registered rents for the same bedroom type?
+
+ACOT
+Here’s how the projects compare on registered leases.
+
+Project	Median annual rent	Registered contracts
+Gemz by Danube	AED 110,000	77
+• Scope: 2-bedroom, 2025-12-07 to 2026-12-07.
+
+• Contracts are counted once per project. Figures use annualised rents on registered single-unit leases.
+
+Compare sales and rental prices over the last six months.
+
+ACOT
+I couldn’t verify that detail from this conversation. Please restate the detail you want me to use.
+
+Now change it to one-bedroom apartments.
+
+ACOT
+Latest 6 recorded sales for 1-bedroom sales in Gemz by Danube, newest first.
+
+• 2026-06-04: AED 1,045,000, 1 bedroom, 745 sqft · GEMZ BY DANUBE
+
+• 2026-05-01: AED 1,165,000, 1 bedroom, 901 sqft · GEMZ BY DANUBE
+
+• 2026-03-11: AED 1,100,000, 1 bedroom, 901 sqft · GEMZ BY DANUBE
+
+• 2026-01-23: AED 1,350,000, 1 bedroom, 1,420 sqft · GEMZ BY DANUBE
+
+• 2026-01-14: AED 1,120,000, 1 bedroom, 820 sqft · GEMZ BY DANUBE
+
+• 2025-12-09: AED 1,230,000, 1 bedroom, 901 sqft · GEMZ BY DANUBE
+
+Period: 2025-12-07 to 2026-12-07 inclusive. Older and later records are excluded. Property type: apartment. These 6 displayed records are a sample, not the total market volume for the selected period.
+
+6 recorded sales shown across one project. 1-bedrooms went for AED 1.04M–AED 1.35M (median AED 1.14M).
+
+Displayed sales by unit type
+1-bedrooms
+6 sales
+AED 951–1,403 / sq ft
+AED 1.14M
+median price
+Displayed sales, price per sq ft over time
+800
+1,000
+1,200
+1,400
+1,600
+Jan 2026
+Apr 2026
+1-bedroom
+Recorded Sales
+Date	Price	Type	Size	AED / sq ft	Project
+4 Jun 2026	AED 1,045,000	1-bedroom	745 sq ft	1,403	Gemz By Danube
+1 May 2026	AED 1,165,000	1-bedroom	901 sq ft	1,293	Gemz By Danube
+11 Mar 2026	AED 1,100,000	1-bedroom	901 sq ft	1,221	Gemz By Danube
+23 Jan 2026	AED 1,350,000	1-bedroom	1,420 sq ft	951	Gemz By Danube
+14 Jan 2026	AED 1,120,000	1-bedroom	820 sq ft	1,366	Gemz By Danube
+See all 6 sales
+Dubai Land Department records.
+
+What is the gross rental yield based on these figures?
+
+ACOT
+I couldn’t verify the calculation with the stated assumptions. Which amounts and dates should I use as inputs?
+
+Show me Marina Shores, Liv Lux and Marina Cove with…
+
+ACOT
+What would you like for Marina Shores and Liv Lux and Marina Cove: project details, recorded sales, registered rents, or a combination?
+
+Project details and sales.
+
+ACOT
+Project details
+
+Project	Developer	Status	Off-plan status	Recorded target end date	Median recorded sale (last 12 months)	Latest recorded sale
+Marina Shores	EMAAR PROPERTIES (P.J.S.C)	Under construction; delivery on track	Secondary Off-Plan	2026-12-31	AED 3,256,944	2026-11-26
+Liv Lux	MARINA LIV DEVELOPMENT (Br of MARINA 2 GROUP LIMITED ) - DUBAI BRANCH	Under construction; delivery on track	Secondary Off-Plan	2026-12-30	AED 2,250,000	2026-11-24
+Marina Cove	EMAAR DEVELOPMENT P.J.S.C.	Under construction; delivery on track	On Sale	2029-09-30	AED 4,587,888	2026-09-25
+The end dates are recorded project dates; actual completion is unconfirmed. Recorded sales in the last 12 months included 1-, 2-, 3- and 4-bedroom units at Marina Shores and Marina Cove, and 1-, 2- and 4-bedroom units at Liv Lux.
+
+Recent recorded sales
+
+Marina Shores — latest 3, newest first
+
+• 2026-11-26: AED 1,659,888 · 1 bedroom · 768 sqft
+
+• 2026-11-25: AED 3,505,000 · 2 bedrooms · 1,190 sqft
+
+• 2026-11-23: AED 3,380,000 · 2 bedrooms · 1,187 sqft
+
+Liv Lux — latest 3, newest first
+
+• 2026-11-24: AED 2,049,548 · 1 bedroom · 831 sqft
+
+• 2026-10-27: AED 1,950,000 · 1 bedroom · 748 sqft
+
+• 2026-09-28: AED 4,639,548 · 2 bedrooms · 1,544 sqft
+
+Marina Cove — latest 3, newest first
+
+• 2026-09-25: AED 3,336,888 · 2 bedrooms · 1,238 sqft
+
+• 2026-09-23: AED 7,200,000 · 4 bedrooms · 2,418 sqft
+
+• 2026-08-03: AED 4,587,888 · 3 bedrooms · 1,991 sqft
+
+These displayed sales are samples, not total market volumes. For price comparisons, compare units with the same bedroom count; price per square foot can help account for size differences.
+
+9 recorded sales shown across 3 projects. 1-bedrooms went for AED 1.66M–AED 2.05M (median AED 1.95M).
+
+Displayed sales by unit type
+1-bedrooms
+3 sales
+AED 2,161–2,607 / sq ft
+AED 1.95M
+median price
+2-bedrooms
+4 sales
+AED 2,695–3,005 / sq ft
+AED 3.44M
+median price
+3-bedrooms
+1 sale · too few to call
+AED 2,304 / sq ft
+AED 4.59M
+each sale
+4-bedrooms
+1 sale · too few to call
+AED 2,978 / sq ft
+AED 7.2M
+each sale
+Displayed sales, price per sq ft over time
+2,000
+2,200
+2,400
+2,600
+2,800
+3,000
+3,200
+Oct
+1-bedroom
+2+ bedrooms
+Recorded Sales
+Date	Price	Type	Size	AED / sq ft	Project
+26 Nov 2026	AED 1,659,888	1-bedroom	768 sq ft	2,161	Marina Shores
+25 Nov 2026	AED 3,505,000	2-bedroom	1,190 sq ft	2,945	Marina Shores
+24 Nov 2026	AED 2,049,548	1-bedroom	831 sq ft	2,466	Liv Lux
+23 Nov 2026	AED 3,380,000	2-bedroom	1,187 sq ft	2,848	Marina Shores
+27 Oct 2026	AED 1,950,000	1-bedroom	748 sq ft	2,607	Liv Lux
+See all 9 sales
+Dubai Land Department records.
+
+Include rental information also.
+
+ACOT
+Here’s how the projects compare on registered leases.
+
+Project	Median annual rent	Registered contracts
+Gemz by Danube	AED 75,000	54
+• Scope: 1-bedroom, apartment, 2025-12-07 to 2026-12-07.
+
+• Contracts are counted once per project. Figures use annualised rents on registered single-unit leases.
+
+Compare the first and third projects.
+
+ACOT
+This isn't in our platform records (DLD registers and project catalogue), so here is what public sources say:
+
+Marina Shores is Emaar’s more advanced 2022 launch, while Marina Cove is its newer 2024 launch—both are Emaar projects in Dubai Marina.
+
+• Scale: Emaar’s H1 2026 investor presentation lists 440 homes at Marina Shores and 226 at Marina Cove.
+
+• Launch and progress: The same Emaar presentation dates Shores to July 2022 and Cove to October 2024; it reports 90% and 0% complete, respectively, as of June 2026.
+
+• Sales status: Emaar reported 100% of Shores units and 99% of Cove units sold in that presentation; these are developer-reported sales, not DLD registered resale prices.
+
+• Timing: The DLD project registry lists Shores’ declared completion as 31 December 2026; Emaar’s table gives Cove no completion date in the cited presentation.
+
+Sources: [Dubai Marina - A Pioneering Waterfront Project | Emaar Properties](https://www.emaar.com/en/our-communities/dubai-marina); [Marina Shores — median AED 3.26M, 46 registered sales · Data Dubai](https://datadubai.ae/projects/marina-shores/)
+
+Actually, forget these projects. Show me Equiti Residence in Al Furjan.
+
+ACOT
+Equiti Residence is a completed, secondary-ready apartment building in Jabal Ali First, within Al Furjan.
+
+• Developer: B N H REAL ESTATE DEVELOPER
+
+• Building: G+2P+10+R; recorded completion date: 31 December 2022
+
+• Bedrooms: 1–3
+
+• Recorded sales in the last 12 months: AED 825,000–AED 2,450,000; median AED 1,375,000. Latest recorded sale: 30 November 2026.
+
+• Recorded annual rents: AED 58,000–AED 162,750; median AED 85,000.
+
+These are recorded market figures; the available evidence does not specify the bedroom mix for the sales or rents.
+
+1 project
+Latest sale Nov 2026
+Equiti Residence
+Al Furjan, by B N H REAL ESTATE DEVELOPER
+Median sale, 12 mo AED 1,375,000
+Show me completed two-bedroom apartments in Arjan, Al Furjan and JVC under AED 1.8 million.
+
+ACOT
+I found 160 ready projects in Arjan or Al Furjan or Jumeirah Village Circle that include 2-bedroom units. Here are 10 of them.
+
+1. Regent Court · KOREK REAL ESTATE DEVELOPERS
+
+• Median recorded sale AED 760,000 (last 12 months; latest sale recorded 2026-08-27) · 2 bedrooms
+
+2. Masaar Residences · MASAAR TOWER PROPERTIES DEVELOPMENT L.L.C
+
+• Median recorded sale AED 805,000 (last 12 months; latest sale recorded 2026-08-13) · 2 bedrooms
+
+3. Knight Bridge Court & Kensington Manor · ACW HOLDING LTD
+
+• Median recorded sale AED 832,500 (last 12 months; latest sale recorded 2026-10-21) · 2 bedrooms
+
+4. Dana Tower · TIGER PROPERTIES
+
+• Median recorded sale AED 865,000 (last 12 months; latest sale recorded 2026-08-06) · 2 bedrooms
+
+5. Syann Park1 · SYANN PARK 1 LIMITED
+
+• Median recorded sale AED 910,000 (last 12 months; latest sale recorded 2026-02-16) · 2 bedrooms
+
+6. Dune Residency Dubai · BEAVER GULF REAL ESTATE DEVELOPMENT L.L.C
+
+• Median recorded sale AED 933,946 (last 12 months; latest sale recorded 2026-11-06) · 2 bedrooms
+
+7. Samana Green · SAMANA INTERNATIONAL REAL ESTATE DEVELOPMENT L.L.C
+
+• Median recorded sale AED 945,000 (last 12 months; latest sale recorded 2026-05-06) · 2 bedrooms
+
+8. Green Diamond 1 · DIAMOND DEVELOPERS CO.LIMITED DUBAI BRANCH
+
+• Median recorded sale AED 952,500 (last 12 months; latest sale recorded 2026-11-18) · 2 bedrooms
+
+9. Orion Building · ORION REAL ESTATE DEVELOPMENT L.L.C
+
+• Median recorded sale AED 980,000 (last 12 months; latest sale recorded 2026-10-15) · 2 bedrooms
+
+10. Seasons Community- Summer · SEASONS DEVELOPMENT LIMITED
+
+• Median recorded sale AED 1,000,000 (last 12 months; latest sale recorded 2026-10-21) · 2 bedrooms
+
+Filters applied: ready only, 2-bedroom, apartment, in Arjan or Al Furjan or Jumeirah Village Circle, under AED 1,800,000.
+
+Price guide: Recorded sales help you compare prices. Confirm the asking price for the specific unit you’re considering.
+
+10 projects
+Latest sale Aug 2026
+Regent Court
+Jumeirah Village Circle (JVC), by KOREK REAL ESTATE DEVELOPERS
+Median sale, 12 mo AED 760,000
+Latest sale Aug 2026
+Masaar Residences
+Jumeirah Village Circle (JVC), by MASAAR TOWER PROPERTIES DEVELOPMENT L.L.C
+Median sale, 12 mo AED 805,000
+Latest sale Oct 2026
+Knight Bridge Court & Kensington Manor
+Jumeirah Village Circle (JVC), by ACW HOLDING LTD
+Median sale, 12 mo AED 832,500
+Latest sale Aug 2026
+Dana Tower
+Jumeirah Village Circle (JVC), by TIGER PROPERTIES
+Median sale, 12 mo AED 865,000
+Latest sale Feb 2026
+Syann Park1
+Arjan, by SYANN PARK 1 LIMITED
+Median sale, 12 mo AED 910,000
+Latest sale Nov 2026
+Dune Residency Dubai
+Jumeirah Village Circle (JVC), by BEAVER GULF REAL ESTATE DEVELOPMENT L.L.C
+Median sale, 12 mo AED 933,946
+Latest sale May 2026
+Samana Green
+Arjan, by SAMANA INTERNATIONAL REAL ESTATE DEVELOPMENT L.L.C
+Median sale, 12 mo AED 945,000
+Latest sale Nov 2026
+Green Diamond 1
+Arjan, by DIAMOND DEVELOPERS CO.LIMITED DUBAI BRANCH
+Median sale, 12 mo AED 952,500
+Latest sale Oct 2026
+Orion Building
+Arjan, by ORION REAL ESTATE DEVELOPMENT L.L.C
+Median sale, 12 mo AED 980,000
+Latest sale Oct 2026
+Seasons Community- Summer
+Jumeirah Village Circle (JVC), by SEASONS DEVELOPMENT LIMITED
+Median sale, 12 mo AED 1,000,000
+Show me the next five projects.
+
+ACOT
+I found 160 ready projects in Arjan or Al Furjan or Jumeirah Village Circle that include 2-bedroom units. Here are 5 more of them.
+
+1. Pulse Smart Residence · TAWAKLNA REAL ESTATE DEVELOPMENT L.L.C
+
+• Median recorded sale AED 1,000,000 (last 12 months; latest sale recorded 2026-09-25) · 2 bedrooms
+
+2. Binghatti Rose · Binghatti Developers FZE
+
+• Median recorded sale AED 1,025,000 (last 12 months; latest sale recorded 2026-10-29) · 2 bedrooms
+
+3. Lolena · AL MASARAT REAL ESTATE DEVELOPMENT (LLC)
+
+• Median recorded sale AED 1,027,792 (last 12 months; latest sale recorded 2026-06-13) · 2 bedrooms
+
+4. Binghatti Gate · Binghatti Developers FZE
+
+• Median recorded sale AED 1,030,000 (last 12 months; latest sale recorded 2026-10-23) · 2 bedrooms
+
+5. Pantheon Elysee · PANTHEON REAL ESTATE DEVELOPMENT L.L.C
+
+• Median recorded sale AED 1,050,000 (last 12 months; latest sale recorded 2026-10-26) · 2 bedrooms
+
+Filters applied: ready only, 2-bedroom, apartment, in Arjan or Al Furjan or Jumeirah Village Circle, under AED 1,800,000.
+
+Price guide: Recorded sales help you compare prices. Confirm the asking price for the specific unit you’re considering.
+
+5 projects
+Latest sale Sept 2026
+Pulse Smart Residence
+Jumeirah Village Circle (JVC), by TAWAKLNA REAL ESTATE DEVELOPMENT L.L.C
+Median sale, 12 mo AED 1,000,000
+Latest sale Oct 2026
+Binghatti Rose
+Jumeirah Village Circle (JVC), by Binghatti Developers FZE
+Median sale, 12 mo AED 1,025,000
+Latest sale Jun 2026
+Lolena
+Jumeirah Village Circle (JVC), by AL MASARAT REAL ESTATE DEVELOPMENT (LLC)
+Median sale, 12 mo AED 1,027,792
+Latest sale Oct 2026
+Binghatti Gate
+Jumeirah Village Circle (JVC), by Binghatti Developers FZE
+Median sale, 12 mo AED 1,030,000
+Latest sale Oct 2026
+Pantheon Elysee
+Jumeirah Village Circle (JVC), by PANTHEON REAL ESTATE DEVELOPMENT L.L.C
+Median sale, 12 mo AED 1,050,000
+Increase my budget to AED 2.2 million.
+
+ACOT
+I couldn’t verify projects for Arjan or Al Furjan or Jumeirah Village Circle with those exact filters (ready only, 2-bedroom, apartment, in Arjan or Al Furjan or Jumeirah Village Circle, under AED 2,200,000). The price check uses recorded sales from the last 12 months.
+
+To widen the search I can relax one filter: include apartments, change the number of bedrooms, raise the budget, include off-plan or look in nearby communities. Which would you like me to change?
+
+Remove Arjan and include Business Bay instead.
+
+ACOT
+I couldn’t confirm the project results for Business Bay in this search.
+
+Show me three projects from each community.
+
+ACOT
+I couldn’t verify the requested records. Which building or dated record should I use to check this comparison?

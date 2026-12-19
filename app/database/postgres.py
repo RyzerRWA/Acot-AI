@@ -111,5 +111,7 @@ DUBAI_TODAY_SQL = "(now() at time zone 'Asia/Dubai')::date"
 CLEAN_SALE = (
     "deleted_at is null and coalesce(outlier_flag, '') <> 'True' and sale_price >= 100000 "
     f"and instance_date <= {DUBAI_TODAY_SQL} "
-    "and (property_type = 'Land' or price_per_sqft is null or price_per_sqft >= 150)"
+    "and (property_type = 'Land' or price_per_sqft is null or price_per_sqft >= 150) "
+    # A 1+ bedroom home under 250 sq ft is a mislabelled parking bay or storage unit (e.g. "2-bed, 74 sq ft, AED 100k").
+    "and not (coalesce(bedrooms, 0) >= 1 and coalesce(procedure_area_sqft, 9999) < 250)"
 )

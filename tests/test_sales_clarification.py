@@ -200,6 +200,7 @@ def test_recent_window_defaults_and_explicit_history():
     from app.answers.sales_window import sales_window
 
     assert sales_window("i want recent sales") == {"months": 12}
+    assert sales_window("sales from the last day") == {}
     assert sales_window("recent sales over the last 4 months") == {"months": 4}
     assert sales_window("sales in November 2026") == {"year": 2026, "month": 11}
     assert sales_window("sales in 2009") == {"year": 2009}

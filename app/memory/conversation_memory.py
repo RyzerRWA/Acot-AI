@@ -105,6 +105,7 @@ class ConversationMemory:
         self.pending_project_choice: Optional[Dict[str, Any]] = None
         self.pending_project_sales: Optional[Dict[str, Any]] = None
         self.pending_project_comparison: Optional[Dict[str, Any]] = None
+        self.pending_project_information: Optional[Dict[str, Any]] = None
         self.buyer_brief: Optional[Dict[str, Any]] = None
         self.buyer_context: Dict[str, Any] = {}
         self.finance_scenario: Optional[Dict[str, Any]] = None
@@ -1501,6 +1502,8 @@ Rules:
         self.last_standalone_question = (
             standalone_question
         )
+        if self.pending_project_information and self.pending_project_information["question"] != user_question:
+            self.pending_project_information = None
 
         # ---------------------------------------------------------
         # Resolve active entity.
@@ -1828,15 +1831,32 @@ Rules:
                 turn["buyer_statements"] = buyer_statements
             if intent_attempt := retrieval_result.get("_intent_attempt"):
                 turn["intent_attempt"] = intent_attempt
+            if project_identity := retrieval_result.get("_project_identity"):
+                turn["project_identity"] = dict(project_identity)
+                previous_sale_key = self.dialogue_state.get("sale_project_key")
+                if previous_sale_key and previous_sale_key != project_identity.get("verified_sale_key"):
+                    self.set_dialogue_state({"action": "general"})
+                    self.last_sale_projects = []
             if sales_scope := retrieval_result.get("_sales_search_scope"):
                 turn["sales_search_scope"] = sales_scope
             if sale_projects := retrieval_result.get("_displayed_sale_projects"):
                 turn["displayed_sale_projects"] = sale_projects
             if comparison := retrieval_result.get("_project_market_comparison"):
                 turn["project_market_comparison"] = comparison
-            if compared := retrieval_result.get("_compared_projects"):
+            verified_group = retrieval_result.get("_verified_project_group")
+            if verified_group:
+                self.active_candidates = [dict(row) for row in verified_group]
+                for field in ("project", "sub_community", "developer"):
+                    self.active_entities[field] = None
+                communities = {row.get("community") for row in verified_group}
+                self.active_entities["community"] = next(iter(communities)) if len(communities) == 1 else None
+                self.set_dialogue_state({"action": "general"})
+                self.last_sale_projects = []
+                self.transaction_names = None
+                self.transaction_offset = 0
+            if compared := (verified_group or retrieval_result.get("_compared_projects")):
                 turn["compared_projects"] = [{key: row[key] for key in (
-                    "id", "key", "name", "price", "price_kind", "sales_count", "community", "developer"
+                    "id", "key", "name", "price", "price_kind", "sales_count", "community", "developer", "verified_sale_key"
                 ) if key in row} for row in compared if row.get("name")]
 
         # An implicit "chart that" must not reuse an unrelated older analysis.
@@ -1882,6 +1902,7 @@ Rules:
         self.pending_project_choice = None
         self.pending_project_sales = None
         self.pending_project_comparison = None
+        self.pending_project_information = None
         self.buyer_brief = None
         self.buyer_context = {}
         self.finance_scenario = None

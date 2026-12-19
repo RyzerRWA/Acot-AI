@@ -8,6 +8,7 @@ never disagree. Any failure returns None and the caller answers from the databas
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -31,10 +32,45 @@ _PROMPT = (
 
 
 def _load() -> dict:
+    """Load cache; recover if two writers concatenated JSON objects."""
     try:
-        return json.loads(_CACHE_FILE.read_text())
-    except (OSError, ValueError):
+        raw = _CACHE_FILE.read_text(encoding="utf-8")
+    except OSError:
         return {}
+    if not raw.strip():
+        return {}
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        pass
+    # Concurrent saves can leave objectAobjectB — keep the newest entry per key.
+    dec = json.JSONDecoder()
+    idx = 0
+    merged: dict = {}
+    try:
+        while idx < len(raw):
+            while idx < len(raw) and raw[idx].isspace():
+                idx += 1
+            if idx >= len(raw):
+                break
+            obj, end = dec.raw_decode(raw, idx)
+            idx = end
+            if not isinstance(obj, dict):
+                continue
+            for key, value in obj.items():
+                if not (isinstance(value, list) and len(value) >= 2):
+                    continue
+                prev = merged.get(key)
+                try:
+                    ts = float(value[0] or 0)
+                except (TypeError, ValueError):
+                    ts = 0.0
+                if prev is None or ts >= float(prev[0] or 0):
+                    merged[key] = value
+    except ValueError:
+        return {}
+    return merged
 
 
 _CACHE: dict[str, list] = _load()
@@ -42,9 +78,20 @@ _CACHE: dict[str, list] = _load()
 
 def _save() -> None:
     try:
+        _CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
         tmp = _CACHE_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(dict(_CACHE)))
-        tmp.replace(_CACHE_FILE)
+        # Exclusive create avoids two processes appending via the same temp name.
+        payload = json.dumps(dict(_CACHE), ensure_ascii=False)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        if hasattr(os, "O_BINARY"):
+            flags |= os.O_BINARY
+        fd = os.open(tmp, flags, 0o644)
+        try:
+            os.write(fd, payload.encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, _CACHE_FILE)
     except (OSError, RuntimeError) as exc:
         print(f"Web profile cache not saved: {exc}")
 
