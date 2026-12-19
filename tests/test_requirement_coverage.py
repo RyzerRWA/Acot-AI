@@ -28,6 +28,8 @@ def test_explicit_evidence_limit_does_not_trigger_a_duplicate_coverage_notice():
 def test_coverage_note_matches_sse_delta_and_final_payload(monkeypatch):
     import run
 
+    monkeypatch.setenv("ACOT_RESPONSE_JUDGE_ENABLED", "0")  # direct stream with a stub and no judge
+
     async def prepare(question, components, language):
         reply = run._fast_answer(question, "The typical annual rent is AED 75,000.")
         reply["requirements"] = explicit_requirements(question)

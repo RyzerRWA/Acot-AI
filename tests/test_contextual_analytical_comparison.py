@@ -41,6 +41,35 @@ def execute(memory, question, action, metric=None, **kwargs):
     return result
 
 
+@pytest.mark.parametrize("period", ["month", "quarter", "year"])
+def test_regroup_previous_pair_without_filter_edits(session, monkeypatch, period):
+    memory, calls = session
+    execute(memory, "Compare those figures with Business Bay", "area_comparison", "sale_statistics")
+    previous = memory.get_dialogue_state()["analysis_context"]
+    calls.clear()
+
+    def grouped(**kwargs):
+        calls.append(kwargs)
+        return {"count": 12, "value": 850000, "periods": [
+            {"period": "2026-01-01", "n": 12, "value": 850000}]}
+
+    monkeypatch.setattr(catalog, "latest_sales", grouped)
+    turn = execute(memory, f"Split those results by {period}", "area_comparison", "median_sale_price",
+                   requested_metrics=["sale_count", "median_sale_price"], sales_group_by=period)
+    assert {c["place"] for c in calls} == {"Dubai Marina", "Business Bay"}
+    assert all(c["sales_group_by"] == period and c["months"] == 3 and c["bedrooms"] == 2
+               and c["property_type"] == "apartment" for c in calls)
+    assert memory.get_dialogue_state()["analysis_context"]["scope"] == previous["scope"]
+    assert turn["fast_answer"].count("12 / 850,000") == 2
+
+
+def test_reject_incomplete_periods_before_rendering():
+    with pytest.raises(ValueError, match="Incomplete comparison"):
+        analysis.sales_comparison_rows([("Central", "master")], {}, lambda **kw: {
+            "count": 10, "value": 500000, "periods": [{"period": "2026-01-01", "n": 9, "value": 500000}]
+        }, period="month")
+
+
 @pytest.mark.parametrize("action", ["area_comparison", "sales_list"])
 def test_contextual_comparison_queries_both_full_cohorts(session, action):
     memory, calls = session

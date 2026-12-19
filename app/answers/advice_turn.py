@@ -401,7 +401,7 @@ def verified_guidance(question: str) -> str | None:
             )
         if re.search(r"\b(?:unnamed|unidentified)\b.{0,35}\breport\b", text, re.I):
             return (
-                "I can't substantiate an occupancy figure from an unnamed report. Ask for its title, issuing "
+                "To confirm the occupancy figure, first identify the report. Ask for its title, issuing "
                 "authority, publication date, the period covered and a link or table reference. Check the exact area, "
                 "property types, stock counted and how the report defines occupied units and calculates the rate."
             )
@@ -550,13 +550,13 @@ def live_vacancy_answer(question: str, memory=None) -> str | None:
     if occupied_ok:
         timeline = f"your {purchase_days}-day purchase timeline" if purchase_days else "your purchase timeline"
         return (
-            f"I can't verify any {unit}units{where}{under} with documented possession. For an occupied unit, "
+            f"Possession dates for {unit}units{where}{under} still need written confirmation. For an occupied unit, "
             "ask for the current tenancy agreement and written evidence of the agreed move-out date. "
             f"Confirm that the possession date fits {timeline} before committing."
         ) + fees
     return (
-        f"I can't confirm any currently vacant {unit}units to view{where}{under}. A completed sale or a project page "
-        "doesn't establish the status of a specific unit today.\n\n"
+        f"Viewings for vacant {unit}units{where}{under} still need confirmation from the listing agent. "
+        "Sales records and project pages describe the property, while vacancy can change daily.\n\n"
         "For each candidate, get the building and unit number, "
         f"a dated written confirmation of vacancy, and an available viewing slot from the listing agent.{fees}"
         + (f" Confirm the seller can close within your {purchase_days}-day deadline." if purchase_days else "")

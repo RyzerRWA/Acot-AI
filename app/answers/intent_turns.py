@@ -321,11 +321,13 @@ def recommend_data_turn(question: str, conversation_memory=None, route: dict | N
             names = [row["name"] for row in turn["structured_summary"]["community"]]
             conversation_memory.patch_dialogue_state({"last_result": {"communities": names}})
         if kind == "filtered" and projects:
-            turn["recommendation_evidence"] = record_project_recommendation_evidence(projects, route)
+            turn["recommendation_evidence"] = record_project_recommendation_evidence(
+                projects, route, ranking=turn.pop("_investment_basis", None),
+            )
     return turn
 
 
-def record_project_recommendation_evidence(projects, scope):
+def record_project_recommendation_evidence(projects, scope, *, ranking=None):
     from app.retrieval.evidence_capture import record_evidence
     from app.retrieval.propai_catalog import RECOMMENDATION_RENT_MONTHS
 
@@ -354,6 +356,7 @@ def record_project_recommendation_evidence(projects, scope):
             "subject", "bedrooms", "property_type", "budget_aed", "ready_only", "search_budget_operator",
         ) if scope.get(key) is not None},
         "projects": rows,
+        **({"ranking": ranking} if ranking and len(rows) == len(projects) else {}),
     })
     return True
 
@@ -1627,10 +1630,21 @@ def _filtered_turn(question: str, route: dict, conversation_memory=None) -> dict
         row = by_name.get(str(item.get("name") or "").lower())
         if row and row not in ordered:
             ordered.append(row)
-    return _turn(
+    turn = _turn(
         question,
         answer,
         (ordered or rows)[:3],
         question_type="search",
         standalone_question=route.get("source_question") or question,
     )
+    shown = (turn.get("structured_summary") or {}).get("projects") or []
+    items = (ranked.get("ranked") or [])[:len(shown)]
+    if (ranked.get("goal") == "invest" and ranked.get("can_rank") and ranked.get("winner")
+            and len(shown) == len(items) > 1 and all(i.get("row") == row for i, row in zip(items, shown))):
+        # Keep the actual decision with its cohort for review, off the public cards.
+        turn["_investment_basis"] = {
+            "first_overall": ranked["winner"]["name"],
+            "weighted_factors": ranked["used_factors"],
+            "display_order": [item["name"] for item in items],
+        }
+    return turn

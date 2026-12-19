@@ -132,11 +132,46 @@ def _matches(value: str, exact: set, aliases: tuple, phases: tuple) -> bool:
     return n in exact or n.endswith(aliases) or any(p.match(n) for p in phases)
 
 
-def _place_match(names: list[str], table: dict, start: str, end: str) -> tuple[str, list]:
+def _community_values(raw: str, masters: list[str], table: dict) -> list[str] | None:
+    """Return the stored community spellings, [] for a known name with no rows,
+    or None when the input may instead be a building, project or district.
+    """
+    from app.retrieval import propai_catalog as catalog
+
+    aliases = catalog._static_dubai_names()
+    canonical = catalog.canonical_area_name(raw, aliases=aliases)
+    names = catalog._expanded([canonical])
+    if table["from"] == TABLES["sales"]["from"] and (registered := catalog._REGISTERED_SALE_MASTERS.get(canonical.casefold())):
+        names = [registered]
+    keys = {_norm(n) for n in names}
+    keys.update(_norm(re.sub(r"\s(2|3)$", lambda m: " " + "i" * int(m[1]), n)) for n in names)
+    # Some master labels include a parenthesised alias or a trailing abbreviation.
+    short = {a for a, name in aliases.items() if 2 < len(a) <= 4 and _norm(name) in keys}
+    values = []
+    for value in masters:
+        label = re.sub(r"\s*\([^)]*\)", "", value).strip()
+        base, sep, suffix = label.rpartition("-")
+        if _norm(label) in keys or (sep and suffix.strip().lower() in short
+                                    and (_norm(base) in keys or _norm(catalog.known_dubai_label(base)) in keys)):
+            values.append(value)
+    if values or raw.casefold() in aliases:
+        return values
+    return None
+
+
+def _district_values(raw: str, districts: list[str]) -> list[str]:
+    from app.retrieval import propai_catalog as catalog
+
+    canonical = catalog.canonical_area_name(raw)
+    mapped = catalog._CATALOG_LABELS.get(canonical.casefold())
+    label = mapped[0] if mapped and mapped[1] == "area" else canonical
+    return [value for value in districts if _norm(value) == _norm(label)]
+
+
+def _place_match(names: list[str], known: dict) -> tuple[str, list]:
     exact = {_norm(n) for n in names}
     aliases = tuple(a for a in exact if 2 < len(a) <= 4)
     phases = tuple(re.compile(f"{re.escape(n)}(?:[0-9]|tower|building|phase|block|podium|cluster)") for n in exact if len(n) >= 5)
-    known = _names_in_window(table["from"], table["date"], start, end)
     parts, params = [], []
     for c in _PLACE_COLS:
         values = [v for v in known[c] if _matches(v, exact, aliases, phases)]
@@ -162,21 +197,50 @@ def _places_clause(places: list[str], table: dict, start: str, end: str) -> tupl
     for raw in places:
         if raw.strip().lower() in {"dubai", "uae", "all dubai"}:
             continue
-        names = {raw.strip().lower()}
-        resolved = _resolved(raw.strip())
-        # "Damac Hills 2" resolving to "Damac Hills" is a different community, not a spelling
-        if resolved and resolved.lower() == re.sub(r"\s+\d+$", "", raw.strip().lower()) != raw.strip().lower():
-            resolved = None
-        if resolved and resolved.lower() != "dubai":
-            names.add(resolved.lower())
-        names |= {re.sub(r"\s(2|3)$", lambda m: " " + "i" * int(m.group(1)), n) for n in names}
-        clause, values = _place_match(sorted(names), table, start, end)
+        raw = raw.strip()
+        known = _names_in_window(table["from"], table["date"], start, end)
+        master = table["fields"]["community"]
+        communities = _community_values(raw, known[master], table)
+        if communities:
+            clause, values = f"{master} = any(%s)", [communities]
+        elif district := _district_values(raw, known[table["fields"]["dld_area"]]):
+            clause, values = "area_name_prop_ai = any(%s)", [district]
+        elif communities == []:
+            clause, values = "false", []
+        else:
+            names = {raw.lower()}
+            resolved = _resolved(raw)
+            # A numbered phase must not resolve to the parent.
+            if resolved and resolved.lower() == re.sub(r"\s+\d+$", "", raw.lower()) != raw.lower():
+                resolved = None
+            if resolved and resolved.lower() != "dubai":
+                names.add(resolved.lower())
+            names |= {re.sub(r"\s(2|3)$", lambda m: " " + "i" * int(m.group(1)), n) for n in names}
+            clause, values = _place_match(sorted(names), known)
+        if values and any((clause, values) == (c, v) for _, c, v in labelled):
+            continue
         labelled.append((raw.strip(), clause, values))
         sql.append(clause)
         params += values
     if not labelled:
         return "", [], []
     return "(" + " or ".join(sql) + ")", params, labelled
+
+
+_SERIES_CAP = 120
+
+
+def _comparison_period(spec: dict) -> str | None:
+    """A timeline needs all place/period pairs. Explicit metric rankings still use their requested limit."""
+    groups = spec.get("group_by") or []
+    if (spec["mode"] != "aggregate" or len(groups) != 2
+            or re.fullmatch(r"metric_\d+", spec.get("order_by") or "")):
+        return None
+    named = sum(p.strip().lower() not in {"dubai", "uae", "all dubai"} for p in spec.get("places") or []) > 1
+    filtered = any(f["field"] == "community" and f["op"] == "in" for f in spec.get("filters") or [])
+    if ("place" in groups and named) or ("community" in groups and (named or filtered)):
+        return next((g for g in groups if g in _PERIODS), None)
+    return None
 
 
 def compile_spec(spec: dict, today: date, cap: int = 25) -> tuple[str, list]:
@@ -195,7 +259,14 @@ def compile_spec(spec: dict, today: date, cap: int = 25) -> tuple[str, list]:
         col = fields.get(f["field"])
         if col is None:
             raise ValueError(f"{f['field']} is not recorded for {spec['table']}")
-        if f["op"] == "in":
+        if f["field"] == "community" and f["op"] in {"eq", "in", "ne"}:
+            known = _names_in_window(table["from"], d, start, end)
+            labels = f["value"].split(",") if f["op"] == "in" else [f["value"]]
+            matches = [v for label in labels if label.strip()
+                       for v in (_community_values(label.strip(), known[col], table) or [])]
+            where.append(f"{col} <> all(%s)" if f["op"] == "ne" else f"{col} = any(%s)")
+            params.append(list(dict.fromkeys(matches)))
+        elif f["op"] == "in":
             values = [v.strip() for v in f["value"].split(",") if v.strip()]
             where.append(f"lower({col}::text) = any(%s)" if f["field"] in _TEXT else f"{col} = any(%s)")
             params.append([v.lower() for v in values] if f["field"] in _TEXT else [float(v) for v in values])
@@ -240,6 +311,10 @@ def compile_spec(spec: dict, today: date, cap: int = 25) -> tuple[str, list]:
     order = spec.get("order_by") or ""
     if (m := re.fullmatch(r"metric_(\d+)", order)) and int(m.group(1)) <= len(metrics):
         sql += f" order by {len(selects) + int(m.group(1))} {direction} nulls last"
+    elif (period := _comparison_period(spec)) and len(groups) == 2:
+        pos = spec["group_by"].index(period) + 1
+        sql += f" order by {pos}, {3 - pos}"
+        limit = _SERIES_CAP + 1  # Sentinel for oversized comparisons, never silently report a prefix.
     elif any(g in _PERIODS for g in spec.get("group_by") or []):
         sql += " order by 1"
     return sql + f" limit {limit if groups else 1}", head_params + params
@@ -263,7 +338,7 @@ def describe(spec: dict, today: date) -> str:
 WRITE_PROMPT = """You are ACOT, a Dubai property assistant. Answer the question from the query result below only.
 - First sentence answers the question directly with the key figure(s), naming the place and period. Then one short \
 "Scope:" line restating the scope below in plain words (keep its dates and values).
-- Several rows: a short markdown table. AED with thousands separators; round psf to whole AED; dates as given.
+- {presentation} AED with thousands separators; round psf to whole AED; dates as given.
 - Use only numbers in the result. Do not add causes, forecasts or advice. If the result is empty, say no records \
 matched that scope and name the scope.
 - Sales are DLD-registered transactions; rents are registered Ejari contracts. A Villa filter asked as townhouses: say "villa/townhouse (DLD registers townhouses as villas)". Gross yield compares median annual rent \
@@ -335,6 +410,35 @@ def _with_other_table(spec: dict, today: date, rows: list[dict], sql: str) -> tu
         merged.setdefault(key(r), {g: r.get(g) for g in groups}).update(
             {k: v for k, v in rename(r, other).items() if k not in groups})
     return list(merged.values()), f"{sql} || {o_sql}"
+
+
+def _timeline_table(rows: list[dict], period: str, group: str) -> str:
+    """Render every retrieved period once. A missing cell is not a zero observation."""
+    places = list(dict.fromkeys(row[group] for row in rows))
+    metrics = list(dict.fromkeys(k for row in rows for k in row if k not in (period, group)))
+    values = {(r[period], r[group]): r for r in rows}
+    units = {"price": "AED", "annual_rent": "AED/year", "price_per_sqft": "AED/sq ft",
+             "rent_per_sqft": "AED/sq ft", "size_sqft": "sq ft"}
+    labels = []
+    for metric in metrics:
+        unit = units.get(metric.partition("_")[2])
+        labels.append(metric.replace("_", " ") + (f" ({unit})" if unit else ""))
+    columns = [str(p).replace("|", r"\|").replace("\n", " ") for p in places]
+    lines = [f"| {period.title()} | " + " | ".join(columns) + " |",
+             "| --- |" + " ---: |" * len(places)]
+    for date_key in sorted({r[period] for r in rows}):
+        cells = []
+        for place in places:
+            record = values.get((date_key, place), {})
+            cells.append(" / ".join("—" if record.get(m) is None else f"{record[m]:,}".removesuffix(".0")
+                                    for m in metrics))
+        stamp = str(date_key)
+        if period == "month":
+            stamp = date.fromisoformat(stamp).strftime("%b %Y")
+        lines.append(f"| {stamp} | " + " | ".join(cells) + " |")
+    if any("—" in line for line in lines):
+        lines.extend(["", "A dash means no matching figure was available."])
+    return "**" + " / ".join(labels) + "**\n\n" + "\n".join(lines)
 
 
 _MIN_MEDIAN = 5  # a median of fewer records is not published
@@ -505,7 +609,21 @@ async def answer(question: str, structured, generate, today: date | None = None)
     rows = [{k: (v.isoformat() if hasattr(v, "isoformat") else float(v) if hasattr(v, "as_integer_ratio") and not isinstance(v, (int, float)) else v)
              for k, v in r.items()} for r in rows]
     scope = describe(spec, today)
-    record_evidence("dld_query", {"question": question, "scope": scope, "spec": spec, "definitions": (
+    period = _comparison_period(spec)
+    if period and len(rows) > _SERIES_CAP:
+        record_evidence("dld_query", {"scope": scope, "spec": spec, "truncated": True, "rows": []})
+        return "This comparison spans too many periods to show in full. Please choose fewer places or a shorter period."
+    evidence_rows = rows if period else rows[:25]
+    timeline = {}
+    if period and len(rows) > 12:
+        # The existing judge samples long lists. Group the aggregate evidence by
+        # calendar bucket so that later periods remain visible within its budget.
+        fields = list(dict.fromkeys(k for row in rows for k in row if k != period))
+        buckets = {}
+        for row in rows:
+            buckets.setdefault(str(row[period]), []).append([row.get(k) for k in fields])
+        timeline = {"period_columns": fields, "period_values": buckets}
+    record_evidence("dld_query", {"question": question, "scope": scope, "spec": spec, **timeline, "definitions": (
         "Source: Dubai Land Department (DLD) registers. Each sales row is one registered sale of one unit (count = units "
         "sold). DLD has no townhouse type: townhouses are registered as Villa, so a townhouse question uses Villa. "
         "Sales exclude records DLD flags as outliers, sales under AED 100,000, and non-land sales under AED 150 per sq ft "
@@ -516,7 +634,7 @@ async def answer(question: str, structured, generate, today: date | None = None)
         "sales-weighted averages shown for context, so typical_annual_rent / typical_price is not expected to equal "
         "gross_yield_pct: if both are shown, say the yield is calculated per unit type, not from these two averages."), "sql": " ".join(sql.split()),
                                   "rows_returned": len(rows), "total_matching_records": total,
-                                  "rows": rows[:25]})
+                                  "rows": evidence_rows})
     _LOG.info("dld_query spec=%s rows=%d first=%s", json.dumps(spec)[:600], len(rows), json.dumps(rows[:2], default=str)[:300])
     report("writing", f"Found {total:,} matching records; writing the answer" if total is not None
            else "Calculated from the DLD records; writing the answer")
@@ -528,6 +646,21 @@ async def answer(question: str, structured, generate, today: date | None = None)
             f"top {len(rows)} sorted by {spec['order_by']} {'highest' if spec.get('order_dir') == 'desc' else 'lowest'} first"
         shown = f"{len(rows)} records shown of {total:,} matching in total; describe them as the {label}, " \
                 "and give the total"
-    text = await generate(WRITE_PROMPT.format(question=question, scope=scope, count=shown,
-                                              rows=json.dumps(rows[:25], default=str)), max_output_tokens=600)
+    presentation = "Several rows: a short markdown table."
+    if period:
+        from app.answers.public_language import wants_one_sentence
+
+        if wants_one_sentence(question):
+            period = None
+            presentation = "Give the requested one-sentence summary without a table."
+    if period and rows:
+        presentation = ("A complete table follows automatically. Give a short comparison without a table. "
+                        "Mention missing places or partial calendar periods. Never treat gaps as zero.")
+    text = await generate(WRITE_PROMPT.format(question=question, scope=scope, count=shown, presentation=presentation,
+                                              rows=json.dumps(evidence_rows, default=str)), max_output_tokens=600)
+    if period and rows and text and text.strip():
+        group = "place" if "place" in spec["group_by"] else "community"
+        # The writer can still emit a table. Keep its prose and render the verified rows once.
+        prose = re.sub(r"(?m)^[^\n]*\|[^\n]*\n[ \t|:-]*---[ \t|:-]*\n(?:[^\n]*\|[^\n]*(?:\n|$))*", "", text)
+        return (prose.strip() + "\n\n" + _timeline_table(rows, period, group)).strip()
     return (text or "").strip() or None

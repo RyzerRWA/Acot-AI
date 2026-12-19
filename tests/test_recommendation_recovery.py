@@ -10,6 +10,57 @@ from app.answers.turn_resolve import coalesce_linked_recommendation, requested_a
 from app.retrieval.evidence_capture import capture_evidence
 
 
+def test_supporting_evidence_stays_with_the_same_recommendation_only():
+    from app.answers.turn_resolve import _coalesce_recommendation_evidence, _SEMANTIC_ACTIONS, _CONTEXT_ROUTES
+
+    first, second = "Suggest two completed studios", "Back the picks with sales and rents"
+    question = f"{first}. {second}."
+    common = dict(place="Marina", subject="area", home_type="apartment", beds=0,
+                  budget_aed=980000, ready=True, evidence_sources=["catalog", "sales", "leases"],
+                  deliverables=[{"kind": "source", "quote": second}])
+    source = dict(common, requested_action="recommend", route="delegate", quote=first, record_limit=2)
+    support = dict(common, requested_action="market_evidence", route="market_evidence", quote=second,
+                   metric="source_verification", requested_metric="sales_and_rental_evidence",
+                   depends_on=1, result_mode="reuse", constraints=[{"field": "bedrooms", "operation": "set", "value": "0"}])
+    plan = dict(common, requested_action="recommend", record_limit=2, secondary_actions=["market_evidence"],
+                actions=[source, support], route="delegate")
+    assert plan_contract_issues(question, plan, _SEMANTIC_ACTIONS, _CONTEXT_ROUTES) == ("incompatible_action_dependency",)
+    merged = _coalesce_recommendation_evidence(question, plan)
+    assert merged == {**plan, "actions": [], "secondary_actions": []}
+    assert not plan_contract_issues(question, merged, _SEMANTIC_ACTIONS, _CONTEXT_ROUTES)
+    for edit in ({"beds": 2}, {"months": 3}, {"place": "Other"}, {"stat": "median"},
+                 {"requested_metric": "rental_contract_count"}, {"depends_on": True},
+                 {"budget_aed": 700000}, {"result_positions": [2]}, {"quote": "unrelated"},
+                 {"evidence_sources": ["documents"]}, {"requested_action": "sales_list"},
+                 {"metric": "unit_availability"}, {"constraints": [{"field": "area", "operation": "remove"}]}):
+        different = {**plan, "actions": [source, {**support, **edit}]}
+        assert _coalesce_recommendation_evidence(question, different) is different
+
+
+def test_investment_strengths_match_observed_cohorts_and_preserve_order():
+    from app.answers.recommend import _investment_highlights, format_ranked_picks, rank_projects
+
+    def project(name, price, sales, date, rate):
+        return dict(name=name, key=name, price=price, price_kind="recent_sale", sales_count=sales,
+                    sale_evidence_scoped=True, bedroom_min=2, bedroom_max=2, last_sold_on=date,
+                    recommendation_sale_evidence=dict(statistic="median", window_months=12, bedrooms=2, count=sales),
+                    gross_yield_pct=rate, median_rent_aed=60000, rent_contracts=45)
+
+    rows = [project("Fir", 750000, 7, "2026-09-15", 8), project("Elm", 1000000, 12, "2026-09-01", 6)]
+    ranked = rank_projects(rows, goal="invest", budget_aed=1200000, attach_sales=False)
+    order = [r["name"] for r in ranked["ranked"]]
+    text = format_ranked_picks(ranked, intro="Investment options", goal="invest", budget_aed=1200000, beds=2)
+    assert f"**First in the overall shortlist:** {order[0]}" in text
+    assert "Fir** — most recent recorded sale and lowest median purchase price" in text
+    assert "Elm** — most recorded sales" in text
+    assert text.count("45 lease records") == 2 and "15 Sep 2026" in text
+    assert order == [r["name"] for r in ranked["ranked"]]
+    ranked["ranked"][0]["sales_count"] = ranked["ranked"][1]["sales_count"]
+    assert all("most recorded sales" not in labels for labels in _investment_highlights(ranked["ranked"]))
+    rows[0]["recommendation_sale_evidence"]["window_months"] = 6
+    assert _investment_highlights(ranked["ranked"]) == []
+
+
 def test_recommendation_pick_retains_the_fresh_purchase_scope():
     question = "Find ready studios below AED 900,000. Which would you pick?"
     search = {
@@ -29,6 +80,38 @@ def test_recommendation_pick_retains_the_fresh_purchase_scope():
     assert merged["purpose"] == "investment"
     pick["beds"] = 2
     assert coalesce_linked_recommendation(plan, requested_actions(question, plan)) is None
+
+
+def test_shortlist_reasons_preserve_order_and_compare_only_matching_evidence():
+    from copy import deepcopy
+    from app.answers.recommend import features, _shortlist_reasons
+
+    def item(name, price, rent, rate):
+        return features(dict(name=name, price=price, price_kind="recent_sale", sale_evidence_scoped=True,
+                             bedroom_min=0, bedroom_max=0, median_rent_aed=rent, rent_contracts=16,
+                             gross_yield_pct=rate, recommendation_sale_evidence={
+                                 "statistic": "median", "bedrooms": 0, "window_months": 12}))
+
+    shown = [item("Lake", 800000, 56000, 7), item("Park", 700000, 52500, 7.5),
+             item("Hill", 1000000, 65000, 6.5)]
+    saved = deepcopy(shown)
+    reasons = _shortlist_reasons(shown, "invest", 1200000)
+    assert "middle" in reasons[0] and "gross yield matters most" in reasons[1]
+    assert "less gross rent" in reasons[2]
+    for goal in ("family", "budget", "afford"):
+        reasons = _shortlist_reasons(shown, goal, 1200000)
+        assert all(reasons) and "yield" not in str(reasons)
+        assert ("school commute" in reasons[2]) == (goal == "family")
+    assert shown == saved
+    assert _shortlist_reasons(shown, "invest", 900000) == []
+    assert _shortlist_reasons(shown[:1], "invest", 1200000) == []
+    assert not any(_shortlist_reasons([shown[0], shown[0]], "invest", 1200000))
+    shown[1]["row"]["rent_contracts"] = None
+    assert "yield" not in str(_shortlist_reasons(shown, "invest", 1200000))
+    for field, value in [("bedrooms", 1), ("window_months", 24), ("statistic", "mean")]:
+        mismatch = deepcopy(saved)
+        mismatch[1]["row"]["recommendation_sale_evidence"][field] = value
+        assert _shortlist_reasons(mismatch, "invest", 1200000) == []
 
 
 def test_pending_recommendation_skips_individual_records_rescue(monkeypatch):

@@ -219,7 +219,8 @@ def test_numbered_viewing_request_keeps_scope_and_names_missing_evidence():
         result = run._evidence_metric_turn(question, ConversationMemory(None), decision)
     assert "2 vacant 1-bedroom homes" in result["fast_answer"]
     assert "AED 990,000 all-in" in result["fast_answer"]
-    assert "no dated unit-level confirmation" in result["fast_answer"]
+    assert "viewing time still need confirmation" in result["fast_answer"]
+    assert "written vacancy confirmation dated as of the check" in result["fast_answer"]
     assert not result["structured_summary"]["projects"]
     receipt = next(row["data"] for row in evidence if row["source"] == "viewing_evidence_coverage")
     assert receipt["requested_options"] == 2 and receipt["availability_confirmation_dates"] == []

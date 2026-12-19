@@ -1,4 +1,5 @@
 import asyncio
+import json
 from datetime import date
 from types import SimpleNamespace
 
@@ -204,3 +205,138 @@ def test_future_end_date_is_capped_at_today():
 def test_scope_is_plain_words():
     text = dld_query.describe(spec(filters=[{"field": "bedrooms", "op": "eq", "value": "0"}]), TODAY)
     assert "1 Jan 2026 to 4 Dec 2026" in text and "bedrooms is studio" in text
+
+
+@pytest.mark.parametrize("table", ["sales", "rents"])
+def test_community_alias_does_not_admit_suffix_projects_or_siblings(monkeypatch, table):
+    names = {**NAMES, "project_name_prop_ai": ["OTHER JVC", "JUMEIRAH VILLAGE CIRCLE 2"],
+             "building_name_prop_ai": ["A JVC"], "area_name_prop_ai": ["JUMEIRAH VILLAGE CIRCLE"],
+             "master_project_prop_ai": ["JUMEIRAH VILLAGE CIRCLE", "JUMEIRAH VILLAGE CIRCLE 2"]}
+    monkeypatch.setattr(dld_query, "_names_in_window", lambda *a: names)
+    sql, args = dld_query.compile_spec(spec(table=table, places=["JVC", "Jumeirah Village Circle"]), TODAY)
+    assert args == [["JUMEIRAH VILLAGE CIRCLE"], "2026-01-01", "2026-12-05"]
+    assert "master_project_prop_ai = any" in sql and "area_name_prop_ai" not in sql
+    names["master_project_prop_ai"] = []
+    names["area_name_prop_ai"] = []
+    assert place_values("JVC") == []
+
+
+def test_district_retains_its_own_scope(monkeypatch):
+    monkeypatch.setattr(dld_query, "_resolved", lambda _: "Jumeirah Village Circle")
+    sql, args = dld_query.compile_spec(spec(places=["Al Barsha South Fourth"]), TODAY)
+    assert "area_name_prop_ai = any" in sql and "master_project_prop_ai" not in sql
+    assert args[0] == ["AL BARSHA SOUTH FOURTH"]
+
+
+def test_abbreviation_requires_a_matching_full_community(monkeypatch):
+    names = {**NAMES, "master_project_prop_ai": ["JUMEIRAH BEACH RESIDENCE - JBR", "UNRELATED - JBR"]}
+    monkeypatch.setattr(dld_query, "_names_in_window", lambda *a: names)
+    assert place_values("JBR") == place_values("Jumeirah Beach Residence") == ["JUMEIRAH BEACH RESIDENCE - JBR"]
+
+
+def test_market_signals_accept_verified_compound_label(monkeypatch):
+    from app.answers import area_comparison
+    from app.retrieval import propai_catalog
+
+    label = "Jumeirah Beach Residence - JBR"
+    monkeypatch.setattr(propai_catalog, "exact_sales_area", lambda p: (label, "master") if p.upper() == label.upper() else None)
+    monkeypatch.setattr(area_comparison, "market_signals", lambda scope: scope)
+    assert area_comparison.community_market_signals("jbr") == (label, "master")
+
+
+@pytest.mark.parametrize("op,value,expected", [
+    ("eq", "JvC", ["JUMEIRAH VILLAGE CIRCLE"]),
+    ("in", "JVC, JVT", ["JUMEIRAH VILLAGE CIRCLE", "JUMEIRAH VILLAGE TRIANGLE"]),
+    ("ne", "JVT", ["JUMEIRAH VILLAGE TRIANGLE"]),
+])
+def test_explicit_community_filter_resolves_aliases(op, value, expected):
+    sql, args = dld_query.compile_spec(spec(filters=[dict(field="community", op=op, value=value)]), TODAY)
+    assert args[-1] == expected and ("<> all" in sql) == (op == "ne")
+
+
+@pytest.mark.parametrize("period", ["month", "quarter", "year"])
+@pytest.mark.parametrize("place_first", [True, False])
+def test_chronological_comparisons_preserve_both_places(period, place_first):
+    groups = ["place", period] if place_first else [period, "place"]
+    request = spec(places=["jvc", "jvt"], group_by=groups)
+    sql, args = dld_query.compile_spec(request, TODAY)
+    assert ("order by 2, 1" if place_first else "order by 1, 2") in sql
+    assert sql.count("%s") == len(args) and int(sql.split(" limit ")[-1]) >= 26
+    for change in [dict(order_by="metric_1"), dict(mode="rows"), dict(places=["jvc"])]:
+        assert dld_query.compile_spec({**request, **change}, TODAY)[0].endswith("limit 5")
+
+
+def test_both_writer_and_review_receive_complete_timeline(monkeypatch):
+    from app.retrieval.evidence_capture import capture_evidence
+
+    request = spec(places=["jvc", "jvt"], group_by=["place", "month"], date_from="2025-12-04")
+    rows = [dict(place=name, month=f"{2025 + (i + 11) // 12}-{(i + 11) % 12 + 1:02d}-01",
+                 metric_1_count_none=100 + i) for i in range(13) for name in request["places"]]
+    monkeypatch.setattr(dld_query, "fetch", lambda *args: rows)
+
+    async def structured(*args):
+        return json.dumps(request)
+
+    async def writer(prompt, **kwargs):
+        assert len(json.loads(prompt.rsplit("): ", 1)[1])) == 26
+        return "Recorded apartment sales."
+
+    with capture_evidence() as receipts:
+        text = asyncio.run(dld_query.answer("Compare monthly sales", structured, writer, TODAY))
+    assert len(receipts[-1]["data"]["rows"]) == 26
+    from app.answers.response_validation import evaluation_payload
+
+    prepared = {"response_judge_evidence": {"retrieval_receipts": receipts}}
+    review = evaluation_payload("Compare monthly sales", {}, prepared, text, "en")
+    data = review["evidence"]["verified_handler_evidence"]["retrieval_receipts"][0]["data"]
+    assert data["period_columns"] == ["place", "count"]
+    assert data["period_values"]["2026-12-01"] == [["jvc", 112], ["jvt", 112]]
+    brief = asyncio.run(dld_query.answer("Compare monthly sales in one sentence", structured, writer, TODAY))
+    assert brief == "Recorded apartment sales."
+    async def verbose_writer(*args, **kwargs):
+        return "Recorded sales.\n\n| Month | Sales |\n|---|---:|\n| Dec 2025 | 100 |\n\nPartial month."
+
+    deduplicated = asyncio.run(dld_query.answer("Compare monthly sales", structured, verbose_writer, TODAY))
+    assert deduplicated.count("| Month |") == 1 and "Partial month." in deduplicated
+    assert "| Dec 2026 | 112 | 112 |" in deduplicated
+    assert "| Dec 2025 | 100 | 100 |" in text and "| Dec 2026 | 112 | 112 |" in text
+    rows[:] = rows * 5
+    assert "shorter period" in asyncio.run(dld_query.answer("Compare monthly sales", structured, writer, TODAY))
+
+
+def test_missing_period_value_is_not_a_zero():
+    rows = [dict(place="A", month="2026-01-01", median_price=234567.5),
+            dict(place="B", month="2026-02-01", median_price=345678)]
+    text = dld_query._timeline_table(rows, "month", "place")
+    assert "median price (AED)" in text and "| Jan 2026 | 234,567.5 | — |" in text
+    assert "| Feb 2026 | — | 345,678 |" in text
+
+
+def test_community_rankings_use_figures_and_page_keys_from_the_same_view(monkeypatch):
+    from app.listings import tools
+
+    def fetch(sql, params):
+        assert "public.propai_master_stats" in sql and "mode()" not in sql
+        return [dict(area="Harbour Point", k="HARBOUR POINT", sales_12m=201, median_price=800000,
+                     median_rent=45000, rent_contracts=104, median_ppsf=1234)]
+
+    monkeypatch.setattr(tools, "fetch", fetch)
+    for rank in (tools.top_areas_by_sales, tools.top_areas_by_cheapest, tools.top_areas_by_rent):
+        row, = rank(1)
+        assert (row["area"], row["official_area"], row["sales_12m"]) == ("Harbour Point", "HARBOUR POINT", 201)
+
+
+@pytest.mark.parametrize("level,column", [("master", "master_project_prop_ai"), ("area", "area_name_prop_ai")])
+def test_market_summary_uses_the_same_level_for_sales_and_rents(monkeypatch, level, column):
+    from app.answers import area_comparison
+    from app.retrieval import propai_catalog
+
+    def fetch(sql, params):
+        assert sql.count(f"upper({column})") == 2 and params == ("Harbour Point", "Harbour Point")
+        return [{"sales": 102, "current_year": 2026}]
+
+    monkeypatch.setattr(propai_catalog, "exact_sales_area", lambda _: ("Harbour Point", level))
+    monkeypatch.setattr(area_comparison, "fetch", fetch)
+    assert area_comparison.community_market_signals("HP")["sales_12m"] == 102
+    monkeypatch.setattr(propai_catalog, "exact_sales_area", lambda _: None)
+    assert area_comparison.community_market_signals("unknown") is None

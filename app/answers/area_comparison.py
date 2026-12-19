@@ -116,14 +116,44 @@ def official_area(name: str) -> str | None:
     return _official[name]
 
 
-def market_signals(official: str) -> dict | None:
-    """Compute area metrics from recorded sales and registered rents."""
+def community_market_signals(place: str) -> dict | None:
+    """Keep the requested geographic level for both sides of a market summary."""
+    from app.retrieval.propai_catalog import canonical_area_name, exact_sales_area
+
+    scope = exact_sales_area(place)
+    if not scope:
+        # Some catalogue keys append the registered abbreviation to the full name.
+        # Only accept a full catalogue match, never a suffix alone.
+        canonical = canonical_area_name(place)
+        for short, full in ALIASES.items():
+            if len(short) <= 4 and full.casefold() == canonical.casefold():
+                match = exact_sales_area(f"{canonical} - {short}")
+                if match and match[1] == "master":
+                    scope = match
+                    break
+    return market_signals(scope)
+
+
+def market_signals(official: str | tuple[str, str] | None) -> dict | None:
+    """Accept a resolved catalogue scope or a legacy explicit registry district."""
+    from app.retrieval.propai_catalog import _CATALOG_LABELS, _REGISTERED_SALE_MASTERS
+
+    if not official:
+        return None
+    label, level = (official, "area") if isinstance(official, str) else official
+    column = {"master": "master_project_prop_ai", "area": "area_name_prop_ai"}.get(level)
+    if not column:
+        return None
+    mapped = _CATALOG_LABELS.get(label.casefold())
+    if mapped and mapped[1] == level:
+        label = mapped[0]
+    sale_label = _REGISTERED_SALE_MASTERS.get(label.casefold(), label) if level == "master" else label
     rows = fetch(
         f"""
         with sales as (
             select instance_date, sale_price, price_per_sqft, property_sub_type_en, development_status
             from public.propai_sales
-            where upper(area_name_prop_ai) = upper(%s) and {CLEAN_SALE}
+            where upper({column}) = upper(%s) and {CLEAN_SALE}
               and instance_date >= current_date - interval '48 months'
         ), recent as (
             select * from sales where instance_date >= current_date - interval '12 months'
@@ -149,7 +179,7 @@ def market_signals(official: str) -> dict | None:
              having count(*) >= 30) as median_price,
             (select percentile_cont(0.5) within group (order by annual_amount)::float8
              from public.propai_rents
-             where upper(area_name_prop_ai) = upper(%s) and property_type = 'Apartment'
+             where upper({column}) = upper(%s) and property_type = 'Apartment'
                and deleted_at is null and coalesce(outlier_flag, '') <> 'True' and annual_amount > 0
                and contract_start_date between current_date - interval '12 months' and current_date
              having count(*) >= 30) as median_rent,
@@ -159,7 +189,7 @@ def market_signals(official: str) -> dict | None:
              from growth_sample where not current_window having count(*) >= 30) as old_flat_psf,
             extract(year from current_date)::int as current_year
         """,
-        (official, official),
+        (sale_label, label),
     )
     row = rows[0] if rows else {}
     if not row.get("sales"):

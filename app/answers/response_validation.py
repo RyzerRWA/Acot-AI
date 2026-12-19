@@ -311,12 +311,12 @@ def deterministic_conflicts(prepared, answer, *, requirements=None):
 
 def is_verified_area_browse(question, prepared, answer, language):
     """Accept an unchanged, SQL-backed catalog page for a plain area browse."""
-    from app.answers.public_language import public_answer_text
+    from app.answers.public_language import review_text
     from app.retrieval.propai_catalog import known_dubai_label
 
     match = re.fullmatch(r"\s*(?:please\s+)?(?:show(?: me)?|list|find(?: me)?)\s+(?:the\s+)?(?:projects|properties|developments)\s+in\s+(.+?)\s*[.!?]?\s*", question, re.I)
     if (language != "en" or not match or not prepared.get("use_fast") or prepared.get("companion_suffix")
-            or answer != public_answer_text(prepared.get("fast_answer") or "") or not answer
+            or answer != review_text(prepared.get("fast_answer") or "") or not answer
             or prepared.get("requirements") or prepared.get("response_judge_requirements")):
         return False
     area = known_dubai_label(match[1])
@@ -351,12 +351,12 @@ def is_verified_area_browse(question, prepared, answer, language):
 
 def verified_template_verdict(prepared, answer, payload, reviewed):
     """Adjudicate factual wording disputes only for unchanged, evidence-rendered text."""
-    from app.answers.public_language import public_answer_text
+    from app.answers.public_language import review_text
 
     if (payload["language"] != "en" or payload["one_sentence_requested"] or not prepared.get("use_fast")
             or payload["deterministic"]["conflicts"] or prepared.get("companion_suffix")):
         return None
-    if answer != public_answer_text(prepared.get("fast_answer") or ""):
+    if answer != review_text(prepared.get("fast_answer") or ""):
         return None
     handler = prepared.get("advice_kind")
     receipts = (prepared.get("response_judge_evidence") or {}).get("retrieval_receipts") or []
@@ -545,7 +545,8 @@ def limitation(prepared, stage, language):
                   if item.get("role") == "target" and item.get("kind") in {"area", "project", "developer"})
     subjects = list(dict.fromkeys(
         item.strip() for item in scopes if isinstance(item, str)
-        and re.fullmatch(r"[\w .’'&/-]{2,80}", item.strip()) and item.strip().casefold() in question.casefold()
+        and re.fullmatch(r"[\w .’'&/-]{2,80}", item.strip())
+        and (item.strip().casefold() in question.casefold() or item == prepared.get("resolved_market_area"))
     ))
     subject = " and ".join(f"**{value}**" for value in subjects[:2])
     category = {
@@ -557,49 +558,51 @@ def limitation(prepared, stage, language):
                             "data_retrieval": "records"}.get(stage)
     if language == "hi":
         if category in {"sales", "rents", "records"}:
-            return "मैं माँगी गई शर्तों के अनुसार रिकॉर्ड की पुष्टि नहीं कर सका।"
+            return "सही रिकॉर्ड की पुष्टि के लिए कृपया प्रोजेक्ट का नाम या लेनदेन की तारीख बताएं।"
         if category == "calculation":
-            return "मैं दी गई संख्याओं से इस गणना की पुष्टि नहीं कर सका।"
+            return "सही गणना के लिए कृपया रकम और लागू अवधि की पुष्टि करें।"
         if metric == "pre_handover_rental_income":
             return ("निर्माणाधीन घर से सामान्य किराया उसके तैयार होने और कब्ज़ा मिलने से पहले नहीं मिलेगा। "
                     "अगर उससे पहले किराया चाहिए, तो समय पर किराये पर दिया जा सकने वाला तैयार घर देखें।")
         return "इस अनुरोध में पहले किस जानकारी की पुष्टि चाहिए—संपत्ति, खर्च या किसी खास समय की जानकारी?"
     if metric in {"unit_comparison", "unit_level_evidence_for_noise_liquidity_and_tenant_demand"} or plan.get("metric") == "unit_comparison":
         where = f" for {subject}" if subject else ""
-        return (f"I couldn’t complete the matched sales and lease comparison{where}. "
-                "Repeat sales and registered leases can show market activity. The exact buildings and units are "
-                "needed to check noise, time to sell and vacancy.")
+        return (f"A fair comparison{where} needs sales and leases for similar homes. "
+                "Repeat sales and registered leases show market activity. To check noise, time to sell "
+                "and vacancy, please share the building names and unit numbers.")
     if metric in {"appreciation", "resale_price_growth", "capital_appreciation", "price_growth"}:
         where = f" for {subject}" if subject else ""
-        return (f"I couldn’t verify comparable completed-home sale trends{where}. A growth comparison needs "
-                "consistent property and time cohorts. Check comparable resales and unsold supply when testing either investment case.")
+        return (f"To compare price growth{where}, we need resale prices for similar completed homes over the same period. "
+                "Also check how many comparable homes are still for sale.")
     if note := prepared.get("search_edit_note"):
         target = f" in {subject}" if subject else ""
         scope = ", ".join(prepared.get("search_edit_scope") or [])
-        filters = f" using these filters: **{scope}**." if scope else " under your revised filters."
-        return f"I couldn’t verify a currently available home{target}{filters}\n\n{note}"
+        filters = f" matching **{scope}**" if scope else " matching your revised filters"
+        return f"A dated unit listing would help confirm availability{target} for a home{filters}.\n\n{note}"
     if prepared.get("advice_kind") == "net_income_comparison":
-        return ("I couldn’t verify a net-income ranking. Compare the annual rent for equivalent units after vacancy, "
-                "then subtract service charges, maintenance and management fees. The difference in those costs can reverse the ranking.")
+        return ("A reliable net-income ranking needs the annual rent and costs for comparable homes. "
+                "Allow for vacancy, then subtract service charges, maintenance and management fees. "
+                "These costs can change which home earns more.")
     if subject and action in {"search", "project_browse", "recommend"} and category != "availability":
-        return f"I couldn’t confirm the project results for {subject} in this search."
+        return f"The project results for {subject} need a fresh check against your search criteria."
     if subject and (action == "all_in_search" or category == "availability"):
-        return (f"I couldn’t verify a match for {subject} under your requested filters. "
-                "A dated listing for the specific unit would help confirm the price and availability.")
+        return (f"A dated listing for the specific unit in {subject} would help confirm its price, "
+                "availability and fit with your requirements.")
     if subject and action == "area_comparison":
-        return (f"I couldn’t verify a comparable result for {subject}. "
-                "The comparison needs records for both areas using the same metric, property type, and period.")
+        return (f"A fair comparison for {subject} needs records covering the same measure, "
+                "property type and period in each area.")
+    target = f" for {subject}" if subject else ""
     return {
-        "availability": "I couldn’t confirm the requested unit’s availability. I would need dated confirmation for that unit and, for a viewing, an agreed time.",
-        "listing_history": "I couldn’t verify the time from first listing to sale. That requires the first listing date and completed sale date linked to the same unit.",
-        "occupancy": "I couldn’t verify the occupancy figure. It requires dated occupancy and eligible unit counts for the same properties.",
-        "document": "I couldn’t verify the requested detail. A matching official document for the exact property would help confirm it.",
-        "sales": "I couldn’t verify the recorded sales for the requested filters. A project identifier or transaction reference would help me check the exact scope.",
-        "rents": "I couldn’t verify registered leases for those filters. A building or contract reference would help narrow the lookup.",
-        "records": "I couldn’t verify the requested records. Which building or dated record should I use to check this comparison?",
-        "calculation": "I couldn’t verify the calculation with the stated assumptions. Which amounts and dates should I use as inputs?",
-        "conversation": "I couldn’t verify that detail from this conversation. Please restate the detail you want me to use.",
-    }.get(category, "I couldn’t verify an answer for this request. Which property, figure, or decision should I address first?")
+        "availability": "A dated confirmation from the agent or developer establishes whether the unit is available. A viewing also needs an agreed time.",
+        "listing_history": f"To measure time on the market{target}, we need the first listing date and completed sale date for the same unit.",
+        "occupancy": f"To calculate occupancy{target}, we need the number of occupied homes and the total eligible homes on the same date.",
+        "document": f"An official document for the exact property would help confirm the requested detail{target}.",
+        "sales": f"A project ID or transaction reference would help confirm the recorded sales{target} that match your filters.",
+        "rents": f"A building or contract reference would help confirm the registered leases{target} that match your filters.",
+        "records": f"To verify the requested records{target}, which building or dated record should I use?",
+        "calculation": "A reliable calculation depends on matching the amounts to the right period. Please confirm the figures and dates to use.",
+        "conversation": "Which earlier detail would you like me to use for this answer?",
+    }.get(category, "Which property, figure or decision should I focus on first to verify an answer for you?")
 
 
 def reconcile_recommendation_comparisons(prepared, answer):
@@ -690,12 +693,22 @@ KEEP_CAVEAT = ("\n\n_Note: this answer is drawn from the records on file, but pa
 _ALREADY_LIMITATION = re.compile(r"\s*I (?:couldn|could not|can(?:no|['’])t)|\s*I can [^.]{0,80}\bbut not\b", re.I)
 
 
+def _prepared_limitation(prepared, answer):
+    """Keep the same caveat exclusion for the reworded built-in limitations."""
+    if not prepared.get("fast_answer") or not answer.startswith(prepared["fast_answer"]):
+        return False
+    return answer.startswith((
+        "A matching project in ", "Viewings for vacant ", "Possession dates for ",
+        "To confirm the occupancy figure, first identify the report.",
+    )) or (prepared.get("evidence_limitation_metric") and answer.startswith(("To confirm ", "Availability for **")))
+
+
 def keep_with_caveat(review, prepared, answer, question) -> bool:
     from app.answers.project_facts import has_unverified_numbers
 
     if not review or not prepared or not answer or review.get("stage") in _UNDERSTANDING_STAGES:
         return False
-    if _ALREADY_LIMITATION.match(answer):  # a dead end gains nothing from a caveat
+    if _ALREADY_LIMITATION.match(answer) or _prepared_limitation(prepared, answer):
         return False
     checks = review.get("checks") or {}
     if any(checks.get(key) != "pass" for key in ("facts", "faithfulness", "hallucinations")):

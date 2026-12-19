@@ -107,6 +107,45 @@ _ACTION_ROUTES = {
 _CONVERSATION_ACTIONS = frozenset({"recall", "acknowledge", "brief_create", "brief_update", "brief_review", "brief_check"})
 
 
+def _normalize_portfolio_target(question, plan):
+    """A location shared by two purchase options is not itself a comparison pair."""
+    if (plan.get("requested_action") != "area_comparison"
+            or plan.get("calculation") not in (None, "portfolio_split")
+            or plan.get("task_relation") not in (None, "new", "switch")
+            or plan.get("subject") not in (None, "area", "unspecified")
+            or plan.get("ready") is False
+            or any(plan.get(k) for k in ("actions", "secondary_actions", "areas_add", "areas_remove",
+                                         "result_positions", "record_limit", "metric", "recall_fields"))):
+        return plan
+    fields = {op.get("field") for op in plan.get("operands") or () if isinstance(op, dict)}
+    if not {"total_budget", "unit_count", "alternative_count"} <= fields:
+        return plan
+    # Never widen a named community, project, dated cohort or extra filter to Dubai.
+    for entity in plan.get("entities") or ():
+        if entity.get("kind") == "property_type":
+            continue
+        if entity.get("kind") != "area" or str(entity.get("name")).strip().casefold() != "dubai":
+            return plan
+    for constraint in plan.get("constraints") or ():
+        if constraint.get("field") not in {"bedrooms", "property_type", "budget_aed"} or constraint.get("operation") not in {"set", "lte"}:
+            return plan
+    from app.answers.finance_calc import _scenario_inputs
+
+    candidate = dict(plan, requested_action="calculate", route="buyer_calculation",
+                     calculation="portfolio_split", subject="unspecified", task_relation="new")
+    inputs = _scenario_inputs(question, candidate)
+    if not inputs:
+        return plan
+    options = inputs["portfolio_options"].values()
+    allowed = {"bedrooms": {str(o["beds"]) for o in options if not o.get("illustrative")},
+               "property_type": {o["property_type"] for o in options},
+               "budget_aed": {str(int(inputs["total_budget"]))}}
+    if plan.get("budget_aed") not in (None, inputs["total_budget"]) or any(
+            str(c.get("value")).casefold() not in allowed[c["field"]] for c in plan.get("constraints") or ()):
+        return plan
+    return candidate
+
+
 def normalize_buyer_route(question, decision):
     """A buyer statement may supply context for a separate, explicitly planned operation."""
     if not decision or decision.get("route") != "buyer_statement":
@@ -192,6 +231,7 @@ def _context_schema() -> dict:
         "requested_action": {"type": ["string", "null"], "enum": [*sorted(_SEMANTIC_ACTIONS), None]},
         "secondary_actions": {"type": "array", "items": {"type": "string", "enum": sorted(_SEMANTIC_ACTIONS)}},
         "requested_metrics": {"type": "array", "items": {"type": "string", "enum": list(PROJECT_RECORD_METRICS)}},
+        "sales_group_by": {"type": ["string", "null"], "enum": ["month", "quarter", "year", None]},
         "result_positions": {"type": "array", "items": {"type": "integer"}},
         "evidence_sources": {"type": "array", "items": {"type": "string", "enum": list(_SEMANTIC_SOURCES)}},
         "entities": {"type": "array", "items": {"type": "object", "properties": {
@@ -220,7 +260,8 @@ def _context_schema() -> dict:
         "school": ("walk", "bus", "any"), "home_type": ("apartment", "townhouse", "villa", "any"),
         "definition": ("gross_yield", "net_yield"), "metric": tuple(REQUIREMENTS),
         "share_kind": ("occupied", "vacant"),
-        "calculation": ("equal_exit_cost", "cash_vs_financed", "service_charge_cap", *CALCULATIONS),
+        "calculation": ("equal_exit_cost", "cash_vs_financed", "service_charge_cap",
+                        "portfolio_split", "purchase_cash_scenario", "handover_break_even", *CALCULATIONS),
         "purpose": ("family_home", "owner_occupation", "investment", "holiday_home", "rental_home"),
         "result_mode": ("start", "advance", "reuse"),
         "subject": SUBJECT_TYPES, "sale_order": SALE_ORDERS,
@@ -240,7 +281,7 @@ def _context_schema() -> dict:
         key: fields[key] for key in (
             "route", "information_source", "requested_action", "subject", "place", "project", "developer",
             "beds", "budget_aed", "ready", "record_limit", "result_page", "result_positions", "months", "month", "year", "stat", "attribute",
-            "requested_metric", "requested_metrics", "metric", "calculation", "operands", "constraints", "entities", "home_type", "stat_evidence", "sale_order", "order_evidence",
+            "requested_metric", "requested_metrics", "sales_group_by", "metric", "calculation", "operands", "constraints", "entities", "home_type", "stat_evidence", "sale_order", "order_evidence",
             "task_relation", "scope", "result_mode", "qualifiers", "timing", "evidence_sources",
             "recall_fields", "recall_evidence", "recall_anchor", "deliverables", "include_typical", "canonical_question",
         )
@@ -279,6 +320,9 @@ async def resolve_contextual_turn(question, memory, llm_generate, *, review=None
         market["page_started"] = True
     last = getattr(memory, "last_user_question", None)
     context = {"message": question}
+    scenario = getattr(memory, "finance_scenario", None) or {}
+    if scenario.get("strategy_inputs"):
+        context["active_financial_scenario"] = scenario
     if state.get("action") == "recommend" and (state.get("last_result") or {}).get("communities"):
         context["recommended_communities"] = state["last_result"]["communities"]
     focused_project = (getattr(memory, "active_entities", None) or {}).get("project")
@@ -420,6 +464,9 @@ those records, use task_relation=switch and retain relevant scope unless the buy
 Group dependent operations when a single evidence result answers them. For a count accompanying a rental statistic,
 keep the count within the identical lease population; never route it to recorded property sales. A record date and
 its age can be answered from the same dated record; do not create an unrelated freshness query for its age.
+For a project recommendation, supporting sale and lease evidence, reasons and practical checks for the picks
+belong to recommend itself. Preserve them in evidence_sources and deliverables. Do not create a dependent
+market_evidence action for this support. Keep independent record requests, comparisons, periods and calculations separate.
 When a buyer asks for a new project search and also asks to compare or choose among the projects that search
 will return, include both actions in actions. Put search first, with its full filters and page size. Put
 project_comparison next with depends_on set to the one-based index of that search. Quote each request
@@ -737,6 +784,43 @@ The area_sales and project_browse actions handle simple follow-ups on an active 
   all-in amount is only a constraint. Delegate to comparison or advice. Never treat requested answer tasks as unit features.
 - buyer_calculation: use for these supported comparisons when the buyer gives the inputs. Quote one narrow exact
   phrase per operand in basis and use a normalized number for value (AED amounts in dirhams, rates in percentage points).
+  For these standalone financial decisions use requested_action=calculate, route=buyer_calculation, even when
+  phrased as advice. Supply operands from this message only. Do not invent missing rates, rents or dates.
+  portfolio_split: compare two ways to spend one total purchase budget on homes, at least one with multiple units.
+  When the alternatives are groups of homes within one city, compare the purchase options with portfolio_split
+  even if the buyer asks about income, yield or risks. Use area_comparison when the alternatives are communities.
+  Supply total_budget, unit_count (first option) and alternative_count (second option), in the user's order.
+  Quote each whole option separately in its count basis, including quantity, bedroom category and property type.
+  Count homes, not bedrooms. A single home has count 1. Keep option-specific bedrooms and types out of shared filters.
+  A complete new budget and different home options start a fresh portfolio without prior vacancy assumptions.
+  Use scope=continue if the customer explicitly carries earlier assumptions into a new pair.
+  A budget edit keeps the strategy. For equal annual vacancy across all options use vacancy_months
+  per home per year. Do not apply one property's vacancy to all homes.
+  purchase_cash_scenario: cash available towards a deposit versus staged off-plan payments, without quoted
+  purchase prices or payment terms. Supply available_cash. Cash on hand is not a purchase price.
+  handover_break_even: compare quoted ready and off-plan prices with optional handover duration, without income or loan inputs.
+  Supply ready_price and alternative_price, quoting each option label together with its own price.
+  Start these with a fresh, unscoped comparison without other financial inputs or all-in costs.
+  Within active_financial_scenario, strategy_inputs are prior inputs. scenario_results are conditional examples,
+  never new user inputs, approved loans or current offers. Use them only for related follow-ups. An explanation
+  or next calculation may refer to these results without editing the original scenario. New tasks start fresh.
+  For an edit to active_financial_scenario, keep its calculation, task_relation=continue, route=buyer_calculation
+  and requested_action=calculate. Quote ONLY the changed inputs in operands, never copy unchanged values.
+  For portfolio edits use unit_count or alternative_count for the changed option. For a budget change use
+  total_budget with the stated amount only. Set budget_op=increase or decrease for a change BY that amount,
+  and budget_op=set for a new total, including raising or lowering TO a total. Never supply a computed total.
+  For cash scenarios use available_cash, deposit_pct
+  (initial payment as percentage of price), reserve_pct (percentage of cash) or reserve_aed (fixed amount).
+  For a monthly mortgage payment on the active purchase_cash_scenario balance, or rent coverage and cash flow
+  after that payment, continue purchase_cash_scenario with requested_action=calculate and route=buyer_calculation.
+  Supply only new mortgage_rate_pct (annual percentage points, quote the rate with its role), mortgage_years
+  (whole term in years), annual_rent and annual_expenses (quote each amount with its annual unit and role).
+  Do not supply a calculated principal as a user input. Keep independent loans, interest-only or changing rates,
+  other properties and different income periods on their existing paths.
+  For handover use ready_price, alternative_price, wait_months or wait_years in the stated unit, without conversion.
+  For a change BY a duration use add_wait_months, add_wait_years, subtract_wait_months or subtract_wait_years.
+  Quote the direction and positive duration together. A change TO a total uses wait_months or wait_years.
+  Never calculate the new total yourself. Keep other increments and unsupported assumptions on existing routes.
   For equal_exit_cost the options have equal exit prices and annual net cash flows. Provide ready_price, alternative_price,
   ready_income, alternative_income and years. If the alternative earns nothing, quote that fact as the zero basis.
   For cash_vs_financed compare cash with a specified interest-only loan and common purchase fees. Provide
@@ -786,6 +870,10 @@ ordinary recall and instructions to say what remains unverified. Omit a delivera
 operation or asks which records meet the already captured filters. Use clarification only if the user asks ACOT
 to ask a clarification question, not for answering what information or proof would be needed. Fill the original typed fields and operands first.
 If changing only the area on an existing task, copy the exact new area into place and mark task_relation=continue.
+For community sales comparisons requesting separate results per calendar month, quarter or year, set
+sales_group_by to that unit, requested_action=area_comparison, information_source=market and put sale_count
+and median_sale_price in requested_metrics when requested. Regrouping the same areas is task_relation=continue.
+The grouping is independent of the time window. Use null for a single whole-period result or unrelated tasks.
 A date interval such as two named months or exact days is not a whole calendar year. Set both from_date and to_date
 constraints (ISO YYYY-MM-DD, inclusive) and leave year/month/months null. A later area or bedroom edit retains the
 exact dates. For all bedroom counts use bedrooms=clear, not beds=0 (which means studio).
@@ -842,6 +930,8 @@ Conversation input:
     from app.answers.analytical_context import coalesce_area_comparison
 
     result = coalesce_area_comparison(result)
+    result = _normalize_portfolio_target(question, result)
+    result = _coalesce_recommendation_evidence(question, result)
     action = result.get("requested_action")
     if action in {"area_comparison", "project_comparison"}:
         targets = {kind: {row["name"].casefold() for row in result.get("entities") or []
@@ -934,6 +1024,7 @@ def contextual_market_resolution(question, memory, decision):
                      if e.get("kind") in {"area", "project"} and e.get("role") in {"target", "replace", "exclude"}]
     implicit_sales_place = (
         action in sales_actions and state.get("action") in sales_actions | {"search"}
+        and decision.get("task_relation") != "new"
         and state.get("place") and decision.get("information_source") == "market"
         and decision.get("subject") not in {"named_project", "shown_projects"}
         and not decision.get("place") and not decision.get("project") and not decision.get("developer")
@@ -954,7 +1045,7 @@ def contextual_market_resolution(question, memory, decision):
             result["catalog_place_level"] = state["catalog_place_level"]
         result["implicit_sales_place"] = True
     if (action in sales_actions and state.get("action") in sales_actions
-            and (decision.get("task_relation") == "continue" or implicit_sales_place)
+            and decision.get("task_relation") == "continue"
             and (continuing or not decision.get("place") or decision["place"].casefold() == str(state.get("place") or "").casefold())):
         for key in ("place", "catalog_place_level", "beds", "budget_aed", "month", "year", "sales_window"):
             if state.get(key) is not None:
@@ -1031,6 +1122,59 @@ def requested_actions(question, decision):
         actions = [item for item in actions if item["requested_action"] != "sales_list"
                    or item["quote"].casefold() not in chart_quotes]
     return actions
+
+
+def _coalesce_recommendation_evidence(question, plan):
+    """Recover only a redundant evidence step already covered by the parent shortlist."""
+    actions = plan.get("actions") or []
+    if (plan.get("requested_action") != "recommend" or len(actions) != 2
+            or plan.get("secondary_actions") != ["market_evidence"]
+            or not all(isinstance(item, dict) for item in actions)):
+        return plan
+    source, support = actions
+    if (source.get("requested_action") != "recommend" or source.get("depends_on") is not None
+            or support.get("requested_action") != "market_evidence" or support.get("depends_on") != 1
+            or support.get("result_mode") != "reuse" or support.get("metric") not in (None, "source_verification")
+            or support.get("requested_metric") not in (None, "sales_evidence", "rental_evidence",
+                                                       "sales_and_rental_evidence", "rental_and_sales_evidence")):
+        return plan
+    from app.answers.semantic_contract import plan_contract_issues
+    from app.answers.market_evidence import asks_to_verify_unidentified_source
+
+    if (plan_contract_issues(question, plan, _SEMANTIC_ACTIONS, _CONTEXT_ROUTES)
+            != ("incompatible_action_dependency",) or asks_to_verify_unidentified_source(question)):
+        return plan
+    evidence = set(support.get("evidence_sources") or ())
+    if (not evidence.intersection({"sales", "leases"}) or evidence - {"catalog", "sales", "leases", "guidance"}
+            or evidence - set(plan.get("evidence_sources") or ())
+            or evidence - {"guidance"} - set(source.get("evidence_sources") or ())):
+        return plan
+    # No extra metrics, dates, selections or edits may disappear into a recommendation.
+    fields = ("requested_metrics", "result_positions", "result_page", "months", "month", "year",
+              "stat", "attribute", "sales_group_by", "calculation", "operands", "qualifiers",
+              "timing", "sale_order", "include_typical", "recall_fields")
+    for item in (source, support):
+        if (any(item.get(field) for field in fields)
+                or any(item.get(k) is not None and item[k] != plan.get(k) for k in
+                       ("place", "project", "developer", "home_type", "beds", "ready", "budget_aed", "record_limit"))
+                or any(entity not in (plan.get("entities") or ()) for entity in item.get("entities") or ())
+                or any(d not in (plan.get("deliverables") or ()) for d in item.get("deliverables") or ())):
+            return plan
+        for edit in item.get("constraints") or ():
+            if edit in (plan.get("constraints") or ()):
+                continue
+            key = {"area": "place", "property_type": "home_type", "bedrooms": "beds"}.get(edit.get("field"))
+            if (not key or plan.get(key) is None or edit.get("operation") != "set"
+                    or str(edit.get("value")).casefold() != str(plan[key]).casefold()):
+                return plan
+    if (source.get("requested_metric") not in (None, plan.get("requested_metric"))
+            or source.get("metric") not in (None, plan.get("metric"))
+            or source.get("subject") != plan.get("subject")
+            or support.get("subject") not in ("shown_projects", source.get("subject"))
+            or not any(d.get("kind") == "source" and d.get("quote") and d["quote"] in support["quote"]
+                       for d in plan.get("deliverables") or ())):
+        return plan
+    return {**plan, "actions": [], "secondary_actions": []}
 
 
 def coalesce_linked_recommendation(decision, actions):
@@ -1153,7 +1297,8 @@ def single_action_decision(decision, actions, *, question=None):
             # The verified record already provides the date used to compute its age.
             return {**decision, "actions": []}
     item["route"] = _ACTION_ROUTES.get(action, item.get("route"))
-    return {**(decision or {}), **item, "actions": []}
+    merged = {**(decision or {}), **item, "actions": []}
+    return _normalize_portfolio_target(question, merged) if question else merged
 
 
 _SALE_FRESHNESS_METRICS = frozenset({

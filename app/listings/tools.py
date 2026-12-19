@@ -1148,26 +1148,18 @@ def search_brochures(raw, pgvector=None) -> ToolResult:
 
 # ---------------------------------------------------------------- sales by area
 
-_popular_names: dict[str, str] = {}
+# A registry district can contain several communities. Keep the label and
+# every figure at the same level, including for cards and subsequent turns.
+_COMMUNITY_STATS = (
+    "select k, name as area, sales_12m, median_price, median_ppsf, median_rent, rent_contracts "
+    "from public.propai_master_stats "
+)
 
 
-def _popular(areas: list[str]) -> dict[str, str]:
-    """Official sales-data area -> the name people use (AL BARSHA SOUTH FOURTH -> Jumeirah Village Circle)."""
-    # shortcut: about 2 s for a new set of areas, then cached per process; precompute if it gets slow.
-    missing = [a for a in areas if a not in _popular_names]
-    if missing:
-        rows = fetch("select area_name_prop_ai as area, mode() within group (order by master_project_prop_ai) as name "
-                     "from public.propai_sales where area_name_prop_ai = any(%s) and master_project_prop_ai is not null "
-                     "group by 1", (missing,))
-        for a in missing:
-            _popular_names[a] = next((r["name"] for r in rows if r["area"] == a), None) or a
-    return {a: _popular_names[a].title() for a in areas}
-
-
-def _area_stat_row(row: dict, names: dict[str, str]) -> dict:
+def _area_stat_row(row: dict) -> dict:
     return {
-        "area": names[row["area"]],
-        "official_area": row["area"],
+        "area": row["area"],
+        "official_area": row["k"],  # The community page and voice links accept the master key.
         "sales_12m": int(row["sales_12m"] or 0),
         "rent_contracts": int(row.get("rent_contracts") or 0),
         "median_sale_price_aed": None if row["median_price"] is None else int(row["median_price"]),
@@ -1178,27 +1170,21 @@ def _area_stat_row(row: dict, names: dict[str, str]) -> dict:
 
 def top_areas_by_sales(limit: int = 8) -> list[dict]:
     """The areas with the most sale transactions in the last 12 months (Dubai Land Department records)."""
-    rows = fetch("select area, sales_12m, median_price, median_ppsf, median_rent, rent_contracts "
-                 "from public.propai_area_stats "
-                 "where sales_12m > 0 order by sales_12m desc limit %s", (limit,))
-    names = _popular([r["area"] for r in rows])
-    return [_area_stat_row(r, names) for r in rows]
+    rows = fetch(_COMMUNITY_STATS + "where sales_12m > 0 order by sales_12m desc, k limit %s", (limit,))
+    return [_area_stat_row(r) for r in rows]
 
 
 def top_areas_by_cheapest(limit: int = 8) -> list[dict]:
     """Communities with the lowest typical sale price and enough recent sales."""
     rows = fetch(
-        "select area, sales_12m, median_price, median_ppsf, median_rent, rent_contracts "
-        "from public.propai_area_stats "
-        "where sales_12m >= 80 and median_price >= 200000 "
-        "order by median_price asc limit %s",
+        _COMMUNITY_STATS + "where sales_12m >= 80 and median_price >= 200000 "
+        "order by median_price asc, k limit %s",
         (max(int(limit) * 4, 20),),
     )
-    names = _popular([r["area"] for r in rows])
     items = []
     seen: set[str] = set()
     for row in rows:
-        item = _area_stat_row(row, names)
+        item = _area_stat_row(row)
         label = str(item.get("area") or "").lower()
         if "industrial" in label or "labour" in label:
             continue
@@ -1214,14 +1200,11 @@ def top_areas_by_cheapest(limit: int = 8) -> list[dict]:
 def top_areas_by_rent(limit: int = 8) -> list[dict]:
     """Areas with the most recorded rental contracts, plus typical sale and rent."""
     rows = fetch(
-        "select area, sales_12m, median_price, median_ppsf, median_rent, rent_contracts "
-        "from public.propai_area_stats "
-        "where rent_contracts > 0 and median_rent > 0 "
-        "order by rent_contracts desc limit %s",
+        _COMMUNITY_STATS + "where rent_contracts > 0 and median_rent > 0 "
+        "order by rent_contracts desc, k limit %s",
         (limit,),
     )
-    names = _popular([r["area"] for r in rows])
-    return [_area_stat_row(r, names) for r in rows]
+    return [_area_stat_row(r) for r in rows]
 
 
 def area_sales(raw) -> ToolResult:
@@ -1229,8 +1212,9 @@ def area_sales(raw) -> ToolResult:
     limit = int(_num(a, "limit", 3, 15) or 8)
     return ToolResult({
         "areas": top_areas_by_sales(limit),
-        "note": "Dubai Land Department sale transactions in the last 12 months, all property types, ranked by count. "
-                "'area' is the name people use; 'official_area' is the land-registry name. The app shows this list.",
+        "note": "Latest 12-month community snapshot of Dubai Land Department sales, all property types, ranked by count. "
+                "Each count belongs to the named community. 'official_area' is its page key. "
+                "Rental figures cover all recorded periods.",
     })
 
 

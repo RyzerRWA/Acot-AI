@@ -384,6 +384,19 @@ def typed_calculation(question, decision):
     normalized = _norm(question)
     inputs = _scenario_inputs(normalized)
     clauses = [c.strip() for c in re.split(r'[.!?;।](?!\d)|,(?!\d)|\b(?:and|और)\b', inputs) if c.strip()]
+    if family == 'typed_gross_yield':
+        # A short operand quote can omit its role. Split joined receipts only
+        # when each side independently establishes a different, complete role.
+        receipts = []
+        for clause in clauses:
+            parts = re.split(r'\s+with\s+', clause)
+            if len(parts) == 2:
+                roles = [{key for key in allowed if _parse(key, part) is not None} for part in parts]
+                if all(len(keys) == 1 for keys in roles) and 'purchase_price' in (roles[0] ^ roles[1]):
+                    receipts.extend(parts)
+                    continue
+            receipts.append(clause)
+        clauses = receipts
     conditional_income = set()
 
     def bind(field, text):

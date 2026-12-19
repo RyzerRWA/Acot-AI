@@ -597,7 +597,32 @@ def test_registered_scope_can_retry_internal_records_but_never_use_asking_prices
     monkeypatch.setattr(run, "_public_search_turn", _unexpected_recovery)
     model = Model(_grade("VALID_LIMITATION"))
     _, response = asyncio.run(run._validated_chat_turn("Check those figures.", _components(model), "en", streaming=True))
-    assert response["answer"] == original and attempts == ["records"]
+    assert attempts == ["records"]
+    assert len(model.review_calls) == 1 and model.review_calls[0]["candidate"] == original
+    assert response["answer"] == "I need more information to confirm matching transactions."
+
+
+def test_customer_wording_reaches_judged_text_voice_and_memory(monkeypatch):
+    monkeypatch.setenv("ACOT_RESPONSE_JUDGE_ENABLED", "1")
+    model = Model(_grade("VALID_LIMITATION"))
+    components = _components(model)
+    original = "Annual rent was AED 87,000. I can’t determine net yield without annual costs."
+    expected = "Annual rent was AED 87,000. To determine net yield, I need annual costs."
+
+    async def prepare(question, working, language):
+        return {**_prepared(question, original), "response_judge_router": _cash_plan()}
+
+    async def collect():
+        return [event async for event in run.stream_acot("What is my net yield?", components, mode="voice")]
+
+    monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
+    events = asyncio.run(collect())
+    assert len(model.review_calls) == 1 and model.review_calls[0]["candidate"] == original
+    assert not model.repair_calls
+    assert "".join(d["text"] for name, d in events if name == "delta") == expected
+    assert "".join(d["text"] for name, d in events if name == "speech") == expected
+    assert dict(events)["done"]["answer"] == expected
+    assert components["conversation_memory"].turns[-1]["answer"] == expected
 
 
 @pytest.mark.parametrize("decision", ["timeout", "malformed", "out_of_scope"])
@@ -799,6 +824,161 @@ def test_service_charge_proof_overrides_only_a_judges_arithmetic_disagreement():
     assert validation.verified_template_verdict(
         prepared, answer, payload, _grade("FAIL", "calculation", entities_and_constraints="fail"),
     ) is None
+
+
+def _cash_plan():
+    return dict(route="buyer_calculation", requested_action="calculate", calculation="purchase_cash_scenario",
+                information_source="none", evidence_sources=["user_inputs"], task_relation="continue",
+                operands=[{"field": "mortgage_years", "value": 20, "basis": "20 years"}])
+
+
+@pytest.mark.parametrize("verdict", ["FAIL", "VALID_LIMITATION"])
+def test_input_calculation_does_not_trigger_market_rescue(monkeypatch, verdict):
+    calls = []
+    model = Model(_grade(verdict, "response_generation", completeness="fail") if verdict == "FAIL"
+                  else _grade(verdict), _grade("FAIL", "calculation", numbers="fail"), repair="Incorrect result.")
+    components = _components(model)
+    memory = components["conversation_memory"]
+    memory.finance_scenario = {"kind": "purchase_cash_scenario", "strategy_inputs": {"available_cash": "450000"}}
+    async def prepare(question, working, language):
+        turn = _prepared(question, "Please confirm the mortgage amount.")
+        turn["response_judge_router"] = _cash_plan()
+        return turn
+    async def lookup(*args, **kwargs):
+        calls.append("lookup")
+    monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
+    monkeypatch.setattr(run, "_dld_query_rescue", lookup)
+    monkeypatch.setattr(run, "_public_search_turn", lookup)
+    staged, response = asyncio.run(run._validated_chat_turn("Use 20 years.", components, "en", streaming=True))
+    assert calls == []
+    assert len(model.review_calls) == (2 if verdict == "FAIL" else 1)
+    assert "Incorrect result" not in response["answer"]
+    if verdict == "FAIL":
+        assert staged["advice_kind"] == "validation_limitation"
+        assert memory.finance_scenario["strategy_inputs"] == {"available_cash": "450000"}
+    else:
+        assert "confirm the mortgage amount" in response["answer"]
+
+
+@pytest.mark.parametrize("fields", [
+    {"calculation": "portfolio_split"},
+    {"evidence_sources": ["user_inputs", "leases"]},
+    {"evidence_sources": ["documents"]},
+    {"secondary_actions": ["sales_list"]},
+    {"actions": [{"requested_action": "registered_rents"}]},
+    {"information_source": "catalog"},
+    {"project": "Example"},
+    {"requested_action": "recommend"},
+])
+def test_market_dependent_plans_retain_existing_recovery(fields):
+    assert not run._input_only_calculation({**_cash_plan(), **fields})
+
+
+@pytest.mark.parametrize("relation", ["continue", "new"])
+def test_rejected_portfolio_edit_retains_only_accepted_scenario(monkeypatch, relation):
+    model = Model(_grade("FAIL", "response_generation", completeness="fail"),
+                  _grade("FAIL", "calculation", numbers="fail"), repair="AED 999")
+    components = _components(model)
+    memory = components["conversation_memory"]
+    prior = dict(kind="portfolio_split", strategy_inputs={"total_budget": "4000000", "unit_count": "2"})
+    memory.finance_scenario = prior
+    async def prepare(q, working, language):
+        turn = _prepared(q, "Revised budget AED 3,800,000")
+        plan = dict(route="buyer_calculation", requested_action="calculate", calculation="portfolio_split",
+                    task_relation=relation, budget_op="decrease",
+                    operands=[dict(field="total_budget", basis="AED 200k", value=200000)])
+        turn.update(response_judge_router=plan, verified_calculation=True,
+                    _strategy_update=dict(kind="portfolio_split", strategy_inputs={"total_budget": "3800000"}),
+                    response_judge_evidence={"verified_calculation": turn["fast_answer"]})
+        return turn
+    async def no_rescue(*args, **kwargs):
+        return None
+    monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
+    monkeypatch.setattr(run, "_dld_query_rescue", no_rescue)
+    monkeypatch.setattr(run, "_public_search_turn", no_rescue)
+    _, response = asyncio.run(run._validated_chat_turn("Reduce by AED 200k", components, "en", streaming=True))
+    assert len(model.review_calls) == 2 and "999" not in response["answer"]
+    assert model.review_calls[0]["evidence"]["verified_handler_evidence"]["financial_scenario"]["kind"] == "portfolio_split"
+    assert memory.finance_scenario == (prior if relation == "continue" else None)
+
+
+def test_input_calculation_preserves_evidence_across_repair(monkeypatch):
+    rejected = _grade("PARTIAL", "data_retrieval", completeness="fail")
+    answer = "The monthly payment is AED 5,000."
+    model = Model(rejected, _grade(), repair=answer + " This assumes a fixed rate.")
+    components = _components(model)
+    scenario = {"kind": "purchase_cash_scenario", "strategy_inputs": {"mortgage_years": "20"},
+                "scenario_results": {"monthly_payment_aed": "5000"}}
+    replans = []
+    async def prepare(question, working, language):
+        turn = _prepared(question, answer)
+        turn.update(response_judge_router=_cash_plan(), verified_calculation=True, _strategy_update=scenario,
+                    response_judge_evidence={"verified_calculation": answer})
+        return turn
+    async def drift(*args, **kwargs):
+        replans.append(True)
+        return {"requested_action": "sales_list"}
+    monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
+    monkeypatch.setattr(turn_resolve, "resolve_contextual_turn", drift)
+    _, response = asyncio.run(run._validated_chat_turn("Use 20 years.", components, "en", streaming=True))
+    assert not replans and len(model.review_calls) == 2
+    assert response["answer"] == model.repair
+    for payload in model.review_calls:
+        evidence = payload["evidence"]["verified_handler_evidence"]
+        assert evidence["financial_scenario"] == scenario
+        assert evidence["verified_calculation"] == answer
+
+
+def test_input_calculation_stream_rejects_changed_payment_then_reuses_last_accepted_state(monkeypatch):
+    question = "Change the term to 20 years"
+    model = Model(_grade("PARTIAL", "response_generation", completeness="fail"),
+                  _grade("FAIL", "calculation", numbers="fail"), _grade(),
+                  repair="Your monthly payment is AED 999.")
+    components = _components(model)
+    memory = components["conversation_memory"]
+    memory.finance_scenario = {"kind": "purchase_cash_scenario", "strategy_inputs": {
+        "available_cash": "600000", "deposit_pct": "25", "reserve_aed": "100000",
+        "mortgage_rate_pct": "4.5", "mortgage_years": "25"}}
+    calls = []
+    async def prepare(q, working, language):
+        plan = _cash_plan()
+        turn = await run._execute_plan_action(q, working, plan)
+        turn.update(response_judge_router=plan, response_judge_evidence={"verified_calculation": turn["fast_answer"]})
+        return turn
+    async def lookup(*args, **kwargs):
+        calls.append("lookup")
+    async def stream():
+        events = [item async for item in run.stream_acot(question, components, language="en")]
+        assert events[-1][0] == "done"
+        assert "".join(data["text"] for event, data in events if event == "delta") == events[-1][1]["answer"]
+        return events[-1][1]["answer"]
+    monkeypatch.setenv("ACOT_RESPONSE_JUDGE_ENABLED", "1")
+    monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
+    monkeypatch.setattr(run, "_dld_query_rescue", lookup)
+    monkeypatch.setattr(run, "_public_search_turn", lookup)
+    monkeypatch.setattr("app.listings.tools.latest_sale_date", lambda: None)
+    first = asyncio.run(stream())
+    assert "999" not in first and "9,489.74" not in first
+    assert memory.finance_scenario["strategy_inputs"]["mortgage_years"] == "25"
+    assert "9,489.74" in asyncio.run(stream())
+    assert memory.finance_scenario["strategy_inputs"]["mortgage_years"] == "20"
+    assert not calls and len(model.review_calls) == 3
+
+
+def test_input_calculation_repair_cannot_change_to_market_records(monkeypatch):
+    model = Model(_grade("FAIL", "intent_routing", relevance="fail"), _grade())
+    components = _components(model)
+    async def prepare(question, working, language, *, repair_decision=None):
+        if repair_decision:
+            return dict(_prepared(question, "Sales list"), response_judge_router=repair_decision)
+        return dict(_prepared(question, "Incorrect answer."), response_judge_router=_cash_plan())
+    async def drift(*args, **kwargs):
+        return {"requested_action": "sales_list", "route": "area_sales"}
+    monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
+    monkeypatch.setattr(turn_resolve, "resolve_contextual_turn", drift)
+    _, answer, _, status = asyncio.run(run._review_and_repair(
+        "Use 20 years.", components, components["conversation_memory"], "en"))
+    assert answer is None and status["repair_attempted"] and len(model.review_calls) == 1
 
 
 def test_catalog_repair_cannot_replace_requested_homes_with_transactions(monkeypatch):

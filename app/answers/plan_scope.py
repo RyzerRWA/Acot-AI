@@ -15,6 +15,7 @@ _NAMED_WINDOW = re.compile(rf'\b({_M})\s+(?:(\d{{4}})\s+)?(?:to|through)\s+({_M}
 _ISO = re.compile(r'\b(?:between|from)\s+(\d{4}-\d{2}-\d{2})\s+(?:and|to|through|until)\s+(\d{4}-\d{2}-\d{2})\b', re.I)
 _HALF_YEAR = re.compile(r"\b(?:(first|second)\s+half\s+(?:of\s+)?|h([12])\s+)(20\d{2})\b", re.I)
 _SALES = {'sales_list','sales_count','sales_stat'}
+_SAME_PERIOD = re.compile(r'\b(?:same|unchanged|previous|existing)\s+(?:dates?|period|date range|time window|timeframe)\b', re.I)
 
 
 def explicit_date_range(text):
@@ -61,7 +62,7 @@ def date_scope(question, decision, previous, *, carry):
     # reinterpreted as an inclusive planner date (which adds another day).
     text = question or ''
     temporal_change = re.search(rf'\b(?:{_M}|\d{{4}}|months?|years?|quarters?|weeks?|days?|yesterday|today|last|past|since|until|before|after|earlier|later|date range|period|dates?)\b', text, re.I)
-    same_period = re.search(r'\b(?:same|unchanged|previous|existing)\s+(?:dates?|period|date range|time window|timeframe)\b', text, re.I)
+    same_period = _SAME_PERIOD.search(text)
     if (not explicit and old.get('date_from') and old.get('date_to')
             and (not temporal_change or same_period and not re.search(rf'\b(?:{_M}|\d{{4}}|last|past|since|until|before|after|earlier|later)\b', text, re.I))):
         a, end = date.fromisoformat(old['date_from']), date.fromisoformat(old['date_to'])
@@ -97,6 +98,109 @@ def exact_period_note(scope):
         end=date.fromisoformat(str(scope['date_to']))-timedelta(days=1)
         return f'\n\nPeriod: **{scope["date_from"]} to {end.isoformat()} inclusive**. Older and later records are excluded.'
     return ''
+
+
+def referenced_area(question, decision, state, named):
+    """Bind one area to a follow-up, never a project, a list label or a guessed place."""
+    from app.answers.query_rewrite import _AREA_REFERENCE, _EXISTENTIAL
+    from app.retrieval.propai_catalog import known_dubai_label
+
+    place = state.get("place")
+    if (not place or named or state.get("sale_project_key") or len(state.get("catalog_areas") or ()) > 1
+            or state.get("action") not in _SALES | {"search", "availability", "rental_evidence",
+                                                     "market_evidence", "market_cohort", "affordability", "recommend"}
+            or decision.get("project") or decision.get("subject") in {"named_project", "shown_projects"}
+            or decision.get("areas_add") or decision.get("areas_remove")):
+        return None
+    targets = [decision.get("place")]
+    for entity in decision.get("entities") or ():
+        if entity.get("kind") == "project" or entity.get("role") == "exclude":
+            return None
+        if entity.get("kind") == "area":
+            targets.append(entity.get("name"))
+    for edit in decision.get("constraints") or ():
+        if edit.get("field") == "area":
+            if edit.get("operation") not in {"keep", "set"}:
+                return None
+            targets.append(edit.get("value"))
+    canonical = known_dubai_label(place) or place
+    if any((known_dubai_label(item) or item).casefold() != canonical.casefold()
+           for item in targets if isinstance(item, str) and item):
+        return None
+    # A new operation can explicitly point back to an area. Exclude existential
+    # uses (e.g. "are there ...") even when the model leaves the area slot empty.
+    reference = _AREA_REFERENCE.search(question) or re.search(r"\bthere\b", question, re.I)
+    points_back = reference and not _EXISTENTIAL.search(question[:reference.start()])
+    if not points_back and decision.get("task_relation") not in {"continue", "switch", "review"}:
+        return None
+    return canonical
+
+
+def registered_rent_scope(question, decision, state):
+    """Resolve area lease filters identically for an initial and a corrected plan."""
+    from app.answers.area_comparison import areas_in
+    from app.answers.analytical_context import comparison_bounds
+    from app.answers.turn_resolve import market_today
+
+    if (decision.get("project") or decision.get("subject") in {"named_project", "shown_projects"}
+            or any(e.get("kind") == "project" for e in decision.get("entities") or ())):
+        raise ValueError("Which building should I check for the registered leases?")
+    named = areas_in(question)
+    if len(named) > 1:
+        raise ValueError("Which community should I use for these individual lease records?")
+    slots = normalize_scope_slots(decision, project_comparison=True)
+    prior = referenced_area(question, slots, state, named)
+    place = next(iter(named), None) or prior or slots.get("place")
+    edits = {c.get("field"): c.get("operation") for c in decision.get("constraints") or ()}
+    same_task = state.get("action") == "rental_evidence" and decision.get("task_relation") == "continue"
+    reuse = bool(prior or same_task)
+    beds = slots.get("beds")
+    if beds is None and reuse and edits.get("bedrooms") not in {"clear", "remove"}:
+        beds = state.get("beds")
+    selection = {"place": place, "beds": beds}
+    home = slots.get("home_type")
+    if home is None and reuse and edits.get("property_type") not in {"clear", "remove"}:
+        home = state.get("sale_property_type") or state.get("search_property_type")
+    if home in {"apartment", "villa", "townhouse", "flat"}:
+        selection["home_type"] = "apartment" if home == "flat" else home
+    count = decision.get("record_limit")
+    if type(count) is int and count > 0:
+        selection["limit"] = min(count, 15)
+    elif same_task:
+        selection["limit"] = state.get("limit")
+    # A location reference alone does not request an old sales period or purchase cap.
+    dates = {"year", "month", "months", "from_date", "to_date"}
+    keep_dates = (same_task or (reuse and (_SAME_PERIOD.search(question)
+                  or any(edits.get(k) == "keep" for k in dates))))
+    if any(edits.get(k) in {"clear", "remove"} for k in dates):
+        keep_dates = False
+    # A "same period" reference binds to the last executed scope, even
+    # when the planner filled an unrelated default window into the new plan.
+    if (keep_dates and _SAME_PERIOD.search(question)
+            and (state.get("year") or (state.get("sales_scope") or {}).get("date_from")
+                 or (state.get("sales_window") or {}).get("months"))
+            and not re.search(rf"\b(?:{_M}|\d{{4}}|last|past|since|until|before|after|earlier|later)\b",
+                              question, re.I)):
+        slots = dict(slots, year=None, month=None, months=None,
+                     constraints=[c for c in slots.get("constraints") or () if c.get("field") not in dates])
+        selection["period_from_state"] = True
+    exact = date_scope(question, slots, state, carry=keep_dates)
+    year, month, months = (slots.get(k) for k in ("year", "month", "months"))
+    if keep_dates and not exact and not months and not year:
+        year = state.get("year")
+        if month is None:
+            month = state.get("month")
+            months = (state.get("sales_window") or {}).get("months")
+    if exact:
+        selection["sales_scope"] = exact
+    elif months:
+        start, end = comparison_bounds({"months": months}, market_today())
+        selection["sales_scope"] = {"date_from": start, "date_to": end}
+    elif month and not year:
+        raise ValueError("Which year should I use for the lease records?")
+    elif year:
+        selection.update(year=year, month=month)
+    return selection
 
 
 def carry_task_scope(decision, state):

@@ -21,6 +21,7 @@ ACTIONS = frozenset({
     "affordability",
     "rental_evidence",
     "market_cohort",
+    "market_evidence",
     "recommend",
     "predict",
     "agents",

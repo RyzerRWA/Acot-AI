@@ -65,12 +65,12 @@ def evidence_limitation(metric: str, *, scope: str = "", timing: str = "", one_s
     where = f" in **{scope}**" if scope else ""
     if one_sentence and metric == "unit_availability":
         when = f" for **{timing}**" if timing else ""
-        return (f"Recorded sales don’t confirm viewing availability{where}{when}, "
-                "so you would need dated confirmation for the unit and an agreed viewing time.")
-    when = f" Your stated timing is **{timing}**." if timing else ""
+        return (f"Recorded sales show past transactions, while viewing availability{where}{when} "
+                "needs dated confirmation for the unit and an agreed viewing time.")
+    when = f" (**{timing}**)" if timing else ""
     return (
-        f"I can’t verify {requirement.measure}{where} from the available records.{when} "
-        f"To verify it, I’d need {requirement.required}. {requirement.available}"
+        f"To confirm {requirement.measure}{where}{when}, we still need {requirement.required}. "
+        f"{requirement.available}"
     )
 
 

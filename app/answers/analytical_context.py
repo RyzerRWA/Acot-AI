@@ -337,7 +337,8 @@ def is_saved_sales_filter_edit(decision, prior):
             or decision.get("result_positions") or decision.get("result_page")
             or any(item.get("role") in {"replace", "exclude"} for item in decision.get("entities") or ())):
         return False
-    return bool(edits or (decision.get("beds") is not None and decision["beds"] != prior["scope"].get("bedrooms")))
+    return bool(decision.get("sales_group_by") or edits
+                or (decision.get("beds") is not None and decision["beds"] != prior["scope"].get("bedrooms")))
 
 
 def wants_scoped_comparison(question, state, decision):
@@ -501,10 +502,12 @@ def _sale_amount(amount):
     return f"AED {Decimal(str(amount)).normalize():,f}"
 
 
-def sales_comparison_rows(areas, scope, reader):
+def sales_comparison_rows(areas, scope, reader, *, period=None):
     """One aggregate query per area, same filters for count AND median; no page limit."""
     rows = []
     kwargs = {key: value for key, value in scope.items() if value is not None and (key != "sales_scope" or value)}
+    if period:
+        kwargs["sales_group_by"] = period
     for label, level in areas:
         result = reader(place=label, catalog_place_level=level, statistic="median", **kwargs)
         if not isinstance(result, dict) or type(result.get("count")) is not int or result["count"] < 0:
@@ -512,6 +515,12 @@ def sales_comparison_rows(areas, scope, reader):
         rows.append({"area": label, "level": level, "sales_count": result["count"],
                      "median_sale_price": _number(result.get("value")),
                      "latest_sale": str(result["last_sale"]) if result.get("last_sale") else None})
+        if period:
+            buckets = {str(item["period"]): {"count": int(item["n"]), "median_price": _number(item["value"])}
+                       for item in result["periods"] if item["period"] is not None}
+            if sum(item["count"] for item in buckets.values()) != result["count"]:
+                raise ValueError("Incomplete comparison period coverage")
+            rows[-1]["periods"] = buckets
     return rows
 
 

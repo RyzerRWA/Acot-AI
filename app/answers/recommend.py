@@ -1708,6 +1708,82 @@ def within_months(row: dict, months: int) -> bool:
     return stamp <= horizon
 
 
+def _investment_highlights(shown):
+    """Explain distinct strengths only across equivalent, verified sales cohorts."""
+    if len(shown) < 2:
+        return []
+    cohorts = [(item.get("row") or {}).get("recommendation_sale_evidence") or {} for item in shown]
+    if (any(c.get("statistic") != "median" or c.get("window_months") != 12 for c in cohorts)
+            or len({c.get("bedrooms") for c in cohorts}) != 1
+            or any(item.get("price_kind") != "recent_sale" for item in shown)):
+        return []
+    highlights = [[] for _ in shown]
+    for key, choose, label in (
+        ("last_sale", max, "most recent recorded sale"),
+        ("sales_count", max, "most recorded sales"),
+        ("price", min, "lowest median purchase price"),
+    ):
+        values = [_comparison_value(item, key) for item in shown]
+        bases = [_comparison_basis(item, key) for item in shown]
+        if None in values or None in bases or any(b != bases[0] for b in bases):
+            continue
+        best = choose(values)
+        if values.count(best) == 1:
+            highlights[values.index(best)].append(label)
+    return highlights
+
+
+def _shortlist_reasons(shown, goal, budget):
+    """Explain the displayed choices without ranking them again."""
+    if len(shown) < 2 or goal not in {"family", "budget", "afford", "invest"}:
+        return []
+    rows = [item.get("row") or {} for item in shown]
+    cohorts = [row.get("recommendation_sale_evidence") or {} for row in rows]
+    beds = cohorts[0].get("bedrooms")
+    basis = _comparison_basis(shown[0], "price")
+    if (beds is None or not basis or any(
+            c.get("bedrooms") != beds or c.get("statistic") != "median" or c.get("window_months") != 12
+            or not row.get("sale_evidence_scoped") or row.get("price_kind") != "recent_sale"
+            or _comparison_basis(item, "price") != basis
+            for item, row, c in zip(shown, rows, cohorts))):
+        return []
+    prices = [_num(row.get("price")) for row in rows]
+    if any(not price or not isfinite(price) or price <= 0 or (budget and price > budget) for price in prices):
+        return []
+    rents = [_num(row.get("median_rent_aed")) for row in rows]
+    rates = [_num(row.get("gross_yield_pct")) for row in rows]
+    rental = goal == "invest" and all(
+        value and isfinite(value) and value > 0
+        for value in [*rents, *rates, *(_num(row.get("rent_contracts")) for row in rows)]
+    )
+    reasons = []
+    for i, price in enumerate(prices):
+        cheaper = [j for j, other in enumerate(prices) if other < price]
+        dearer = [j for j, other in enumerate(prices) if other > price]
+        reason = ""
+        if rental and rates[i] == max(rates) and rates.count(rates[i]) == 1:
+            reason = "Worth checking first if gross yield matters most. Confirm the unit’s service charges before comparing net income."
+        elif rental and cheaper and rents[i] > max(rents[j] for j in cheaper):
+            reason = "The higher median purchase price comes with a higher median annual rent."
+            if rates[i] < min(rates[j] for j in cheaper):
+                reason = ("This sits in the middle on price. The extra rent still leaves a lower gross yield than the cheapest option."
+                          if dearer else "This offers more annual rent than the cheaper choices, but less gross rent per dirham invested.")
+        elif dearer and not cheaper:
+            reason = "The lower median leaves more of your budget for purchase costs." if budget else "Consider this if keeping the purchase price down is your priority."
+            if rental and rents[i] < min(rents[j] for j in dearer):
+                reason = "Buying in costs less at the median, though the recorded annual rent is also lower."
+        elif dearer:
+            reason = "This is a middle-priced option. Compare the layout and condition with the lower-priced choice."
+        elif cheaper and budget:
+            reason = "The median fits your budget but leaves less room for fees than the cheaper options."
+            if rental and rents[i] < min(rents[j] for j in cheaper):
+                reason = "The higher median price comes with lower recorded rent. Check whether the specific unit justifies the premium."
+        if goal == "family" and cheaper and not dearer and reason:
+            reason += " Check whether the layout and school commute justify paying more."
+        reasons.append(reason)
+    return reasons
+
+
 def format_ranked_picks(
     ranked: dict,
     *,
@@ -1767,7 +1843,16 @@ def format_ranked_picks(
         comparison = "highest among the estimates shown" if len(yields) > 1 else "the only estimate available here"
         rent_lead = (f"**For gross rental yield:** {leaders} at **{best:g}%** ({comparison}). "
                      "This estimate is before costs and vacancy.")
-    if notes_goal == "invest" and rent_lead:
+    highlights = (_investment_highlights(shown)
+                  if notes_goal == "invest" and rent_lead and ranked.get("winner")
+                  and ranked.get("can_rank") and ranked.get("used_factors") and not relaxed else [])
+    if highlights and any(highlights):
+        factors = {"more recent sales activity": "recent sales activity", "latest recorded sale": "the latest recorded sale",
+                   "budget fit": "fit with your budget", "active rental market": "rental activity"}
+        basis = _factor_phrase([factors.get(f, f) for f in ranked["used_factors"]])
+        lines = [f"**First in the overall shortlist:** {winner['name']}. The ranking weighs {basis}.",
+                 "", rent_lead, ""]
+    elif notes_goal == "invest" and rent_lead:
         first_line, _, explanation = footer.partition("\n\n")
         heading = first_line.replace("**Acot Recommend:**", "**First in the overall shortlist:**", 1)
         lines = [rent_lead, "", "The overall shortlist also weighs other recorded factors.",
@@ -1797,8 +1882,24 @@ def format_ranked_picks(
         lines.extend([f"**Your shortlist**\n\n{context}", ""])
         if len(items) > len(shown):
             lines.extend([f"Showing {len(shown)} ranked options.", ""])
+    reasons = _shortlist_reasons(shown, notes_goal, effective_budget) if not relaxed else []
     for index, item in enumerate(shown, start=1):
         row = item.get("row") or item
+        if highlights and any(highlights):
+            points = _project_points(row, recommendation=True)
+            date = _comparison_value(item, "last_sale")
+            if date:
+                points = [f"latest recorded sale {date:%d %b %Y}" if point.startswith("latest recorded sale ")
+                          else point for point in points]
+            strengths = highlights[index - 1]
+            rate = _num(row.get("gross_yield_pct"))
+            if rate is not None and isfinite(rate):
+                points.append(f"estimated gross yield **{rate:g}%**")
+            reason = f" — {_factor_phrase(strengths)} among these options" if strengths else ""
+            lines.append(f"{index}. {tag_project(row)}{reason}.\n   " + " · ".join(points) + ".")
+            if reasons and reasons[index - 1]:
+                lines.append("   " + reasons[index - 1])
+            continue
         lines.append(
             _project_bullet(
                 index,
@@ -1807,6 +1908,11 @@ def format_ranked_picks(
                 family_details=notes_goal == "family",
             )
         )
+        if reasons and reasons[index - 1]:
+            lines.append("   " + reasons[index - 1])
+    if highlights and any(highlights):
+        lines.extend(["", "These are historical figures. Check current prices and availability for the specific unit. "
+                      "Lease records may include more than one entry per contract."])
     if not ranked.get("can_rank"):
         lines.extend(["", "The available figures give only a limited basis for choosing between these options."])
     if relaxed:

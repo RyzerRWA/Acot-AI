@@ -205,7 +205,7 @@ def _fallback_photos(projects: list[dict]) -> None:
             project["area_photo"] = True
 
 
-def _add_rent_yield(projects: list[dict], bedrooms=None) -> None:
+def _add_rent_yield(projects: list[dict], bedrooms=None, *, property_type=None) -> None:
     """Gross rental yield per project: the median yearly rent of its recent contracts over its median recent sale price.
 
     Needs at least 5 recent contracts and a sale price; otherwise the project simply has no yield (never a guess).
@@ -218,6 +218,11 @@ def _add_rent_yield(projects: list[dict], bedrooms=None) -> None:
         f"contract_start_date between current_date - interval '{RECOMMENDATION_RENT_MONTHS} months' and current_date",
     ]
     params: list = [keys]
+    if property_type:
+        townhouse = (f" or (lower(btrim(property_type)) = 'villa' and {_named_townhouse_development('propai_rents')})"
+                     if property_type == "townhouse" else "")
+        parts.append(f"(lower(btrim(property_type)) = %s{townhouse})")
+        params.append(property_type)
     try:
         if bedrooms is not None and bedrooms != "":
             parts.append("bedrooms = %s")
@@ -1301,7 +1306,9 @@ def agent_projects(
         skip_field="location_key" if area_targets else "name",
     )
     # Rental facts are display evidence, never a catalog sort or filter input.
-    if not scoped or verify_scope:
+    if verify_scope and filters.get("match_rental_type"):
+        _add_rent_yield(projects, bedrooms=bedrooms, property_type=filters["property_type"])
+    elif not scoped or verify_scope:
         _add_rent_yield(projects, bedrooms=bedrooms)
     _attach_photos(projects)
     _attach_brochures(projects)
@@ -1538,6 +1545,7 @@ def latest_sales(
     order: str | None = None,
     include_record_identity: bool = False,
     building_name: str | None = None,
+    sales_group_by: str | None = None,
 ) -> dict:
     """Newest recorded sales, optionally limited to one Dubai area or project name."""
     cap = max(1, min(int(limit or 8), 15))
@@ -1646,6 +1654,20 @@ def latest_sales(
         measure = f", {measures[statistic]} as value" if statistic else ""
         extra = {name: measures[name] for name in dict.fromkeys(statistics)}
         measure += "".join(f", {expression} as stat_{name}" for name, expression in extra.items())
+        if sales_group_by is not None:
+            if sales_group_by not in ("month", "quarter", "year") or statistic != "median" or statistics:
+                raise ValueError("Unsupported grouped sale measure")
+            # One statement keeps the overall median and every bucket on the same snapshot.
+            grouped = fetch(
+                "select date_trunc(%s, instance_date)::date as period, count(*)::bigint as n"
+                + measure + ", max(instance_date)::date as last_sale, min(instance_date)::date as first_sale "
+                "from propai_sales where " + " and ".join(parts)
+                + " group by grouping sets ((), (1)) order by 1 nulls first",
+                (sales_group_by, *params),
+            )
+            total, *series = grouped
+            return {"count": int(total["n"]), "value": total["value"], "first_sale": total["first_sale"],
+                    "last_sale": total["last_sale"], "periods": series}
         rows = fetch(
             "select count(*)::bigint as n, min(instance_date)::date as first_sale, "
             "max(instance_date)::date as last_sale" + measure + " from propai_sales where " + " and ".join(parts),
@@ -2458,6 +2480,9 @@ def _rent_row_public(row: dict) -> dict:
     }
 
 
+REGISTERED_RENT_START = "2025-09-01"
+
+
 def list_rents(
     areas=None,
     beds_min=None,
@@ -2475,6 +2500,7 @@ def list_rents(
     max_sqft: float | None = None,
     contract_from=None,
     contract_before=None,
+    exact_location: bool = False,
 ) -> dict:
     """Browse registered rents from propai_rents (not Bayut listings).
 
@@ -2484,11 +2510,20 @@ def list_rents(
     asked = _expanded(areas)
     if not asked:
         return {"matching_listings": 0, "listings": [], "note": "Name a Dubai area to search Prop-AI rents."}
-    lock, lock_params = sales_place_sql(asked, _official_areas(asked))
+    if exact_location:
+        # Use the same verified area/master distinction as lease comparisons.
+        # A sibling's official area alone does not establish community identity.
+        resolved = exact_sales_area(asked[0])
+        if resolved and resolved[1] == "area":
+            lock, lock_params = "upper(btrim(area_name_prop_ai)) = any(%s::text[])", [asked_keys(asked)]
+        else:
+            lock, lock_params = sales_place_sql(asked)
+    else:
+        lock, lock_params = sales_place_sql(asked, _official_areas(asked))
     clauses = [
         "deleted_at is null",
         "annual_amount > 0",
-        "contract_start_date >= date '2025-09-01'",
+        f"contract_start_date >= date '{REGISTERED_RENT_START}'",
         "contract_start_date <= current_date",
         "lower(coalesce(outlier_flag, '')) not in ('1', 'true')",
         lock,
@@ -2561,7 +2596,7 @@ def list_rents(
         "note": "Registered Prop-AI rents (propai_rents), not advertised Bayut listings.",
     }
     if include_median:
-        result.update(median_annual_rent_aed=summary.get("median"), coverage_start="2025-09-01")
+        result.update(median_annual_rent_aed=summary.get("median"), coverage_start=REGISTERED_RENT_START)
     return result
 
 

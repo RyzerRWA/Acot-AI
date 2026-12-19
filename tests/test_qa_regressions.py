@@ -48,7 +48,7 @@ def test_vacancy_does_not_return_historical_sale_cards(monkeypatch):
     result = asyncio.run(run._prepare_acot_turn(
         "Give me two units I can view today in JVC. Only list units with confirmed vacancy.", components
     ))
-    assert "can't confirm any currently vacant units" in result["fast_answer"]
+    assert "Viewings for vacant units in **Jumeirah Village Circle** still need confirmation" in result["fast_answer"]
     assert "dated written confirmation" in result["fast_answer"]
     assert not result["structured_summary"]["projects"]
 

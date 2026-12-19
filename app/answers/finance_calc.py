@@ -95,6 +95,581 @@ def _operand_value(field, basis):
     return next(iter(values)) if len(values) == 1 else None
 
 
+_SCENARIO_FIELDS = {
+    "portfolio_split": {"total_budget", "unit_count"},
+    "purchase_cash_scenario": {"available_cash"},
+    "handover_break_even": {"ready_price", "alternative_price"},
+}
+
+
+def _price_role(text):
+    ready = bool(re.search(r"\b(?:ready|completed|existing|built|finished)\b", text))
+    future = bool(re.search(r"\b(?:off[- ]?plan|under construction|pre[- ]?construction)\b", text))
+    if ready != future:
+        return "ready_price" if ready else "alternative_price"
+
+
+_WAIT_FIELDS = {"wait_months", "wait_years"}
+_LOAN_TERMS = {"mortgage_rate_pct", "mortgage_years"}
+_OPERATING_INPUTS = {"annual_rent", "annual_expenses"}
+_WAIT_CHANGES = {prefix + key for prefix in ("add_", "subtract_") for key in _WAIT_FIELDS}
+_DURATION_WORDS = "zero one two three four five six seven eight nine ten eleven twelve".split()
+
+
+def _duration_matches(basis, field, value):
+    unit = "years?" if field.endswith("years") else "months?"
+    numbers = "|".join(_DURATION_WORDS)
+    quantities = re.findall(rf"(?<![\w.-])(\d+(?:\.\d+)?|{numbers})(?!\w)", basis)
+    if len(quantities) != 1 or not re.search(rf"\b{re.escape(quantities[0])}[\s-]+{unit}\b", basis):
+        return False
+    raw = quantities[0]
+    return Decimal(_DURATION_WORDS.index(raw) if raw in _DURATION_WORDS else raw) == Decimal(str(value))
+
+
+_PORTFOLIO_COUNTS = ("unit_count", "alternative_count")
+
+
+def _portfolio_option(span, count, prior=None):
+    """Bind a quantity to the home it describes, excluding bedroom numbers from the count."""
+    from app.answers.intent_route import _BED_NAMED, _property_type_from_text, parse_bedrooms
+
+    beds = parse_bedrooms(span)
+    if len(beds) > 1 or len(_BED_NAMED.findall(span)) > len(beds):
+        return None
+    rest = _BED_NAMED.sub(" ", span)
+    quantities = re.findall(r"\b(?:\d+|" + "|".join(_DURATION_WORDS) + r")\b", rest)
+    if len(quantities) > 1:
+        return None
+    if quantities:
+        token = quantities[0]
+        if count != (int(token) if token.isdigit() else _DURATION_WORDS.index(token)):
+            return None
+    elif count != 1 or not (beds or _property_type_from_text(span) or re.search(r"\b(?:a|an|single)\b", span)):
+        return None
+    kind = _property_type_from_text(span)
+    if beds == [0]:
+        if kind and kind != "apartment":
+            return None
+        kind = "apartment"
+    prior = prior or {}
+    home = kind or prior.get("property_type") or "apartment"
+    option = {"property_type": home, "beds": beds[0] if beds else None}
+    if not beds and home == prior.get("property_type"):
+        option = dict(prior)
+    return option
+
+
+def _portfolio_budget(question, decision, amount, previous):
+    """Check the operation against the quoted amount before applying it once."""
+    op = decision.get("budget_op")
+    basis = next(o["basis"].strip().casefold() for o in decision["operands"] if o["field"] == "total_budget")
+    match = re.search(_MONEY, basis, re.I)
+    start = question.index(basis)
+    before = re.split(r"[?!,;]|\.(?!\d)", question[:start + match.start()])[-1].strip()
+    after = question[start + match.end():].strip()
+    absolute = re.search(r"\b(?:to|at|of|is|now|use)\s*(?:aed)?$", before)
+    added = re.search(r"\b(?:add|plus|another|additional|extra|increase|raise|boost|up)\b", before)
+    removed = re.search(r"\b(?:subtract|minus|reduce|decrease|lower|cut|drop|down)\b", before)
+    added = added or re.match(r"(?:more|extra|higher)\b", after)
+    removed = removed or re.match(r"(?:less|lower)\b", after)
+    if not absolute and added and removed:
+        return None
+    if absolute:
+        stated = "set"
+    elif added or removed:
+        stated = "increase" if added else "decrease"
+    elif re.search(r"\bby\s*(?:aed)?$", before):
+        return None
+    else:
+        stated = "set"
+    if op not in (None, stated):
+        return None
+    if stated == "set":
+        return amount
+    if previous is None:
+        return None
+    total = previous + (amount if stated == "increase" else -amount)
+    return total if total > 0 else None
+
+
+def _scenario_inputs(question, decision, previous=None):
+    """Check the planner's typed operands against distinct, complete source spans."""
+    required = _SCENARIO_FIELDS.get(decision.get("calculation"))
+    edit = decision.get("task_relation") == "continue"
+    portfolio = decision.get("calculation") == "portfolio_split"
+    if (not required or decision.get("task_relation") not in (None, "new", "continue")
+            or any(decision.get(k) for k in ("actions", "secondary_actions", "year", "month",
+                                              "project", "developer", "qualifiers"))
+            or (not portfolio and (decision.get("beds") is not None or decision.get("home_type") not in (None, "any", "apartment")))
+            or str(decision.get("place") or "").casefold() not in ("", "dubai")):
+        return None
+    remaining = question.casefold()
+    inputs = {}
+    allowed = required | {"handover_break_even": _WAIT_FIELDS,
+                          "portfolio_split": {"vacancy_months", "alternative_count"}}.get(decision["calculation"], set())
+    options = dict(previous.get("portfolio_options") or {}) if portfolio and edit and previous else {}
+    if edit:
+        if not previous or previous.get("kind") != decision["calculation"]:
+            return None
+        allowed = allowed | {"purchase_cash_scenario": {"deposit_pct", "reserve_pct", "reserve_aed"} | _LOAN_TERMS | _OPERATING_INPUTS,
+                             "handover_break_even": _WAIT_CHANGES}.get(decision["calculation"], set())
+    # A planner sometimes quotes the label before the amount when the buyer
+    # said the amount first. Only use independently grounded, distinct clauses.
+    clauses = {}
+    if decision["calculation"] == "handover_break_even":
+        parts = re.split(r"\b(?:versus|vs|or|against|compared with|compared to)\b", remaining)
+        if len(parts) == 2:
+            clauses = {_price_role(part): part.strip() for part in parts}
+            if clauses.keys() != required:
+                clauses = {}
+    for op in decision.get("operands") or ():
+        field, value = op.get("field"), op.get("value")
+        basis = (op.get("basis") or "").strip().casefold()
+        if field in clauses and (basis not in remaining or not _price_role(basis)):
+            basis = clauses[field]
+        if (field not in allowed or field in inputs or not basis or remaining.count(basis) != 1
+                or type(value) not in (float, int) or not math.isfinite(value)
+                or value < 0 or (value == 0 and field not in {"vacancy_months", "mortgage_rate_pct", "annual_expenses", "annual_rent"})):
+            return None
+        start = remaining.index(basis)
+        end = start + len(basis)
+        if (start and remaining[start - 1] in "0123456789-") or (end < len(remaining) and remaining[end].isalnum()):
+            return None
+        if field in _WAIT_FIELDS | _WAIT_CHANGES | {"vacancy_months"}:
+            if not _duration_matches(basis, field, value) or (field == "vacancy_months" and value > 12):
+                return None
+            # Check the sign independently of the planner's numeric magnitude.
+            if field in _WAIT_CHANGES | _WAIT_FIELDS:
+                phrase = re.split(r"[?!,;]|\.(?!\d)", remaining[max(0, start - 32):start])[-1] + basis
+                phrase += re.split(r"[?!,;.]|\b(?:which|what|how)\b", remaining[end:end + 16])[0]
+                added = bool(re.search(r"\b(?:another|additional|extra|longer|later|more|add|plus|(?:delay\w*|extend\w*|increase\w*) by)\b", phrase))
+                removed = bool(re.search(r"\b(?:earlier|sooner|shorter|less|subtract|minus|(?:reduce\w*|shorten\w*|cut) by)\b", phrase))
+                if added != field.startswith("add_") or removed != field.startswith("subtract_"):
+                    return None
+        elif field == "mortgage_years":
+            if not _duration_matches(basis, field, value) or value > 50 or int(value) != value:
+                return None
+        elif field in {"deposit_pct", "reserve_pct", "mortgage_rate_pct"}:
+            if field == "mortgage_rate_pct" and (
+                    not re.search(r"\b(?:interest|mortgage|loan|rate|apr)\b", basis)
+                    or re.search(r"\b(?:deposit|reserve|down payment|monthly|apr)\b", basis)):
+                return None
+            unit = r"(?:%|percent\b)"
+            quantity = re.findall(r"(?<![\d.-])(\d+(?:\.\d+)?)\s*" + unit, basis)
+            if (len(quantity) != 1 or len(re.findall(r"\d+(?:\.\d+)?", basis)) != 1
+                    or Decimal(quantity[0]) != Decimal(str(value))
+                    or field.endswith("_pct") and value >= 100):
+                return None
+        elif field in _PORTFOLIO_COUNTS:
+            option = _portfolio_option(basis, value, options.get(field))
+            if not option:
+                return None
+            options[field] = option
+        else:
+            if field in _OPERATING_INPUTS:
+                rent = bool(re.search(r"\b(?:rent|rental income)\b", basis))
+                expenses = bool(re.search(r"\b(?:expenses?|costs?|outgoings?)\b", basis))
+                if (rent == expenses or rent != (field == "annual_rent")
+                        or not re.search(r"\b(?:annual(?:ly)?|yearly|per year|a year)\b", basis)
+                        or re.search(r"\b(?:net|monthly|mortgage|weekly)\b", basis)):
+                    return None
+            if field in {"ready_price", "alternative_price"} and _price_role(basis) != field:
+                return None
+            if (re.search(r"[-−]\s*(?:aed\s*)?\d|%", basis)
+                    or len(list(re.finditer(_MONEY, basis, re.I))) != 1
+                    or _operand_value(field, basis) != Decimal(str(value))):
+                return None
+        remaining = remaining[:start] + " " * len(basis) + remaining[end:]
+        inputs[field] = Decimal(str(value))
+    if not inputs or re.search(r"\b(?:all[- ]in|including fees)\b", question, re.I) or "%" in remaining:
+        return None
+    if portfolio and not edit and decision.get("budget_op") not in (None, "set"):
+        return None
+    if portfolio and edit and "total_budget" in inputs:
+        base = (previous.get("strategy_inputs") or {}).get("total_budget")
+        total = _portfolio_budget(question.casefold(), decision, inputs["total_budget"],
+                                  Decimal(base) if base is not None else None)
+        if total is None:
+            return None
+        inputs["total_budget"] = total
+    if portfolio and not edit and "alternative_count" not in inputs:
+        # Older plans quote only the multi-home option. Ground the other side in the residual text.
+        from app.answers.intent_route import _BED_NAMED
+        alternative = _portfolio_option(remaining, 1)
+        if not alternative:
+            return None
+        options["alternative_count"] = alternative
+        remaining = re.sub(r"\b1\b", "one", _BED_NAMED.sub(" ", remaining))
+    elif portfolio:
+        from app.answers.intent_route import parse_bedrooms
+        if parse_bedrooms(remaining):
+            # An unbound category could otherwise turn into a default example.
+            return None
+    if re.search(r"\d", remaining):
+        return None
+    durations = (_WAIT_FIELDS | _WAIT_CHANGES | {"vacancy_months", "mortgage_years"}) & inputs.keys()
+    if len(durations) > 1 or (decision.get("months") or decision.get("timing")) and not durations:
+        return None
+    if edit:
+        if {"reserve_pct", "reserve_aed"} <= inputs.keys():
+            return None
+        saved = {k: Decimal(v) for k, v in previous["strategy_inputs"].items()}
+        for field in _WAIT_CHANGES & inputs.keys():
+            base = saved.get("wait_months") or saved.get("wait_years", 0) * 12
+            delta = inputs.pop(field) * (12 if field.endswith("years") else 1)
+            total = base + delta if field.startswith("add_") else base - delta
+            if not base or total <= 0:
+                return None
+            inputs["wait_months"] = total.to_integral_value() if total == int(total) else total
+        for a, b in (("reserve_pct", "reserve_aed"), ("wait_months", "wait_years")):
+            if a in inputs or b in inputs:
+                saved.pop(a, None)
+                saved.pop(b, None)
+        inputs = {**saved, **inputs}
+    if not required <= inputs.keys():
+        return None
+    if portfolio:
+        if max(inputs["unit_count"], inputs.get("alternative_count", 1)) < 2:
+            return None
+        for key in _PORTFOLIO_COUNTS:
+            option = options.setdefault(key, {"property_type": "apartment", "beds": None})
+            if option["property_type"] == "apartment" and option["beds"] is None:
+                option["beds"] = 0 if inputs.get(key, 1) > 1 else 1
+                option["illustrative"] = True
+        if (decision.get("beds") is not None and decision["beds"] not in {o["beds"] for o in options.values()}
+                or decision.get("home_type") not in {None, "any", *(o["property_type"] for o in options.values())}):
+            return None
+        inputs["portfolio_options"] = options
+    return inputs
+
+
+def portfolio_scope(question, plan, previous):
+    """Resolve a fully restated pair before a stale continuation can inherit assumptions."""
+    if (plan.get("calculation") != "portfolio_split" or plan.get("requested_action") != "calculate"
+            or plan.get("task_relation") not in {"new", "continue", "switch"}
+            or plan.get("budget_op") not in (None, "set")
+            or plan.get("scope") == "continue" or plan.get("result_mode") == "reuse"):
+        return plan
+    operands = plan.get("operands") or []
+    quotes = {o["field"]: o.get("basis") for o in operands if o.get("field") in _PORTFOLIO_COUNTS}
+    if len(quotes) != 2 or not any(o.get("field") == "total_budget" for o in operands):
+        return plan
+    fresh = {**plan, "task_relation": "new"}
+    checked = _scenario_inputs(question, fresh)
+    if not checked:
+        return plan
+    old = (previous or {}).get("portfolio_options") or {}
+    def subjects(options):
+        return {(o.get("property_type"), o.get("beds")) for o in options.values()}
+    if (plan.get("task_relation") == "continue" and plan.get("scope") != "fresh"
+            and old and subjects(checked["portfolio_options"]) == subjects(old)):
+        return plan
+    # The planner may call the multi-home side primary regardless of mention order.
+    first, second = (question.casefold().index(quotes[key].strip().casefold()) for key in _PORTFOLIO_COUNTS)
+    if first > second:
+        swapped = dict(zip(_PORTFOLIO_COUNTS, reversed(_PORTFOLIO_COUNTS)))
+        fresh["operands"] = [{**op, "field": swapped.get(op["field"], op["field"])} for op in operands]
+    return fresh
+
+
+def _portfolio_label(row):
+    units, beds = row["units_modelled"], row["beds"]
+    home = row.get("property_type", "apartment")
+    label = "studio" if beds == 0 else f"{beds}-bedroom {home}" if beds is not None else home
+    quantity = _DURATION_WORDS[units] if units < len(_DURATION_WORDS) else str(units)
+    return f"{quantity} {label}{'s' if units != 1 else ''}"
+
+
+def _vacancy_comparison(examples, months):
+    """Apply the same annual vacancy to each modelled home before expenses."""
+    rows = []
+    for example in examples:
+        amount = Decimal(str(example["annual_rent"])) * example["units_modelled"]
+        rows.append((example, amount, amount * (12 - months) / 12))
+    if not rows:
+        return VerifiedCalculation("I couldn’t verify annual rent for either option. I need the annual rent "
+                                   "per home to estimate income after vacancy.")
+    lines = [f"With **{months:g} months vacant per home each year**, each home earns rent for "
+             f"{12 - months:g} months, assuming a constant monthly rent.", ""]
+    for row, annual, collected in rows:
+        label = _portfolio_label(row)
+        lines.append(f"- **{label} ({row['project']})** — {_aed(annual)} × {12 - months:g}/12 "
+                     f"= **{_aed(collected)} per year** before expenses.")
+    if len(rows) == 2:
+        difference = rows[0][2] - rows[1][2]
+        if difference:
+            leader = _portfolio_label(rows[0 if difference > 0 else 1][0]).capitalize()
+            lines.insert(0, f"**{leader}** would collect **{_aed(abs(difference))} more per year** "
+                         "after vacancy. Higher running costs could erase that advantage.\n")
+            if round(rows[0][2], 2) - round(rows[1][2], 2) != round(difference, 2):
+                lines.append("\nThe difference uses unrounded rents.")
+        else:
+            lines.insert(0, "Both options collect the same rent under this assumption.\n")
+    else:
+        lines.insert(0, "I could verify rent for only one option, so I can’t rank them.\n")
+    if months < 12:
+        lines.append("\nMultiple homes can spread vacancy risk if they’re empty at different times. "
+                     "One home is simpler to manage.")
+    lines.append("\nThese examples use median registered annual rents over 24 months and median sale prices "
+                 "over 12 months. They don’t confirm availability, premium quality or future rent.")
+    return VerifiedCalculation("\n".join(lines))
+
+
+def _strategy_example(values, options, *, results=None, prior_examples=None):
+    """Illustrate a split with bedroom-matched historical medians, never live offers."""
+    from app.answers.intent_turns import _verified_recommendation_pool
+    from app.retrieval.evidence_capture import record_evidence
+
+    budget, count = values["total_budget"], int(values["unit_count"])
+    cap = budget / count
+    if results is not None:
+        results["equal_split_cap_aed"] = str(cap)
+    if prior_examples and results is not None:
+        results["historical_examples"] = prior_examples
+        record_evidence("portfolio_examples", prior_examples)
+        return _vacancy_comparison(prior_examples["projects"], values["vacancy_months"])
+    limits = []
+    for key in _PORTFOLIO_COUNTS:
+        units = int(values.get(key, 1))
+        label = _portfolio_label({**options[key], "units_modelled": units})
+        limits.append(f"**{_aed(budget / units)} per home** for {label}")
+    lines = [f"Before fees, **{_aed(budget)}** allows about " + " or ".join(limits) + "."]
+    if any(o.get("illustrative") for o in options.values()):
+        lines.append("Where bedroom counts weren’t specified, the home sizes shown are examples.")
+    examples = []
+    for key in _PORTFOLIO_COUNTS:
+        option = options[key]
+        beds, kind = option["beds"], option["property_type"]
+        units = int(values.get(key, 1))
+        ceiling = budget / units
+        label = _portfolio_label({**option, "units_modelled": units})
+        rows = _verified_recommendation_pool(
+            {"property_type": kind, "property_types": [kind], "bedrooms": beds, "match_rental_type": True,
+             "max_price": int(ceiling), "ready_only": True},
+            limit=8, skip_names=None, sort="priciest")
+        row = next((r for r in rows if r.get("median_rent_aed") and r.get("rent_contracts")
+                    and r.get("location_key") and r.get("sales_count") and r.get("name")
+                    and 0 < r["price"] <= ceiling
+                    and not (option.get("illustrative") and units == 1
+                             and r["price"] <= budget / max(count, values.get("alternative_count", 1)))), None)
+        if not row:
+            lines.append(f"**{label}** — I couldn’t verify both a sale price and annual rent within this budget.")
+            continue
+        price, rent = Decimal(str(row["price"])), Decimal(str(row["median_rent_aed"]))
+        examples.append({"project": row["name"], "key": row["location_key"], "beds": beds, "property_type": kind,
+                         "units_modelled": units, "median_price": row["price"], "annual_rent": row["median_rent_aed"],
+                         "sales": row["sales_count"], "lease_rows": row["rent_contracts"]})
+        totals = (f"\n- **Combined for {units} homes** — {_aed(price * units)} to buy and "
+                  f"**{_aed(rent * units)}** in annual rent before expenses." if units > 1 else "")
+        lines.append(f"**{row['name']}** ({label})\n"
+                     f"- Median sale price per home — **{_aed(price)}**\n"
+                     f"- Median annual rent per home — **{_aed(rent)}** ({rent / price:.2%} gross yield){totals}")
+    if examples:
+        if results is not None:
+            results["historical_examples"] = json.loads(json.dumps(
+                {"sales_months": 12, "rental_months": 24, "projects": examples}, default=str))
+        record_evidence("portfolio_examples", {"sales_months": 12, "rental_months": 24, "projects": examples})
+        lines.append("These examples use recorded sales over 12 months and registered annual rents over 24 months. "
+                     "The medians are historical midpoints. They don’t confirm unit size or availability. "
+                     "Check current asking prices and floor plans.")
+    if "vacancy_months" in values:
+        answer = _vacancy_comparison(examples, values["vacancy_months"])
+        if examples:
+            purchase = [f"- **{row['project']}** — {_aed(row['median_price'])} per home, "
+                        f"{_aed(Decimal(str(row['median_price'])) * row['units_modelled'])} in total."
+                        for row in examples]
+            answer = VerifiedCalculation(f"{answer}\n\n**Purchase prices before fees**\n" + "\n".join(purchase))
+        return answer
+    if len(examples) < 2:
+        lines.insert(0, "I couldn’t verify both price and rent for each option, so I can’t say which earns more.")
+    else:
+        first, second = (Decimal(str(row["annual_rent"])) * row["units_modelled"] for row in examples)
+        difference = first - second
+        if difference:
+            leader = _portfolio_label(examples[0 if difference > 0 else 1]).capitalize()
+            lines.insert(0, f"**{leader}** would bring in **{_aed(abs(difference))} more per year** "
+                         "before costs in these examples. Extra vacancy or running costs of that amount "
+                         "would erase the income advantage.")
+        else:
+            lines.insert(0, "Gross annual rent is equal in these examples. Running costs could decide which pays more.")
+    lines.append("**Trade-off**\n- If one home sits empty, the others can still earn rent. "
+                 "Managing more homes also means more tenants and maintenance."
+                 "\n- Compare what you keep after vacancy, maintenance "
+                 "and service charges against the full purchase cost including fees.")
+    return VerifiedCalculation("\n\n".join(lines))
+
+
+def _financed_purchase(values, results, price, deposit, balance):
+    """Use only an established cash allocation and explicit fixed-payment assumptions."""
+    if (not _LOAN_TERMS <= values.keys() or "deposit_pct" not in values
+            or not {"reserve_pct", "reserve_aed"} & values.keys()
+            or (_OPERATING_INPUTS & values.keys() and not _OPERATING_INPUTS <= values.keys())):
+        return None
+    rate, years = values["mortgage_rate_pct"], int(values["mortgage_years"])
+    payment = round(pmt(rate / 1200, years * 12, balance), 2)
+    results["monthly_payment_aed"] = str(payment)
+    loan = (f"- **Loan amount** — {_aed(price)} price − {_aed(deposit)} down = **{_aed(balance)}**, "
+            "assuming you borrow the full balance.\n"
+            f"- **Loan terms** — {rate:g}% fixed annual interest over {years} years. "
+            + ("Each monthly payment covers principal and interest." if rate else
+               "Every payment reduces the loan balance."))
+    if "annual_rent" not in values:
+        return VerifiedCalculation(
+            f"Your estimated monthly mortgage payment is **{_aed(payment)}**.\n\n{loan}\n\n"
+            "This excludes fees and insurance. Loan approval and actual terms still need confirmation.")
+    rent, costs = values["annual_rent"], values["annual_expenses"]
+    available = round((rent - costs) / 12, 2)
+    flow = available - payment
+    results.update(monthly_before_debt_aed=str(available), monthly_cash_flow_aed=str(flow))
+    conclusion = ("Yes. After expenses and the mortgage, your average monthly surplus is" if flow > 0 else
+                  "No. After expenses, your average monthly shortfall is" if flow < 0 else
+                  "Rent just covers expenses and the mortgage. Monthly cash flow is")
+    implication = ("If lost rent or extra costs exceed that surplus, you’ll need to cover the difference."
+                   if flow > 0 else "You’d need to cover the shortfall from other income or savings."
+                   if flow < 0 else "There’s no cushion for vacancy or unexpected costs.")
+    return VerifiedCalculation(
+        f"{conclusion} **{_aed(abs(flow))}**. {implication}\n\n"
+        f"- **Before the mortgage:** ({_aed(rent)} annual rent − {_aed(costs)} annual expenses) ÷ 12 "
+        f"= {_aed(available)} per month.\n"
+        f"- **After the mortgage:** {_aed(available)} − {_aed(payment)} = **{_aed(flow)} per month**.\n\n"
+        f"{loan}\n\nThis estimate includes only the expenses you supplied. "
+        "Fees, insurance or lost rent would reduce cash flow if you haven’t included them.")
+
+
+def _portfolio_budget_summary(previous, values, results, operand):
+    """Put the verified budget transition in the same evidence the judge checks."""
+    before = Decimal(previous["strategy_inputs"]["total_budget"])
+    after = values["total_budget"]
+    stated = Decimal(str(operand["value"]))
+    if after == stated:
+        line = f"Your revised budget is **{_aed(after)}** before fees (previously {_aed(before)})."
+    else:
+        sign = "+" if after > before else "−"
+        line = f"**Revised budget:** {_aed(before)} {sign} {_aed(stated)} = **{_aed(after)}** before fees."
+
+    # Compare income leaders only for the same two options and vacancy assumption.
+    prior = ((previous.get("scenario_results") or {}).get("historical_examples") or {}).get("projects", [])
+    current = (results.get("historical_examples") or {}).get("projects", [])
+    if (len(prior) == len(current) == 2 and not values.get("vacancy_months")
+            and not Decimal(previous["strategy_inputs"].get("vacancy_months", "0"))
+            and [_portfolio_label(row) for row in prior] == [_portfolio_label(row) for row in current]):
+        def lead(rows):
+            a, b = (Decimal(str(row["annual_rent"])) * row["units_modelled"] for row in rows)
+            return (a > b) - (a < b)
+        old, new = lead(prior), lead(current)
+        if old and new:
+            change = "changes" if old != new else "stays the same"
+            line += f" The higher-rent option {change} in these examples."
+    return line
+
+
+def strategy_comparison(question, decision, previous=None, *, update=None):
+    values = _scenario_inputs(question, decision, previous)
+    if not values:
+        return None
+    results = {}
+    def save():
+        if update is not None:
+            update.update(kind=decision["calculation"], strategy_inputs={k: str(v) for k, v in values.items()},
+                          scenario_results=results)
+
+    if "unit_count" in values:
+        prior_examples = None
+        if (decision.get("task_relation") == "continue" and "vacancy_months" in values
+                and {op["field"] for op in decision["operands"]} == {"vacancy_months"}):
+            prior_examples = (previous.get("scenario_results") or {}).get("historical_examples")
+        options = values.pop("portfolio_options")
+        answer = _strategy_example(values, options, results=results, prior_examples=prior_examples)
+        if decision.get("task_relation") == "continue":
+            budget = next((op for op in decision["operands"] if op["field"] == "total_budget"), None)
+            if budget and previous["strategy_inputs"].get("total_budget") is not None:
+                summary = _portfolio_budget_summary(previous, values, results, budget)
+                answer = VerifiedCalculation(f"{summary}\n\n{answer}")
+        save()
+        if update is not None:
+            update["portfolio_options"] = options
+        return answer
+    if "available_cash" in values:
+        cash = values["available_cash"]
+        reserve_pct = values.get("reserve_pct", Decimal(20))
+        rate = values.get("deposit_pct", Decimal(20))
+        reserve = values.get("reserve_aed", cash * reserve_pct / 100)
+        if reserve >= cash:
+            return None
+        reserve_label = _aed(reserve) if "reserve_aed" in values else f"{reserve_pct:g}% of your cash"
+        deposit = cash - reserve
+        price = deposit * 100 / rate
+        balance = price - deposit
+        results.update(illustrative_price_aed=str(price), initial_payment_aed=str(deposit),
+                       remaining_balance_aed=str(balance), reserve_aed=str(reserve))
+        if "deposit_pct" not in values:
+            results["assumed_deposit_pct"] = str(rate)
+        if not {"reserve_pct", "reserve_aed"} & values.keys():
+            results["assumed_reserve_pct"] = str(reserve_pct)
+        if (_LOAN_TERMS | _OPERATING_INPUTS) & values.keys():
+            if re.search(r"\b(?:interest[- ]only|floating|variable|rate reset|monthly interest|vacancy|vacant)\b", question, re.I):
+                return None
+            answer = _financed_purchase(values, results, price, deposit, balance)
+            if answer is not None:
+                save()
+            return answer
+        save()
+        lead = (f"Your down payment would support a price of **{_aed(price)}** before purchase fees."
+                if "deposit_pct" in values else
+                "A ready home can earn rent sooner. With off-plan, make sure you can cover instalments "
+                "before rent starts, even if handover is delayed.")
+        return VerifiedCalculation(
+            f"{lead}\n\n**Illustration only** — both options use the same price and initial payment. "
+            f"This assumes you set aside {reserve_label} and pay {rate:g}% upfront.\n\n"
+            f"- **Available deposit** — {_aed(cash)} cash − {_aed(reserve)} reserve = **{_aed(deposit)}**.\n"
+            f"- **Property price** — {_aed(deposit)} ÷ {rate:g}% = **{_aed(price)}**.\n"
+            f"- **Ready home** — financing the balance would require a **{_aed(balance)}** loan. "
+            "Check approval and monthly repayments before counting on rent.\n"
+            f"- **Off-plan** — you’d still owe **{_aed(balance)}**. Check each payment date against "
+            "your savings and income, allowing for delays.\n\n"
+            "Confirm purchase fees and actual lender or developer terms before committing.")
+    ready, future = values["ready_price"], values["alternative_price"]
+    gap = ready - future
+    results["ready_minus_off_plan_aed"] = str(gap)
+    if gap <= 0:
+        save()
+        return VerifiedCalculation(
+            ("Both purchase prices are equal." if not gap else f"The ready home costs **{_aed(-gap)} less**.")
+            + " There is no ready-price premium to recover. If the homes and other costs are comparable, "
+            "the ready home offers the opportunity to earn rent sooner. Check fees, condition and payment timing.")
+    wait = values.get("wait_months") or values.get("wait_years", 0) * 12
+    if wait:
+        results.update(duration_months=str(wait), annual_net_rent_threshold_aed=str(gap * 12 / wait),
+                       monthly_net_rent_threshold_aed=str(gap / wait))
+    save()
+    if wait:
+        change = next((op for op in decision["operands"] if op["field"] in _WAIT_CHANGES), None)
+        timing = ""
+        if change:
+            old = previous["strategy_inputs"]
+            base = Decimal(old["wait_months"]) if "wait_months" in old else Decimal(old["wait_years"]) * 12
+            sign = "+" if wait > base else "−"
+            timing = f"- **Updated wait:** {base:g} {sign} {abs(wait - base):g} = {wait:g} months.\n"
+        return VerifiedCalculation(
+            f"Over **{wait:g} months**, the ready home needs **{_aed(gap * 12 / wait)} per year** in net rent "
+            f"to cover its higher price.\n\n{timing}- **Price gap:** {_aed(ready)} − {_aed(future)} = {_aed(gap)}.\n"
+            f"- **Monthly break-even rent:** {_aed(gap)} ÷ {wait:g} = about **{_aed(gap / wait)}** "
+            "after vacancy and operating costs.\n\n"
+            "If you keep more than that each month on average, the ready home comes out ahead on price "
+            "and rent alone. Below that amount, the lower off-plan price saves you more than the rent you’d collect.\n\n"
+            "This assumes no off-plan rent during the wait. Financing, fees, payment timing and resale values "
+            "could change the result.")
+    return VerifiedCalculation(
+        f"**Off-plan costs {_aed(gap)} less** ({_aed(ready)} − {_aed(future)}). The ready home can offset "
+        "that difference if it earns enough net rent before the other home is available.\n\n"
+        "**Break-even examples** assuming no off-plan rent before handover and immediate leasing of the ready home:\n\n"
+        + "\n".join(f"- With a {years}-year wait, the ready home needs about **{_aed(gap / years)} a year** "
+                    f"in net rent ({_aed(gap)} ÷ {years})." for years in (2, 3))
+        + "\n\nAbove that threshold the ready home leads on purchase cost less rent. Below it, off-plan retains "
+        "a cost advantage. Deduct vacancy, service charges and upkeep from rent. This ignores financing, fees, "
+        "payment timing and differences in resale value. What handover date and annual net rent do you expect?")
+
+
 def verify_buyer_calculation(question, decision):
     """Calculate from source-checked operands and reject incomplete or incompatible inputs."""
     calculation = decision.get("calculation")

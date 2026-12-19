@@ -148,6 +148,8 @@ def test_failed_spoken_reply_ends_cleanly():
 
 
 def _collect(mode, monkeypatch, llm):
+    # Exercise the direct model stream independently of the developer's .env.
+    monkeypatch.setenv("ACOT_RESPONSE_JUDGE_ENABLED", "0")
     prepared = prepared_with(rag_chain=FakeRagChain(llm))
 
     async def fake_prepare(question, components, *, semantic_decision=None, input_question=None):
@@ -187,6 +189,7 @@ def test_text_mode_has_no_speech_and_no_extra_model_call(monkeypatch):
 
 def test_voice_mode_falls_back_to_answer_when_spoken_reply_fails(monkeypatch):
     # Non-fast turns still use the spoken LLM; a failure falls back to the screen answer.
+    monkeypatch.setenv("ACOT_RESPONSE_JUDGE_ENABLED", "0")
     prepared = prepared_with(
         use_fast=False,
         fast_answer=None,
@@ -406,6 +409,7 @@ def test_spoken_reply_timeout_yields_complete_deterministic_fallback(monkeypatch
 
 
 def test_stream_acot_starts_speech_after_final_answer_with_suffix_and_coverage(monkeypatch):
+    monkeypatch.setenv("ACOT_RESPONSE_JUDGE_ENABLED", "0")
     llm = FakeLLM(pieces=("Alpha Tower includes Private Parking.",))
     prepared = prepared_with(
         use_fast=False,
@@ -416,7 +420,7 @@ def test_stream_acot_starts_speech_after_final_answer_with_suffix_and_coverage(m
         rag_chain=FakeRagChain(llm),
     )
 
-    async def fake_prepare(question, components):
+    async def fake_prepare(question, components, *, semantic_decision=None, input_question=None):
         return prepared
 
     async def stream_answer(**kwargs):
