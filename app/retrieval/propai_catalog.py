@@ -1163,14 +1163,18 @@ def agent_projects(
         query_params.append(fetch_limit)
     if area_targets:
         ranked += ", location_key"
+    # Sale availability and construction completion are different catalogue fields.
+    # Carry the existing readiness proof to review without altering public card data.
+    completion_fields = ("status_group, development_status,"
+                         if not verify_scope and filters.get("ready_only") and filters.get("strict_budget") else "")
     rows = fetch(
         f"""
         select key, location_key, name, developer, area, master_project, offplan_status, end_date, description,
-               agent_price_from, agent_bed_min, agent_bed_max, agent_handover
+               {completion_fields} agent_price_from, agent_bed_min, agent_bed_max, agent_handover
         from (
             select distinct on ({distinct_project})
                    key, location_key, name, developer, area, master_project, offplan_status, end_date,
-                   left(description, 400) as description,
+                   {completion_fields} left(description, 400) as description,
                    agent_price_from, agent_bed_min, agent_bed_max, agent_handover{band_select}
             from {_UNIFIED_CATALOG_FROM}
             {band_join}
@@ -1234,7 +1238,7 @@ def agent_projects(
         # place (e.g. Dubai South on a JVC ask). Do not require the marketing
         # name inside DLD area codes — that emptied real JVC/Marina lists.
         allowed = set(asked_keys(_expanded(communities)))
-        allowed.update(asked_keys(_official_areas(communities)))
+        checked_official = False
         rivals = {
             asked_keys([proper])[0]
             for proper in _static_dubai_names().values()
@@ -1254,9 +1258,17 @@ def agent_projects(
                 if any(key in blob_n for key in allowed if len(key) >= 5):
                     kept.append(project)
                     continue
-                if any(rival in blob_n for rival in rivals):
+                # Official aliases can only rescue a row we would otherwise drop.
+                # Resolve them once on the first potential conflict.
+                if not any(rival in blob_n for rival in rivals):
+                    kept.append(project)
                     continue
-                kept.append(project)
+                if not checked_official:
+                    allowed.update(asked_keys(_official_areas(communities)))
+                    rivals -= allowed
+                    checked_official = True
+                    if any(key in blob_n for key in allowed if len(key) >= 5):
+                        kept.append(project)
             projects = kept
     if bedrooms is not None:
         wanted = int(bedrooms)
@@ -1312,6 +1324,16 @@ def agent_projects(
         _add_rent_yield(projects, bedrooms=bedrooms)
     _attach_photos(projects)
     _attach_brochures(projects)
+    if completion_fields and projects:
+        from app.retrieval.evidence_capture import record_evidence
+
+        selected = {p["id"] for p in projects[:15]}
+        status = {r["key"]: r for r in rows if r["key"] in selected}
+        record_evidence("catalog_project_completion", [
+            {field: status[p["id"]].get(field) for field in
+             ("key", "name", "status_group", "development_status", "offplan_status")}
+            for p in projects[:15] if p["id"] in status
+        ])
     for project in projects:
         # The app's project page is keyed by the catalog key; the agent id is a one-way hash of it.
         if not scoped and not area_targets:
@@ -2280,11 +2302,45 @@ def area_ranking(metric: str, beds: int | None = None, limit: int = 8, *,
 
     cheapest_rent / priciest_rent: median yearly rent (registered contracts).
     cheapest_buy / priciest_buy: median sale price (recorded sales).
-    best_yield: median yearly rent / median sale price (gross, rough: different homes on each side).
+    best_yield: match ready apartment sales and leases by project and bedrooms for the citywide ranking.
     Areas need at least 200 rents / 100 sales so one odd building cannot top the list.
     """
     place = "coalesce(nullif(btrim(master_project_prop_ai), ''), area_name_prop_ai)"
     bed_sql, bed_params = ("and bedrooms = %s", [int(beds)]) if beds is not None else ("", [])
+    if metric == "best_yield" and purchase_scope is None:
+        # Same matching and minimum group size as _matched_yield_evidence, in
+        # one citywide query. Apply the existing area floors after matching.
+        sql = f"""
+            with ready as (
+                select {place} as place, location_key_project, bedrooms, count(*) as sales,
+                       percentile_cont(0.5) within group (order by sale_price) as price
+                from propai_sales
+                where {CLEAN_SALE} and property_sub_type_en = 'Flat' and development_status = 'Existing'
+                  and instance_date between current_date - 365 and current_date
+                  and bedrooms is not null and nullif(btrim(location_key_project), '') is not null {bed_sql}
+                group by 1, 2, 3 having count(*) >= 3
+            ), leases as (
+                select {place} as place, location_key_project, bedrooms, count(*) as rents,
+                       percentile_cont(0.5) within group (order by annual_amount) as rent
+                from propai_rents
+                where deleted_at is null and lower(coalesce(outlier_flag, '')) not in ('true','1')
+                  and property_type = 'Apartment' and annual_amount > 0
+                  and contract_months between 11 and 13 and units_in_contract = 1
+                  and contract_start_date between current_date - 365 and current_date
+                  and bedrooms is not null and nullif(btrim(location_key_project), '') is not null {bed_sql}
+                group by 1, 2, 3 having count(*) >= 3
+            )
+            select place, sum(sales)::int as sales, sum(rents)::int as rents,
+                   count(distinct location_key_project)::int as projects,
+                   percentile_cont(0.5) within group (order by price)::bigint as price,
+                   percentile_cont(0.5) within group (order by rent)::bigint as rent,
+                   round((percentile_cont(0.5) within group (order by 100.0 * rent / price))::numeric, 2) as yield_pct
+            from ready join leases using (place, location_key_project, bedrooms)
+            where btrim(place) <> '' and place !~* 'industrial'
+            group by place having sum(sales) >= 100 and sum(rents) >= 200
+            order by yield_pct desc, place limit %s"""
+        params = (*bed_params, *bed_params, max(1, min(int(limit), 15)))
+        return [{**row, "place": _place_label(row["place"])} for row in fetch(sql, params)]
     # For purchase shortlists compare the same type of completed home across
     # communities. Screen full medians, never medians of price-capped sales.
     sale_type = "property_sub_type_en = 'Flat'"
@@ -3355,8 +3411,9 @@ def project_in_question(question: str | None) -> dict | None:
 
 
 def _live_project_details(key: str) -> dict:
-    """Prop-AI details for one project, saved for next time. Empty on any failure."""
+    """Return Prop-AI details even when the local cache is read-only."""
     import json
+    import logging
     import urllib.parse
 
     import httpx
@@ -3372,6 +3429,11 @@ def _live_project_details(key: str) -> dict:
             return {}
         data = resp.json() if resp.status_code == 200 else {}
         data = data.get("data", data) if isinstance(data, dict) else {}
+    except Exception as exc:
+        print(f"live project details failed for {key}: {exc}")
+        return {}
+
+    try:
         from app.database.postgres import execute
 
         execute(
@@ -3379,10 +3441,9 @@ def _live_project_details(key: str) -> dict:
             "on conflict (location_key) do update set payload = excluded.payload, fetched_at = now()",
             (key, json.dumps(data)),
         )
-        return data
     except Exception as exc:
-        print(f"live project details failed for {key}: {exc}")
-        return {}
+        logging.getLogger(__name__).warning("Project details cache write failed (%s)", type(exc).__name__)
+    return data
 
 
 def project_details(key: str) -> dict:

@@ -898,9 +898,13 @@ Conversation input:
     from app.answers.semantic_contract import normalize_subject
     from app.answers.plan_scope import normalize_sale_operation
 
+    from app.answers.plan_scope import bind_portfolio_search_budget
+
     def normalize_item(item, source):
         item = normalize_subject(normalize_sale_operation(item))
         item = normalize_buyer_route(source or question, item)
+        if source:
+            item = bind_portfolio_search_budget(source, item, scenario)
         evidence = item.get("order_evidence")
         if item.get("sale_order") in {"price_asc", "price_desc"} and (
                 not isinstance(evidence, str) or not evidence.strip() or evidence.strip().casefold() not in question.casefold()):

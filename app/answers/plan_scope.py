@@ -393,6 +393,13 @@ def normalize_scope_slots(decision, *, project_comparison=False):
                             result['year'], value = year, match[2]
                         elif isinstance(value, str):
                             value = _MONTHS.get(value.strip().casefold(), value)
+                    if slot == "budget_aed" and result.get("requested_action") == "search" and isinstance(value, str):
+                        # The typed edit can include the AED unit already implied by the slot.
+                        amount = re.fullmatch(r"(AED\s*)?(\d{1,3}(?:,\d{3})+|\d+)(\s*AED)?", value.strip(), re.I)
+                        if amount and bool(amount[1]) != bool(amount[3]):
+                            value = amount[2].replace(",", "")
+                            if result.get(slot) is not None and Decimal(str(result[slot])) != Decimal(value):
+                                raise ValueError("Conflicting budget")
                     n=Decimal(str(value));
                     if not n.is_finite() or n!=n.to_integral_value(): raise ValueError('Invalid integer filter')
                     if slot=='beds' and not 0<=n<=20: raise ValueError('Invalid bedroom count')
@@ -418,6 +425,70 @@ def candidate_cap_rows(rows, cap, exclusive=False):
     return out
 
 
+def _portfolio_budget_reference(question, scenario):
+    """Resolve a price reference only against the last accepted portfolio inputs."""
+    from app.answers.intent_route import parse_budget_aed
+
+    if not scenario or scenario.get("kind") != "portfolio_split":
+        return None
+    text = question or ""
+    if (parse_budget_aed(text) or re.search(r"\b\d[\d,]{4,}\b", text)
+            or re.search(r"\b(?:all[- ]in|including fees|rental budget|rent budget|original budget|"
+                         r"ignore|disregard|without|remove|no budget|instead of)\b", text, re.I)):
+        return None
+    inputs = scenario.get("strategy_inputs") or {}
+    try:
+        total = Decimal(inputs["total_budget"])
+        if not total.is_finite() or total <= 0 or total != total.to_integral_value():
+            return None
+        split = Decimal((scenario.get("scenario_results") or {}).get("equal_split_cap_aed") or 0)
+    except (KeyError, InvalidOperation, TypeError, ValueError):
+        return None
+    per_unit = r"(?:per|each)[ -](?:unit|home|property|purchase|apartment|flat|studio|villa|townhouse)\b"
+    reference = re.search(
+        r"\b(?:my|our|that|this|the|same|within|revised|updated)\s+"
+        r"(?:(?:revised|updated|new|current|total|overall|full|increased|reduced|same|purchase)\s+)*"
+        rf"(?:(?P<each>{per_unit})\s+)?(?:budget|spending limit|price cap)\b", text, re.I)
+    if not reference:
+        return None
+    if reference["each"] or re.match(rf"\s+(?:{per_unit}|for each\b)", text[reference.end():], re.I):
+        if not split.is_finite() or not 0 < split < total or split != split.to_integral_value():
+            return None
+        return int(split)
+    return int(total)
+
+
+def bind_portfolio_search_budget(question, decision, scenario):
+    """Keep the semantic cap and its typed filter consistent before search dispatch."""
+    if (not scenario or scenario.get("kind") != "portfolio_split"
+            or decision.get("requested_action") != "search" or decision.get("purpose") == "rental_home"
+            or decision.get("subject") not in {None, "area", "unspecified"}
+            or decision.get("buyer_context_hypothetical") or decision.get("budget_op") in {"clear", "adjust", "increase", "decrease"}):
+        return decision
+    edits = decision.get("constraints") or []
+    caps = [e for e in edits if e.get("field") == "budget_aed"]
+    if len(caps) > 1 or any(e.get("operation") not in {"set", "keep", "lt", "lte"} for e in caps):
+        return decision
+    cap = _portfolio_budget_reference(question, scenario)
+    if cap is None:
+        # A fresh browse without any price reference must not inherit an example's cap.
+        from app.answers.intent_route import parse_budget_aed
+        prior = {str((scenario.get("strategy_inputs") or {}).get("total_budget")),
+                 str((scenario.get("scenario_results") or {}).get("equal_split_cap_aed"))}
+        if (decision.get("task_relation") != "new" or decision.get("scope") == "continue"
+                or not decision.get("budget_aed") or str(decision["budget_aed"]) not in prior
+                or parse_budget_aed(question)
+                or re.search(r"\b(?:budget|price|cap|amount|limit|same|previous|earlier)\b|\d[\d,]{4,}", question, re.I)):
+            return decision
+    filters = [e for e in edits if e.get("field") != "budget_aed"]
+    if cap is not None:
+        exclusive = re.search(r"\b(?:below|under|less than)\s+(?:[\w-]+\s+){0,4}(?:budget|price cap|spending limit)\b",
+                              question, re.I)
+        op = "lt" if exclusive or (caps and caps[0].get("operation") == "lt") else "lte"
+        filters.append({"field": "budget_aed", "operation": op, "value": str(cap)})
+    return {**decision, "budget_aed": cap, "constraints": filters}
+
+
 def referenced_purchase_cap(question, memory):
     """Resolve an explicitly referenced purchase-price cap from the last user turn.
 
@@ -426,6 +497,8 @@ def referenced_purchase_cap(question, memory):
     """
     if not re.search(r'\b(?:below|under|less than|up to|at most|within)\s+(?:that|the same|this|previous)\s+(?:price|amount|budget|cap)\b',question or '',re.I):
         return False,None
+    if cap := _portfolio_budget_reference(question, getattr(memory, "finance_scenario", None)):
+        return True, cap
     prior=getattr(memory,'last_user_question',None) or ''
     from app.answers.semantic_contract import _parse
     # Preserve decimal points and thousands separators in source clauses.

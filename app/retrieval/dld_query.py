@@ -350,7 +350,7 @@ Scope: {scope}
 Result ({count}): {rows}"""
 
 
-def _yield_rows(spec: dict, today: date, floor: int = 10) -> tuple[list[dict], str]:
+def _yield_rows(spec: dict, today: date, floor: int = 10, *, screen_bedrooms=False) -> tuple[list[dict], str]:
     """Gross yield = median annual rent / median sale price, like for like: per bedroom count and property type
     within each group, then combined per group weighted by sales. Homes only unless a type is asked for.
     A budget keeps groups whose median sale price fits it."""
@@ -358,6 +358,12 @@ def _yield_rows(spec: dict, today: date, floor: int = 10) -> tuple[list[dict], s
     if not any(f["field"] == "property_type" for f in shared):  # warehouse rents are not a buyer's yield
         shared.append({"field": "property_type", "op": "in", "value": "Apartment,Villa"})
     budget = [f for f in spec.get("filters") or [] if f["field"] == "price" and f["op"] in {"lt", "lte"}]
+    def within_budget(price):
+        for f in budget:
+            cap = float(re.sub(r"[^0-9.]", "", f["value"]) or 0)
+            if price > cap or (f["op"] == "lt" and price == cap):
+                return False
+        return True
     groups = [g for g in spec.get("group_by") or [] if g in {"community", "project", "bedrooms", "property_type", "place"}]
     cells = groups + [g for g in ("bedrooms", "property_type") if g not in groups]
     base = {**spec, "mode": "aggregate", "group_by": cells, "order_by": "", "filters": shared, "limit": 5000}
@@ -374,6 +380,11 @@ def _yield_rows(spec: dict, today: date, floor: int = 10) -> tuple[list[dict], s
         annual, rn = (float(rent.get("metric_1_median_annual_rent") or 0), int(rent.get("metric_2_count_none") or 0)) if rent else (0, 0)
         if price <= 0 or annual <= 0 or n < floor or rn < floor:  # ponytail: fixed sample floor per cell
             continue
+        # For a budgeted apartment shortlist, an inexpensive studio must not
+        # make a higher-priced bedroom category eligible in the same area.
+        if screen_bedrooms and (not str(sale.get("community") or "").strip()
+                                or sale.get("bedrooms") is None or not within_budget(price)):
+            continue
         t = totals.setdefault(key(sale, groups), {**{g: sale.get(g) for g in groups}, "w": 0, "y": 0.0, "p": 0.0, "r": 0.0, "rents": 0})
         t["w"] += n; t["rents"] += rn; t["y"] += n * annual / price; t["p"] += n * price; t["r"] += n * annual
     rows = []
@@ -385,7 +396,7 @@ def _yield_rows(spec: dict, today: date, floor: int = 10) -> tuple[list[dict], s
                "sales": t["w"], "rents": t["rents"]}
         if floor < 10:
             row["small_sample"] = "fewer than 10 sales or rents behind this figure: indicative only"
-        if all(row["typical_price"] <= float(re.sub(r"[^0-9.]", "", f["value"]) or 0) for f in budget):
+        if within_budget(t["p"] / t["w"]):
             rows.append(row)
     rows.sort(key=lambda r: r["gross_yield_pct"], reverse=spec.get("order_dir") != "asc")
     return rows[:max(1, min(int(spec.get("limit") or 10), 25))], f"{sales_sql} || {rents_sql}"

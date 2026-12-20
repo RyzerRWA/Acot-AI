@@ -104,8 +104,10 @@ def _limitation_wording(match: re.Match, verb: str, connector: str) -> str:
         return f"I need more information to {verb} {review_text(subject)} without "
     if verb in {"check", "load", "retrieve"}:
         return f"A fresh lookup is needed to {verb}"
-    if verb == "verify":
-        verb = "confirm"
+    # What the records did not establish is a finding, not a request for the customer's input.
+    if verb in {"verify", "confirm", "find", "match", "identify"}:
+        lead = "our" if connector else "Our"
+        return f"{lead} records do not {'confirm' if verb in {'verify', 'confirm'} else 'show'}"
     return f"I need more information to {verb}"
 
 

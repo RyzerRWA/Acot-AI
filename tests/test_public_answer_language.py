@@ -45,6 +45,15 @@ def test_customer_terms_keep_necessary_conditions_and_negative_facts():
         assert stream.push(raw[:cut]) + stream.push(raw[cut:]) + stream.finish() == expected + " " + facts
 
 
+@pytest.mark.parametrize("raw,shown", [
+    ("I couldn't find a matching villa under AED 1.2M.", "Our records do not show a matching villa under AED 1.2M."),
+    ("The date is Q2 2026, but I could not confirm the pool.", "The date is Q2 2026, but our records do not confirm the pool."),
+    ("I couldn’t retrieve the sales records.", "A fresh lookup is needed to retrieve the sales records."),
+])
+def test_unestablished_facts_read_as_findings_not_requests_for_input(raw, shown):
+    assert public_answer_text(raw) == shown
+
+
 @pytest.mark.parametrize("action,metric,expected", [
     ("search", None, "project results"), ("recommend", "unit_availability", "dated listing"),
     ("sales_list", None, "transaction reference"), ("registered_rents", None, "contract reference"),

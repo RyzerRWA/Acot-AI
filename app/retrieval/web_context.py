@@ -7,6 +7,7 @@ never disagree. Any failure returns None and the caller answers from the databas
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -185,6 +186,10 @@ _PUBLIC_PROMPT = (
     "You are ACOT, a Dubai real estate assistant. Our own platform data (DLD registers and our project catalogue) "
     "could not answer this question, so search the web and answer it from public sources: {question}\n"
     "Answer first in one direct sentence, then up to 5 short bullets with real names and specifics. Under 160 words. "
+    "Keep the requested property type, project, unit type and price limit. Omit ambiguous substitutes. "
+    "Keep each figure with its actual source, including in the opening sentence. Never extend an official "
+    "range with an advertised figure. For layouts, distinguish interior space from total area including "
+    "outdoor space. An advert is a lead to check, not confirmation that a unit is still available. "
     "Give each figure's date when known and say only whether it comes from the developer, a government body or an "
     "advertised listing. Never name websites, portals, domains or URLs and never list sources in the text. The reader "
     "cannot click anything in your text: never write link text such as 'here', 'Download' or 'Open the PDF'; if a "
@@ -194,9 +199,21 @@ _PUBLIC_PROMPT = (
 )
 
 
-def public_answer(question: str) -> dict | None:
-    """Last resort when our records cannot answer: a cited public web answer, cached a day per wording."""
+_KNOWN_PROMPT = (
+    "\nOur records already answered part of it: {known}\nAnswer only what that leaves open. Do not repeat, "
+    "restate or contradict those facts."
+)
+
+
+def public_answer(question: str, known: str | None = None) -> dict | None:
+    """Last resort when our records cannot answer: a cited public web answer, cached a day per wording.
+    `known` is what our records already established; the search then covers only the rest."""
     text = re.sub(r"[^a-z0-9 ]+", "", str(question or "").lower()).strip()
     if not text:
         return None
-    return _search(f"P3:{' '.join(text.split())}", _PUBLIC_PROMPT.format(question=question), 86400)
+    prompt = _PUBLIC_PROMPT.format(question=question)
+    key = f"P4:{' '.join(text.split())}"
+    if known and known.strip():
+        prompt += _KNOWN_PROMPT.format(known=known.strip())
+        key += f"|{hashlib.sha256(known.strip().encode()).hexdigest()[:16]}"
+    return _search(key, prompt, 86400)

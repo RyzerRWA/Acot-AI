@@ -207,7 +207,7 @@ def test_project_clarification_guard_still_allows_missing_data_fallback(monkeypa
     seen = []
     monkeypatch.setenv("ACOT_DLD_QUERY", "0")
     monkeypatch.setenv("ACOT_PUBLIC_SEARCH", "1")
-    monkeypatch.setattr(web_context, "public_answer", lambda question: seen.append(question) or {
+    monkeypatch.setattr(web_context, "public_answer", lambda question, known=None: seen.append(question) or {
         "text": "The public source describes the feature.", "sources": [("Source", "https://example.com")],
     })
 

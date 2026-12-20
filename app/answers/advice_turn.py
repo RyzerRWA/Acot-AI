@@ -732,6 +732,14 @@ def documents_block(info: dict | None, question: str = "") -> str | None:
     lines = [f"**Official documents for {info['project']}**" + (f" ({', '.join(bits)})" if bits else "") + ":", ""]
     lines += [f"- {_document_label(doc)} ({_file_type(doc)})" for doc in docs]
     plans = [doc for doc in docs if doc["kind"] == "Floor plans"]
+    if plans and question:
+        from app.answers.intent_route import parse_bedrooms
+
+        requested = parse_bedrooms(question)
+        if requested and not any(parse_bedrooms(doc.get("file")) for doc in plans):
+            layouts = " and ".join("studio" if n == 0 else f"{n}-bedroom" for n in requested)
+            lines.extend(["", f"These are project-wide files. The file names alone do not identify "
+                          f"the **{layouts} layouts** or confirm their floor areas."])
     if re.search(r"\bpdfs?\b", question, re.I) and plans and all(_file_type(doc) == "image" for doc in plans):
         lines.append("- The floor plans are on file as image files, not as a PDF.")
     if re.search(r"\bphase\b", question, re.I):

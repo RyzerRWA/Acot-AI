@@ -187,6 +187,20 @@ def test_documents_block_lists_official_files():
     assert documents_block({"documents": []}) is None and document_cards(None) == []
 
 
+def test_project_documents_distinguish_files_from_verified_layouts():
+    from app.answers.advice_turn import documents_block
+
+    plan = {"kind": "Floor plans", "url": "https://example.org/plan.pdf", "file": "TOWER B1", "n": 1, "of": 1}
+    info = {"project": "Terrace", "documents": [plan]}
+    for question, label in [("Show two-bedroom layouts and sizes", "2-bedroom"),
+                            ("Share the studio plans", "studio")]:
+        answer = documents_block(info, question)
+        assert label in answer and "file names alone" in answer and "https://" not in answer
+    assert "file names alone" not in documents_block(info, "Send me the floor plans")
+    plan["file"] = "3-bedroom plan"
+    assert "file names alone" not in documents_block(info, "Show 3-bedroom layouts")
+
+
 def test_document_links_in_text_keep_only_their_label():
     # The judge's rewrite put back the unsigned brochure link (403); the card holds the signed one.
     from app.answers.structured_answer import build_frontend_response

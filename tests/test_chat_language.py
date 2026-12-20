@@ -108,6 +108,20 @@ def test_hindi_sales_page_preserves_period_order_and_caveats(monkeypatch):
     assert asyncio.run(hindi_answer(enriched, turn, None)) == HINDI_RETRY
 
 
+@pytest.mark.parametrize("question,preference,expected", [
+    ("Rent kitni hogi? Explain in simple English.", None, "en"),
+    ("कीमत कितनी है? Please respond in plain English.", None, "en"),
+    ("Show the updated figures and explain it in Hindi.", None, "hi"),
+    ("How much rent? Reply in Hindi only.", "en", "en"),
+    ("Rent kitna hai? Answer in English.", "hi", "hi"),
+    ("English school ke paas projects dikhao", None, "hi"),
+    ("Please do not reply in Hindi.", None, "en"),
+    ("Do you know a broker who can write in Hindi?", None, "en"),
+])
+def test_explicit_answer_language_respects_api_preference(question, preference, expected):
+    assert reply_language(question, preference) == expected
+
+
 def test_language_respects_explicit_choice_and_rejects_changed_figures():
     assert reply_language("दुबई मरीना में हाल की बिक्री दिखाओ", "en") == "en"
     assert reply_language("Show me sales in Dubai Marina", "hi") == "hi"

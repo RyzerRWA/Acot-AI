@@ -114,13 +114,25 @@ _LOAN_TERMS = {"mortgage_rate_pct", "mortgage_years"}
 _OPERATING_INPUTS = {"annual_rent", "annual_expenses"}
 _WAIT_CHANGES = {prefix + key for prefix in ("add_", "subtract_") for key in _WAIT_FIELDS}
 _DURATION_WORDS = "zero one two three four five six seven eight nine ten eleven twelve".split()
+_WAIT_UNITS = {
+    "wait_years": r"(?:years?|saal|साल|वर्ष)",
+    "wait_months": r"(?:months?|mahin[ae]|mahiney|महीना|महीने|महीनों|माह)",
+}
+_WAIT_SEPARATOR = r"[\s-]+(?:(?:additional|extra|more|further|fewer|अतिरिक्त|और)[\s-]+)?"
+_WAIT_SPAN = re.compile(
+    rf"(?<![\w.-])(\d+(?:\.\d+)?|{'|'.join(_DURATION_WORDS)}){_WAIT_SEPARATOR}"
+    rf"(?P<unit>{'|'.join(_WAIT_UNITS.values())})(?![\w\u0900-\u0963])")
 
 
 def _duration_matches(basis, field, value):
     unit = "years?" if field.endswith("years") else "months?"
+    separator = r"[\s-]+"
+    if field in _WAIT_FIELDS | _WAIT_CHANGES:
+        unit = _WAIT_UNITS[field.removeprefix("add_").removeprefix("subtract_")]
+        separator = _WAIT_SEPARATOR
     numbers = "|".join(_DURATION_WORDS)
     quantities = re.findall(rf"(?<![\w.-])(\d+(?:\.\d+)?|{numbers})(?!\w)", basis)
-    if len(quantities) != 1 or not re.search(rf"\b{re.escape(quantities[0])}[\s-]+{unit}\b", basis):
+    if len(quantities) != 1 or not re.search(rf"\b{re.escape(quantities[0])}{separator}{unit}(?![\w\u0900-\u0963])", basis):
         return False
     raw = quantities[0]
     return Decimal(_DURATION_WORDS.index(raw) if raw in _DURATION_WORDS else raw) == Decimal(str(value))
@@ -192,6 +204,151 @@ def _portfolio_budget(question, decision, amount, previous):
     return total if total > 0 else None
 
 
+_CASH_ALLOCATION = {"deposit_pct", "reserve_pct", "reserve_aed"}
+
+
+def _allocation_matches(text, start, end, field):
+    """A bare number needs its role in the same clause, even when the quote omits it."""
+    boundary = r"[,;?!]|\.(?!\d)|\b(?:and|but|then|with)\b"
+    clause = (re.split(boundary, text[:start])[-1] + text[start:end]
+              + re.split(boundary, text[end:], maxsplit=1)[0])
+    reserve = bool(re.search(r"\b(?:reserv\w*|aside|emergenc\w*|buffer|keep back|set aside|retain)\b", clause))
+    deposit = bool(re.search(r"\b(?:down[\s-]*payment|deposit|put down|upfront|down|initial payment)\b", clause))
+    if re.search(r"[-−]\s*(?:aed\s*)?\d", clause):
+        return False
+    if field == "available_cash":
+        return not reserve and not re.search(r"\b(?:purchase price|property price|loan amount|annual rent)\b", clause)
+    return reserve != deposit and deposit == (field == "deposit_pct")
+
+
+def _quoted_loan_terms(text):
+    """Recover only a single explicitly priced mortgage term on a continued purchase."""
+    rates = list(re.finditer(r"(?<![\w.-])(\d+(?:\.\d+)?)\s*(?:%|percent\b)", text))
+    years = list(_TERM.finditer(text))
+    if len(rates) != 1 or len(years) != 1:
+        return []
+    rate, term = rates[0], years[0]
+    label = r"(?:(?:fixed|annual)\s+)*(?:(?:mortgage|loan)\s+rate|interest(?:\s+rate)?)"
+    prefix = re.search(r"\b" + label + r"\s*(?:of|at|is|:)?\s*$", text[:rate.start()])
+    suffix = re.match(r"\s*" + label + r"\b", text[rate.end():])
+    if not (prefix or suffix) or re.search(
+            r"\b(?:monthly (?:interest|rate)|apr|deposit|down payment|yield|growth|discount|inflation)\b"
+            r"|(?:%|percent|interest|rate)\s+per month\b"
+            r"|[-−]\s*\d", text):
+        return []
+    start = prefix.start() if prefix else rate.start()
+    end = rate.end() + (suffix.end() if suffix else 0)
+    return [{"field": "mortgage_rate_pct", "value": float(rate[1]), "basis": text[start:end]},
+            {"field": "mortgage_years", "value": int(term[1]), "basis": term[0]}]
+
+
+def _wait_direction(text, start, end):
+    phrase = re.split(r"[?!,;।]|\.(?!\d)", text[max(0, start - 32):start])[-1] + text[start:end]
+    phrase += re.split(r"[?!,;.।]|\b(?:which|what|how)\b", text[end:end + 24])[0]
+    if re.search(r"\b(?:not|never|no|nahi|nahin)\b|नहीं", phrase):
+        return None
+    added = bool(re.search(
+        r"\b(?:another|additional|extra|further|longer|later|more|add|plus|"
+        r"(?:delay\w*|extend\w*|increase\w*|pushed back) by|delay of)\b"
+        r"|(?:months?|years?|mahin[ae]y?|saal|महीने|महीनों|माह|साल|वर्ष)\s+"
+        r"(?:(?:aur|और|की)\s+)?(?:delay(?:ed)?\b|late\b|देरी|विलंब)", phrase))
+    removed = bool(re.search(r"\b(?:earlier|sooner|shorter|less|fewer|subtract|minus|pehle|pahle|"
+                             r"(?:reduce\w*|shorten\w*|cut) by)\b|पहले", phrase))
+    if added and removed:
+        return None
+    return "add_" if added else "subtract_" if removed else ""
+
+
+def _handover_plan(text, decision):
+    """Recover only unambiguous quoted inputs for an already selected calculation."""
+    operands = decision.get("operands") or []
+    if decision.get("task_relation") == "continue":
+        # A signed addition is equivalent to subtraction only if the quote also
+        # proves the magnitude, unit and direction in _scenario_inputs.
+        normalized = []
+        for op in operands:
+            if (op.get("field") in {"add_wait_months", "add_wait_years"}
+                    and type(op.get("value")) in (int, float) and op["value"] < 0):
+                op = {**op, "field": op["field"].replace("add_", "subtract_"), "value": -op["value"]}
+            normalized.append(op)
+        return {**decision, "operands": normalized}
+    supplied = {op.get("field") for op in operands}
+    if ({"ready_price", "alternative_price"} <= supplied and supplied & _WAIT_FIELDS
+            or decision.get("task_relation") != "new" or decision.get("scope") == "continue"
+            or decision.get("result_mode") == "reuse" or
+            re.search(r"\b(?:not|never|instead|deposit|loan|mortgage|fees|discount|budget|between)\b", text)):
+        return decision
+    # Bind each amount to its own adjacent home label. An unlabelled AED
+    # value, range, additional amount or ambiguous duration cannot fill a gap.
+    prices = list(re.finditer(
+        r"\b(?:ready|completed|existing|built|finished|off[- ]?plan|under construction|pre[- ]?construction)\s+"
+        r"(?:(?:apartment|home|unit|property|flat|project)\s+)?"
+        r"(?:(?:costing|costs|priced at|at|for|is|price of)\s+)?(?=aed\b)" + _MONEY, text, re.I))
+    waits = list(_WAIT_SPAN.finditer(text))
+    if (len(prices) != 2 or len(waits) != 1
+            or {_price_role(p[0]) for p in prices} != _SCENARIO_FIELDS["handover_break_even"]
+            or not re.search(r"\b(?:handover|handed over|completion|delivery)\s+(?:in\s+|after\s+)?$",
+                             text[:waits[0].start()])):
+        return decision
+    recovered = list(operands)
+    for price in prices:
+        field = _price_role(price[0])
+        if field not in supplied:
+            if not re.fullmatch(r"(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?", price[1].rstrip(",")):
+                return decision
+            amount = _amount(price)
+            if amount != amount.to_integral_value() or not math.isfinite(amount):
+                return decision
+            recovered.append({"field": field, "value": int(amount), "basis": price[0].rstrip(",")})
+    if not supplied & (_WAIT_FIELDS | _WAIT_CHANGES):
+        wait = waits[0]
+        field = next(k for k, pattern in _WAIT_UNITS.items() if re.fullmatch(pattern, wait["unit"]))
+        value = _DURATION_WORDS.index(wait[1]) if wait[1] in _DURATION_WORDS else float(wait[1])
+        if not math.isfinite(value):
+            return decision
+        recovered.append({"field": field, "value": int(value) if value == int(value) else value, "basis": wait[0]})
+    return {**decision, "operands": recovered}
+
+
+def handover_scope(question, plan, previous):
+    """Complete a personal break-even calculation before execution and review share it."""
+    kind = plan.get("calculation")
+    if (plan.get("requested_action") != "calculate" or kind not in (None, "handover_break_even")
+            or plan.get("route") not in {"delegate", "buyer_calculation"}
+            or plan.get("information_source") not in (None, "none", "user_inputs", "conversation")
+            or set(plan.get("evidence_sources") or ()) - {"user_inputs", "conversation"}
+            or any(plan.get(k) for k in ("actions", "secondary_actions", "requested_metrics"))):
+        return plan
+    if not kind:
+        # An omitted subtype is recoverable only from an explicit planner metric
+        # plus the full pair of user prices and a quoted handover period.
+        metric = set((plan.get("requested_metric") or "").split("_"))
+        if (plan.get("task_relation") != "new" or not {"break", "even"} <= metric
+                or not metric & {"rent", "rental"} or metric - {
+                    "break", "even", "rent", "rental", "income", "monthly", "annual", "yearly", "net"}):
+            return plan
+    text = question.casefold()
+    candidate = _handover_plan(text, {**plan, "calculation": "handover_break_even"})
+    ops = candidate.get("operands") or []
+    if plan.get("task_relation") == "continue" and len(ops) == 1:
+        # Reconcile a mislabelled delta only with a single explicit handover
+        # change. Validation below still requires the exact quote, unit and value.
+        waits = list(_WAIT_SPAN.finditer(text))
+        field = ops[0].get("field")
+        if (field in _WAIT_CHANGES and len(waits) == 1 and ops == plan.get("operands")
+                and re.search(r"\b(?:handover|handed over|completion|delivery)\b|हैंडओवर", text)):
+            direction = _wait_direction(text, *waits[0].span())
+            if direction and not field.startswith(direction):
+                unit = field.removeprefix("add_").removeprefix("subtract_")
+                candidate["operands"] = [{**ops[0], "field": direction + unit}]
+    if candidate == plan:
+        return plan
+    values = _scenario_inputs(question, candidate, previous)
+    if not values or not values.keys() & _WAIT_FIELDS:
+        return plan
+    return candidate
+
+
 def _scenario_inputs(question, decision, previous=None):
     """Check the planner's typed operands against distinct, complete source spans."""
     required = _SCENARIO_FIELDS.get(decision.get("calculation"))
@@ -205,14 +362,24 @@ def _scenario_inputs(question, decision, previous=None):
         return None
     remaining = question.casefold()
     inputs = {}
-    allowed = required | {"handover_break_even": _WAIT_FIELDS,
+    operands = decision.get("operands") or ()
+    cash = decision["calculation"] == "purchase_cash_scenario"
+    allowed = required | {"purchase_cash_scenario": _CASH_ALLOCATION,
+                          "handover_break_even": _WAIT_FIELDS,
                           "portfolio_split": {"vacancy_months", "alternative_count"}}.get(decision["calculation"], set())
     options = dict(previous.get("portfolio_options") or {}) if portfolio and edit and previous else {}
     if edit:
         if not previous or previous.get("kind") != decision["calculation"]:
             return None
-        allowed = allowed | {"purchase_cash_scenario": {"deposit_pct", "reserve_pct", "reserve_aed"} | _LOAN_TERMS | _OPERATING_INPUTS,
+        allowed = allowed | {"purchase_cash_scenario": _LOAN_TERMS | _OPERATING_INPUTS,
                              "handover_break_even": _WAIT_CHANGES}.get(decision["calculation"], set())
+        if (cash and len(operands) < 2 and decision.get("requested_action") == "calculate"
+                and decision.get("requested_metric") == "monthly_emi"):
+            supplied = {op.get("field") for op in operands}
+            if supplied <= _LOAN_TERMS:
+                # Never replace a planner quote. Both spans still go through validation below.
+                missing = [op for op in _quoted_loan_terms(remaining) if op["field"] not in supplied]
+                operands = [*operands, *missing]
     # A planner sometimes quotes the label before the amount when the buyer
     # said the amount first. Only use independently grounded, distinct clauses.
     clauses = {}
@@ -222,7 +389,7 @@ def _scenario_inputs(question, decision, previous=None):
             clauses = {_price_role(part): part.strip() for part in parts}
             if clauses.keys() != required:
                 clauses = {}
-    for op in decision.get("operands") or ():
+    for op in operands:
         field, value = op.get("field"), op.get("value")
         basis = (op.get("basis") or "").strip().casefold()
         if field in clauses and (basis not in remaining or not _price_role(basis)):
@@ -235,16 +402,15 @@ def _scenario_inputs(question, decision, previous=None):
         end = start + len(basis)
         if (start and remaining[start - 1] in "0123456789-") or (end < len(remaining) and remaining[end].isalnum()):
             return None
+        if cash and not edit and len(operands) > 1 and not _allocation_matches(question.casefold(), start, end, field):
+            return None
         if field in _WAIT_FIELDS | _WAIT_CHANGES | {"vacancy_months"}:
             if not _duration_matches(basis, field, value) or (field == "vacancy_months" and value > 12):
                 return None
             # Check the sign independently of the planner's numeric magnitude.
             if field in _WAIT_CHANGES | _WAIT_FIELDS:
-                phrase = re.split(r"[?!,;]|\.(?!\d)", remaining[max(0, start - 32):start])[-1] + basis
-                phrase += re.split(r"[?!,;.]|\b(?:which|what|how)\b", remaining[end:end + 16])[0]
-                added = bool(re.search(r"\b(?:another|additional|extra|longer|later|more|add|plus|(?:delay\w*|extend\w*|increase\w*) by)\b", phrase))
-                removed = bool(re.search(r"\b(?:earlier|sooner|shorter|less|subtract|minus|(?:reduce\w*|shorten\w*|cut) by)\b", phrase))
-                if added != field.startswith("add_") or removed != field.startswith("subtract_"):
+                direction = _wait_direction(remaining, start, end)
+                if direction is None or field not in {direction + unit for unit in _WAIT_FIELDS}:
                     return None
         elif field == "mortgage_years":
             if not _duration_matches(basis, field, value) or value > 50 or int(value) != value:
@@ -281,7 +447,14 @@ def _scenario_inputs(question, decision, previous=None):
                 return None
         remaining = remaining[:start] + " " * len(basis) + remaining[end:]
         inputs[field] = Decimal(str(value))
-    if not inputs or re.search(r"\b(?:all[- ]in|including fees)\b", question, re.I) or "%" in remaining:
+    # Read back a completed scenario only on an explicit conversation reuse
+    # plan. Never interpret a missing edit or a new duration as a readback.
+    reuse = (edit and not operands and decision["calculation"] == "handover_break_even"
+             and decision.get("requested_action") == "calculate" and decision.get("result_mode") == "reuse"
+             and set(decision.get("evidence_sources") or ()) == {"conversation"}
+             and (previous.get("scenario_results") or {}).get("annual_net_rent_threshold_aed")
+             and not _WAIT_SPAN.search(remaining))
+    if (not inputs and not reuse) or re.search(r"\b(?:all[- ]in|including fees)\b", question, re.I) or "%" in remaining:
         return None
     if portfolio and not edit and decision.get("budget_op") not in (None, "set"):
         return None
@@ -310,9 +483,9 @@ def _scenario_inputs(question, decision, previous=None):
     durations = (_WAIT_FIELDS | _WAIT_CHANGES | {"vacancy_months", "mortgage_years"}) & inputs.keys()
     if len(durations) > 1 or (decision.get("months") or decision.get("timing")) and not durations:
         return None
+    if {"reserve_pct", "reserve_aed"} <= inputs.keys():
+        return None
     if edit:
-        if {"reserve_pct", "reserve_aed"} <= inputs.keys():
-            return None
         saved = {k: Decimal(v) for k, v in previous["strategy_inputs"].items()}
         for field in _WAIT_CHANGES & inputs.keys():
             base = saved.get("wait_months") or saved.get("wait_years", 0) * 12
@@ -417,8 +590,11 @@ def _vacancy_comparison(examples, months):
 
 def _strategy_example(values, options, *, results=None, prior_examples=None):
     """Illustrate a split with bedroom-matched historical medians, never live offers."""
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
     from app.answers.intent_turns import _verified_recommendation_pool
-    from app.retrieval.evidence_capture import record_evidence
+    from app.database import postgres
+    from app.retrieval.evidence_capture import capture_evidence, record_evidence
 
     budget, count = values["total_budget"], int(values["unit_count"])
     cap = budget / count
@@ -429,24 +605,52 @@ def _strategy_example(values, options, *, results=None, prior_examples=None):
         record_evidence("portfolio_examples", prior_examples)
         return _vacancy_comparison(prior_examples["projects"], values["vacancy_months"])
     limits = []
+    ceilings = {}
     for key in _PORTFOLIO_COUNTS:
         units = int(values.get(key, 1))
         label = _portfolio_label({**options[key], "units_modelled": units})
-        limits.append(f"**{_aed(budget / units)} per home** for {label}")
+        ceilings[key] = budget / units
+        limits.append(f"**{_aed(ceilings[key])} per home** for {label}")
     lines = [f"Before fees, **{_aed(budget)}** allows about " + " or ".join(limits) + "."]
     if any(o.get("illustrative") for o in options.values()):
         lines.append("Where bedroom counts weren’t specified, the home sizes shown are examples.")
+
+    def lookup(key):
+        option = options[key]
+        kind = option["property_type"]
+        return _verified_recommendation_pool(
+            {"property_type": kind, "property_types": [kind], "bedrooms": option["beds"], "match_rental_type": True,
+             "max_price": int(ceilings[key]), "ready_only": True},
+            limit=8, skip_names=None, sort="priciest")
+
+    def isolated_lookup(key):
+        # A copied context alone would still share its mutable receipt list.
+        with capture_evidence() as receipts:
+            return lookup(key), receipts
+
+    # Avoid parallel reads on cold starts, busy pools and overlapping sale cohorts.
+    pool = postgres._pool
+    stats = pool.get_stats() if pool is not None else {}
+    spare = stats.get("pool_available", 0) + stats.get("pool_max", 0) - stats.get("pool_size", 0)
+    batches = {}
+    cohorts = {(options[k]["property_type"], options[k]["beds"]) for k in _PORTFOLIO_COUNTS}
+    if spare >= 2 and not stats.get("requests_waiting") and len(cohorts) == 2:
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            batches = {key: workers.submit(copy_context().run, isolated_lookup, key)
+                       for key in _PORTFOLIO_COUNTS}
     examples = []
     for key in _PORTFOLIO_COUNTS:
         option = options[key]
         beds, kind = option["beds"], option["property_type"]
         units = int(values.get(key, 1))
-        ceiling = budget / units
+        ceiling = ceilings[key]
         label = _portfolio_label({**option, "units_modelled": units})
-        rows = _verified_recommendation_pool(
-            {"property_type": kind, "property_types": [kind], "bedrooms": beds, "match_rental_type": True,
-             "max_price": int(ceiling), "ready_only": True},
-            limit=8, skip_names=None, sort="priciest")
+        if batches:
+            rows, receipts = batches[key].result()
+            for receipt in receipts:
+                record_evidence(receipt["source"], receipt["data"])
+        else:
+            rows = lookup(key)
         row = next((r for r in rows if r.get("median_rent_aed") and r.get("rent_contracts")
                     and r.get("location_key") and r.get("sales_count") and r.get("name")
                     and 0 < r["price"] <= ceiling
@@ -618,6 +822,15 @@ def strategy_comparison(question, decision, previous=None, *, update=None):
                 if "deposit_pct" in values else
                 "A ready home can earn rent sooner. With off-plan, make sure you can cover instalments "
                 "before rent starts, even if handover is delayed.")
+        if (decision.get("requested_metric") == "affordable_purchase_price" and "deposit_pct" in values
+                and {"reserve_pct", "reserve_aed"} & values.keys()):
+            return VerifiedCalculation(
+                f"{lead}\n\n"
+                f"- **Down payment** — {_aed(cash)} cash − {_aed(reserve)} reserve = **{_aed(deposit)}**.\n"
+                f"- **Property price** — {_aed(deposit)} ÷ {rate:g}% = **{_aed(price)}**.\n"
+                f"- **Balance to finance** — {_aed(price)} − {_aed(deposit)} = **{_aed(balance)}**.\n\n"
+                "This assumes the bank approves the balance. If fees come from the same cash, "
+                "your purchase budget will be lower.")
         return VerifiedCalculation(
             f"{lead}\n\n**Illustration only** — both options use the same price and initial payment. "
             f"This assumes you set aside {reserve_label} and pay {rate:g}% upfront.\n\n"
@@ -643,7 +856,7 @@ def strategy_comparison(question, decision, previous=None, *, update=None):
                        monthly_net_rent_threshold_aed=str(gap / wait))
     save()
     if wait:
-        change = next((op for op in decision["operands"] if op["field"] in _WAIT_CHANGES), None)
+        change = next((op for op in decision.get("operands") or () if op["field"] in _WAIT_CHANGES), None)
         timing = ""
         if change:
             old = previous["strategy_inputs"]

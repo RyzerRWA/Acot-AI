@@ -1990,6 +1990,8 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
             return result
         print(f"dialogue-state search unavailable: {exc}")
         return None
+    empty_price_scope = (total == 0 and not rows and not constraint_note and not budget_meta
+                         and payload.get("max_price") is not None and state.get("search_budget_operator") in {"lt", "lte"})
     if payload.get("max_price") is not None and state.get("search_budget_operator") in {"lt", "lte"}:
         from app.answers.plan_scope import candidate_cap_rows
         screened = candidate_cap_rows(rows, payload["max_price"], bool(payload.get("exclusive_max_price")))
@@ -2016,11 +2018,16 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
             constraint_note += "\n\nI left out records where the project description or handover date conflicted with your filters."
     shown_fields = ("name", "developer_name", "community", "sub_community", "price", "price_kind", "last_sold_on",
                     "bedroom_min", "bedroom_max", "status", "handover_time")
+    if state.get("search_budget_operator"):
+        shown_fields += ("sales_count",)
     cohort = " for the requested bedroom category" if catalog_areas and beds is not None else ""
     if catalog_areas:
         shown_fields += ("id", "key", "location_key", "sale_evidence_scoped")
     record_evidence("project_search_scope", {
         "filters": payload, "matches": total,
+        **({"pagination": {"mode": "first_page", "excluded_project_keys": [],
+                          "note": "Earlier page exclusions do not apply to this search. Previously shown projects can qualify."}}
+           if not catalog_areas and not more and not skip and state.get("search_budget_operator") else {}),
         **({"pagination": {
             "mode": "first_page_after_filter_change",
             "excluded_project_keys": [],
@@ -2051,6 +2058,9 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
             turn["retrieval_result"]["_catalog_page"] = True
             return turn
         return {
+            **({"_empty_budget_lookup": (place, payload["max_price"],
+                                         "lt" if payload.get("exclusive_max_price") else "lte")}
+               if empty_price_scope and not more and not skip else {}),
             "question": question,
             "standalone_question": question,
             "question_type": "search",
@@ -2069,10 +2079,15 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
                 "with the same filters."
                 if more
                 else (
-                    f"A matching project in {where} still needs confirmation. "
+                    (f"No projects in {where} matched these filters. "
+                     if empty_price_scope
+                     else f"A matching project in {where} still needs confirmation. ")
                     + ("Filters applied: " + ", ".join(criteria) + ". "
                        if (criteria := _applied_filters(payload, beds, None)) else "")
-                    + f"The price check uses recorded sales from the last {RECENT_SALE_MONTHS} months."
+                    + (f"The price check used median recorded sale prices per project over the last {RECENT_SALE_MONTHS} months. "
+                       "Current availability was not checked."
+                       if empty_price_scope
+                       else f"The price check uses recorded sales from the last {RECENT_SALE_MONTHS} months.")
                     + (f"\n\n{constraint_note}" if constraint_note else
                        " I can confirm the filters in your latest request. I don't have a verified earlier search to compare with them."
                        if _CONSTRAINT_ASK.search(question or "") else "")
@@ -5178,6 +5193,104 @@ _AREA_RANK_TEXT = {
 }
 
 
+def _yield_tradeoff(rows, *, capped):
+    """Interpret the displayed order without recomputing yields from separate medians."""
+    name, price, rent, rate = (
+        ("community", "typical_price", "typical_annual_rent", "gross_yield_pct") if capped
+        else ("place", "price", "rent", "yield_pct")
+    )
+    if len(rows) < 2:
+        return ""
+    first, second = rows[:2]
+    a, b = first[name], second[name]
+    if f"{first[rate]:.2f}" == f"{second[rate]:.2f}":
+        return (f"**{a}** and **{b}** have the same displayed gross yield. "
+                "Compare service charges and likely vacancy before choosing between them.")
+    if second[price] < first[price]:
+        return (f"**{a}** led on gross yield, but **{b}** had a lower typical purchase price "
+                f"({_aed(second[price])}). That may make it easier to buy into **{b}**.")
+    if second[rent] > first[rent]:
+        return (f"**{b}** had a higher typical annual rent ({_aed(second[rent])}). "
+                f"**{a}** ranked higher for rent relative to purchase price.")
+    return (f"**{a}** ranked ahead of **{b}** on rental income relative to purchase price. "
+            "Higher running costs or longer vacancies could change that order.")
+
+
+def _coalesce_yield_explanation(plan):
+    """The ranking writer already compares its leading pair on the same gross-yield evidence."""
+    actions = plan.get("actions") or []
+    if len(actions) != 2 or plan.get("requested_action") != "area_rank":
+        return None
+    rank, explain = actions
+    if (rank.get("requested_action") != "area_rank" or explain.get("depends_on") != 1
+            or explain.get("requested_action") not in {"area_comparison", "guidance"}
+            or explain.get("result_positions") not in (None, [], [1, 2])
+            or explain.get("record_limit") not in (None, 2)
+            or plan.get("record_limit") == 1
+            or not explain.get("deliverables")):
+        return None
+    for step in (plan, rank, explain):
+        if (step.get("subject") != "area" or step.get("requested_metric") != "gross_yield"
+                or set(step.get("requested_metrics") or ()) - {"gross_yield"}
+                or set(step.get("evidence_sources") or ()) - {"sales", "leases", "conversation"}
+                or any(step.get(k) for k in ("qualifiers", "calculation", "attribute", "project",
+                                             "developer", "sale_order", "metric", "timing", "result_page"))
+                or any(d.get("kind") != "comparison" for d in step.get("deliverables") or ())):
+            return None
+        for key in ("place", "home_type", "beds", "ready", "budget_aed", "months", "month", "year"):
+            if step.get(key) is not None and step[key] != plan.get(key):
+                return None
+        for key in ("constraints", "entities"):
+            if any(item not in (plan.get(key) or []) for item in step.get(key) or ()):
+                return None
+    limit = plan.get("record_limit") or rank.get("record_limit")
+    if limit == 1 or rank.get("record_limit") not in (None, limit):
+        return None
+    deliverables = list(plan.get("deliverables") or [])
+    for action in actions:
+        for item in action.get("deliverables") or ():
+            if item not in deliverables:
+                deliverables.append(item)
+    return {**plan, "record_limit": limit, "actions": [], "secondary_actions": [], "deliverables": deliverables}
+
+
+def _inclusive_cap_requested(question):
+    return bool(re.search(r"\b(?:at or below|at most|up to|inclusive)\b", question, re.I))
+
+
+def _keep_yield_cap(plan, memory, question):
+    """Resolve a kept price ceiling only from the last delivered budgeted ranking."""
+    if (not plan or plan.get("requested_action") != "area_rank"
+            or plan.get("task_relation") != "continue"
+            or plan.get("requested_metric") not in (None, "gross_yield")
+            or not (plan.get("requested_metric") or plan.get("kind") == "best_yield")):
+        return plan
+    history = getattr(memory, "turns", None)
+    prior = (history[-1].get("intent_attempt") or {}) if history else {}
+    cap = prior.get("yield_cap")
+    if (not cap or prior.get("action") != "area_rank" or parse_budget_aed(question) is not None
+            or plan.get("budget_aed") not in (None, cap["amount"])):
+        return plan
+    constraints = plan.get("constraints") or []
+    edits = [c for c in constraints if c.get("field") == "budget_aed"]
+    if len(edits) > 1 or (edits and (
+            edits[0].get("operation") not in {"keep", "lt", "lte", "set"}
+            or edits[0].get("value") not in (None, "", cap["amount"], str(cap["amount"])))):
+        return plan
+    # A repair can restate a carried strict cap as inclusive. As in a
+    # project search, preserve the bound unless the buyer changed it.
+    if ((not edits or edits[0].get("operation") != "keep") and (
+            plan.get("budget_aed") != cap["amount"] or cap["operator"] != "lt"
+            or _inclusive_cap_requested(question))):
+        return plan
+    if (plan.get("record_limit") is None and cap.get("limit")
+            and not any(c.get("field") == "record_limit" for c in constraints)):
+        plan = {**plan, "record_limit": cap["limit"]}
+    return {**plan, "budget_aed": cap["amount"], "constraints": [
+        *(c for c in constraints if c.get("field") != "budget_aed"),
+        {"field": "budget_aed", "operation": cap["operator"], "value": str(cap["amount"])}]}
+
+
 def _area_rank_turn(question, resolution):
     """Dubai areas ranked by rent, price or gross yield (apartments, last 12 months)."""
     from app.retrieval.propai_catalog import area_ranking
@@ -5187,12 +5300,67 @@ def _area_rank_turn(question, resolution):
         return None
     beds = resolution.get("beds")
     limit = resolution.get("limit") or 8
+    budget = resolution.get("budget_aed")
+    if kind == "best_yield" and budget:
+        from app.answers.analytical_context import comparison_bounds
+        from app.answers.turn_resolve import market_today
+        from app.retrieval.dld_query import _yield_rows
+
+        today = market_today()
+        start, end = comparison_bounds({"months": 12}, today)
+        exclusive = resolution.get("exclusive", False)
+        filters = [{"field": "property_type", "op": "eq", "value": "Apartment"},
+                   {"field": "price", "op": "lt" if exclusive else "lte", "value": str(budget)}]
+        if beds is not None:
+            filters.append({"field": "bedrooms", "op": "eq", "value": str(beds)})
+        spec = {"group_by": ["community"], "filters": filters, "limit": limit,
+                "order_dir": "desc", "date_from": start, "date_to": end}
+        rows, _ = _yield_rows(spec, today, screen_bedrooms=True)
+        method = ("Gross yield is median annual registered rent divided by median recorded sale price "
+                  "for the same bedroom type.")
+        if beds is None:
+            method += (" We average the eligible bedroom types by sales count, so dividing the two "
+                       "displayed averages can give a different percentage.")
+        # The DLD spec uses "price" for both sales queries and yield screens.
+        # Report the actual aggregation stage, not a row-level SQL price filter.
+        record_evidence("area_yield_ranking", {
+            "source": "Dubai Land Department recorded sales and registered rents (propai_sales and propai_rents)",
+            "scope": {"place": "Dubai", "property_type": "apartment", "bedrooms": beds,
+                      "limit": limit, "date_from": start, "through_inclusive": today.isoformat(),
+                      "median_sale_price_aed": {"operator": "lt" if exclusive else "lte", "value": budget},
+                      "budget_basis": "Filter each community and bedroom group's median sale price "
+                                      "after calculating medians. No budget filter on individual sales."},
+            "method": method, "minimum_sales_per_area": 20, "minimum_sales_and_rents_per_type": 10,
+            "rows": rows,
+        })
+        cap = "below" if exclusive else "at or below"
+        scope = (f"Dubai {_beds_label(beds)}apartments with median sale prices {cap} {_aed(budget)} "
+                 f"({start} to {today.isoformat()})")
+        if not rows:
+            return _fast_answer(question, f"For {scope}, no area had enough matching records to rank. "
+                                "Each bedroom type needs at least 10 sales and 10 rentals, and each area needs 20 eligible sales.")
+        lines = [f"**{rows[0]['community']}** leads at **{rows[0]['gross_yield_pct']:.2f}%** "
+                 f"indicative gross rental yield for {scope}.", "",
+                 "| Area | Typical sale | Yearly rent | Gross yield |",
+                 "| --- | ---: | ---: | ---: |"]
+        for row in rows:
+            lines.append(f"| {row['community']} | {_aed(row['typical_price'])} | "
+                         f"{_aed(row['typical_annual_rent'])} | **{row['gross_yield_pct']:.2f}%** |")
+        if takeaway := _yield_tradeoff(rows, capped=True):
+            lines.extend(["", takeaway])
+        lines.extend(["", method, "", "DLD sales and registered rents are historical benchmarks. "
+                      "Check current asking prices, service charges and vacancy before buying."])
+        turn = _fast_answer(question, "\n".join(lines))
+        turn["_yield_cap"] = {"amount": budget, "operator": "lt" if exclusive else "lte", "limit": limit}
+        return turn
     rows = area_ranking(kind, beds=beds, limit=limit)
     if kind == "best_yield":
         record_evidence("area_yield_ranking", {
             "scope": {"place": "Dubai", "property_type": "apartment", "bedrooms": beds, "months": 12},
-            "method": "Median annual registered rent divided by median recorded ready-apartment sale price. "
-                      "Area medians are based on different homes. Each area needs at least 200 rents and 100 sales.",
+            "method": "Match ready apartment sales to single-unit 11–13 month leases in the same area, "
+                      "project and bedroom category. At least 3 sales and 3 leases per group. Report the "
+                      "median of group yields, each median annual rent / median sale price. Price and rent "
+                      "are separate medians of group medians. Require 200 matched leases and 100 sales per area.",
             "rows": rows,
         })
     word, _, measure = _AREA_RANK_TEXT[kind]
@@ -5208,12 +5376,15 @@ def _area_rank_turn(question, resolution):
         return f"{i}. **{r['place']}** — **{_aed(r['price'])}** ({r['sales']:,} sales)"
     title = {"best_yield": f"Dubai areas with the **best gross rental yield** for {homes}",
              }.get(kind, f"Dubai areas with the **{word} {measure}** for {homes}")
-    note = ("\n\nThese are indicative yields. Each divides the typical registered annual rent by the typical "
-            "recorded sale price of a ready apartment in the same area. The figures come from different homes "
-            "and exclude costs such as service charges and vacancy. "
-            if kind == "best_yield" else "\n\n")
+    note = ("We compare different homes in the **same project and bedroom category**. For each group, "
+            "we divide median annual rent by median ready-home sale price. The area's yield is the middle "
+            "of those percentages, so it can differ from dividing the two typical amounts shown.\n\n"
+            "Each area needs at least 100 matched sales and 200 leases. Service charges and vacancy reduce your return."
+            if kind == "best_yield" else "Areas need enough contracts and sales to be ranked, so one odd building can't top the list.")
+    if kind == "best_yield" and (takeaway := _yield_tradeoff(rows, capped=False)):
+        note = takeaway + "\n\n" + note
     answer = (title + " (last 12 months):\n\n" + "\n".join(line(i, r) for i, r in enumerate(rows, 1))
-              + note + "Areas need enough contracts and sales to be ranked, so one odd building can't top the list.")
+              + "\n\n" + note)
     return _fast_answer(question, answer)
 
 
@@ -6658,6 +6829,18 @@ def _agent_owns_turn(components) -> bool:
     return isinstance(components, dict) and components.get("_resolved_action") in {"guidance", "general"}
 
 
+def _writer_owns_explanation(components, decision):
+    """A topic label on a general explanation is not an instruction to retrieve a sale."""
+    if not _agent_owns_turn(components) or decision.get("requested_action") != "general":
+        return False
+    sources = set(decision.get("evidence_sources") or ())
+    if sources - {"guidance"} or any(decision.get(key) for key in (
+            "stat", "sale_order", "secondary_actions", "entities", "constraints", "project", "developer")):
+        return False
+    return (bool(sources) or decision.get("information_source") == "none"
+            or not (decision.get("requested_metric") or decision.get("requested_metrics")))
+
+
 def _is_dubai_guidance_question(question: str) -> bool:
     """True for process/knowledge asks (RERA, escrow, how to buy) — not data browse."""
     text = question or ""
@@ -7448,6 +7631,11 @@ async def _two_area_analysis_turn(question, conversation_memory, components, *, 
             if len(named) == 2:
                 areas = tuple(named)
         if not areas:
+            if (decision.get("requested_action") == "general" and not decision.get("comparison")
+                    and decision.get("subject") in (None, "unspecified")
+                    and set(decision.get("evidence_sources") or ()) == {"guidance"}
+                    and not decision.get("secondary_actions") and not decision.get("deliverables")):
+                return None  # A financial topic alone does not request a pair of areas.
             if net_income:
                 return _fast_answer(question, "Which two Dubai communities should I compare for net rental income?")
             if metric == "unit_comparison":
@@ -7740,6 +7928,24 @@ def _appreciation_comparison(question, areas, trends):
     return "\n".join(lines)
 
 
+def _area_search_lead(decision, summary):
+    """Name only the communities represented on this historical project page."""
+    page = summary.get("search_page") or {}
+    projects = summary.get("projects") or []
+    if (decision.get("requested_action") != "search" or decision.get("subject") != "area"
+            or decision.get("secondary_actions") or len(decision.get("actions") or ()) > 1
+            or not page or page.get("more") or summary.get("budget_miss")
+            or not summary.get("show_applied_price") or not projects
+            or str(summary.get("catalog_place") or "").casefold() != "dubai"
+            or not all(row.get("price_kind") == "recent_sale" and row.get("community") for row in projects)):
+        return ""
+    areas = list(dict.fromkeys(row["community"] for row in projects))
+    return ("**Areas represented by the projects shown:** " + ", ".join(areas)
+            + ". Use past sale prices to decide where to start looking. Individual homes may "
+              "cost more than the project's median. Current listings and unit "
+              "availability need separate confirmation.\n\n")
+
+
 async def _prepare_acot_turn(question, components, *, semantic_decision=None, input_question=None):
     """Prepare a turn; a broker's CRM/claim part carried from a mixed question rides along with the market answer."""
     components.pop("_carry_companion", None)
@@ -7764,6 +7970,9 @@ async def _prepare_acot_turn(question, components, *, semantic_decision=None, in
     decision = coverage_context.get("decision") or {}
     from app.answers.semantic_contract import execution_summary
 
+    if prepared.get("use_fast") and prepared.get("fast_answer"):
+        prepared["fast_answer"] = _area_search_lead(decision, prepared.get("structured_summary") or {}) + prepared["fast_answer"]
+
     prepared["verified_calculation"] = prepared.get("verified_calculation", False) or coverage_context.get("verified_calculation", False)
     prepared["semantic_execution"] = execution_summary(decision, prepared, coverage_context.get("execution_path"))
     if _continues_financial_context(decision, getattr(components.get("conversation_memory"), "finance_scenario", None)):
@@ -7786,6 +7995,8 @@ async def _prepare_acot_turn(question, components, *, semantic_decision=None, in
             "source": decision.get("information_source"),
             "status": "lookup_failed" if (prepared.get("timing_ms") or {}).get("evidence_lookup_error") else "attempted",
         }
+        if prepared.get("_yield_cap"):
+            prepared["intent_attempt"]["yield_cap"] = prepared["_yield_cap"]
     if decision.get("information_source"):
         prepared["memory_information_source"] = decision["information_source"]
     if coverage_context.get("buyer_statements"):
@@ -10142,27 +10353,66 @@ async def _execute_plan_action(question, components, decision, *, input_question
     ):
         # The existing ranker covers Dubai apartments over the last 12 months.
         # Leave other scopes to the detailed DLD query instead of dropping filters.
-        scope = normalize_scope_slots(decision, project_comparison=True)
-        citywide = (
-            str(scope.get("place") or "Dubai").strip().casefold() == "dubai"
-            and all(
-                (entity.get("kind"), str(entity.get("name") or "").strip().casefold())
-                in {("area", "dubai"), ("property_type", "apartment"), ("property_type", "apartments")}
-                and entity.get("role") == "target"
-                for entity in scope.get("entities") or ()
-            )
-        )
-        supported_filters = {"area", "bedrooms", "property_type", "months", "record_limit"}
-        if (not citywide or scope.get("home_type") not in {None, "apartment", "apartments", "flat", "flats"}
+        try:
+            scope = normalize_scope_slots(decision, project_comparison=True)
+        except ValueError as exc:
+            return _fast_answer(question, str(exc))
+        citywide = str(scope.get("place") or "Dubai").strip().casefold() == "dubai"
+        apartments = {"apartment", "apartments", "flat", "flats"}
+        for entity in scope.get("entities") or ():
+            name = str(entity.get("name") or "").strip().casefold()
+            if entity.get("role") != "target":
+                citywide = False
+            elif entity.get("kind") == "property_type":
+                # Use the same studio/bedroom binding for entity and constraint representations.
+                typed = normalize_scope_slots({"constraints": [
+                    {"field": "property_type", "operation": "set", "value": name}
+                ]}, project_comparison=True)
+                if typed.get("home_type") not in apartments:
+                    citywide = False
+                if typed.get("beds") is not None:
+                    if scope.get("beds") not in (None, typed["beds"]):
+                        citywide = False
+                    scope["beds"] = typed["beds"]
+            elif entity.get("kind") != "area" or name != "dubai":
+                citywide = False
+        supported_filters = {"area", "bedrooms", "property_type", "months", "record_limit", "ready"}
+        prior = (turns[-1].get("intent_attempt") or {}) if turns else {}
+        if (decision.get("task_relation") == "continue" and prior.get("yield_cap")
+                and prior.get("action") == "area_rank" and scope.get("home_type") in apartments):
+            scope["constraints"] = [
+                c for c in scope.get("constraints") or ()
+                if not (c.get("field") == "property_type" and c.get("operation") == "keep"
+                        and str(c.get("value")).casefold() in apartments)]
+        budget = scope.get("budget_aed")
+        # False removes the ready-only restriction. Only the uncapped method
+        # explicitly restricts the sales evidence to existing homes.
+        ready = scope.get("ready")
+        ready_edits = [c for c in scope.get("constraints") or () if c.get("field") == "ready"]
+        if (ready is not None and type(ready) is not bool
+                or ready and budget is not None
+                or decision.get("ready") is not None and decision["ready"] is not ready
+                or len(ready_edits) > 1 or scope.get("offplan_only") or _OFF_PLAN_ASK.search(raw_request)):
+            return _fast_answer(question, "The yield ranking needs comparable sales and leases for the requested filters. "
+                                "The standard ready-home ranking covers Dubai apartments without a price cap.")
+        caps = [item for item in scope.get("constraints") or () if item.get("field") == "budget_aed"]
+        quoted_cap = parse_budget_aed(raw_request)
+        if (not citywide or scope.get("home_type") not in {None, *apartments}
                 or scope.get("months") not in {None, 12}
-                or any(scope.get(key) is not None for key in ("budget_aed", "month", "year", "ready"))
+                or any(scope.get(key) is not None for key in ("month", "year"))
+                or len(caps) > 1 or any(c.get("operation") not in {"set", "lt", "lte"} for c in caps)
+                or quoted_cap is not None and quoted_cap != budget
+                or (budget is not None and (type(budget) is not int or budget <= 0
+                    or budget != (decision.get("budget_aed") or quoted_cap)))
                 or scope.get("project") or scope.get("developer")
                 or scope.get("subject") in {"named_project", "shown_projects"}
                 or any(item.get("field") not in supported_filters or item.get("operation") != "set"
-                       for item in scope.get("constraints") or ())):
+                       for item in scope.get("constraints") or () if item.get("field") != "budget_aed")):
             return _fast_answer(question, "I couldn’t verify a rental-yield ranking for the requested filters.")
         return await asyncio.to_thread(_area_rank_turn, question, {
             "kind": "best_yield", "beds": scope.get("beds"), "limit": scope.get("record_limit"),
+            "budget_aed": budget, "exclusive": has_exclusive_price_cap(raw_request) or any(
+                c["operation"] == "lt" for c in caps),
         })
     if (action in {"page_next", "search"} and decision.get("task_relation") == "continue"
             and _EACH_PLACE_ASK.search(raw_request) and hasattr(memory, "get_dialogue_state")):
@@ -10888,7 +11138,7 @@ async def _execute_plan_action(question, components, decision, *, input_question
     if cap_op in {"gt", "gte", "increase", "decrease"}:
         return None
     if scope.get("budget_aed") is not None:
-        explicit_inclusive = bool(re.search(r"\b(?:at or below|at most|up to|inclusive)\b", raw_request, re.I))
+        explicit_inclusive = _inclusive_cap_requested(raw_request)
         inferred_same_cap = (carry and scope["budget_aed"] == previous.get("budget_aed")
                              and parse_budget_aed(raw_request) is None and not explicit_inclusive
                              and not has_exclusive_price_cap(raw_request))
@@ -10982,9 +11232,29 @@ async def _execute_plan_action(question, components, decision, *, input_question
         updates["search_property_type"] = (None if constraints.get("property_type", {}).get("operation") == "clear" or property_type == "any"
             else property_type or (previous.get("search_property_type") if carry else None))
         # Keep exact cap semantics separately from the strict-budget boolean.
-        operator = (cap_op if cap_op in {"lt", "lte"} else "lt" if has_exclusive_price_cap(question) else
-                    previous.get("search_budget_operator") if carry and cap_op in {None, "keep"} else None)
-        updates["search_budget_operator"] = operator if updates.get("budget_aed") is not None else None
+        operator = None
+        if updates.get("budget_aed") is not None:
+            prior_op = previous.get("search_budget_operator") if carry else None
+            amount_changed = updates["budget_aed"] != previous.get("budget_aed")
+            # A planner can encode an amount-only edit as either set or lte.
+            # Never loosen a prior exclusive limit on a change of amount alone.
+            if prior_op and (cap_op == "set" or (cap_op == "lte" and prior_op == "lt" and amount_changed)):
+                if explicit_inclusive or re.search(
+                    r"\b(?:no more than|maximum|or less|or lower|or equal to|includ(?:e|ing) (?:the )?"
+                    r"(?:exact (?:price|amount)|limit|cap|boundary))\b|<=|≤", raw_request, re.I
+                ):
+                    operator = "lte"
+                elif has_exclusive_price_cap(raw_request):
+                    operator = "lt"
+                else:
+                    operator = prior_op
+            elif cap_op in {"lt", "lte"}:
+                operator = cap_op
+            elif has_exclusive_price_cap(question):
+                operator = "lt"
+            elif carry and cap_op in {None, "keep"}:
+                operator = previous.get("search_budget_operator")
+        updates["search_budget_operator"] = operator
         if updates["search_budget_operator"]:
             updates["strict_budget"] = True
     same_area = str(previous.get("place") or "").casefold() == area[0].casefold()
@@ -12108,6 +12378,11 @@ async def _prepare_acot_turn_inner(
 
     source_question = coverage_context.get("input_question") or routing_question
     issues = plan_contract_issues(source_question, plan, _SEMANTIC_ACTIONS, _CONTEXT_ROUTES)
+    if issues == ("incompatible_action_dependency",) and (combined := _coalesce_yield_explanation(plan)):
+        # Both original quotes were validated. Recheck the standalone operation before execution.
+        if not plan_contract_issues(source_question, combined, _SEMANTIC_ACTIONS, _CONTEXT_ROUTES):
+            plan, issues = combined, ()
+            coverage_context["decision"] = plan
     if not issues and plan:
         latest = getattr(conversation_memory, "turns", None) or ()
         ranked_area = latest[-1].get("dld_ranked_area") if latest else None
@@ -12230,10 +12505,18 @@ async def _prepare_acot_turn_inner(
     if len(actions) == 1:
         plan = single_action_decision(plan, actions, question=source_question)
         coverage_context["decision"] = plan
+    if plan and plan.get("requested_action") == "area_rank":
+        plan = _keep_yield_cap(plan, conversation_memory, source_question)
+        coverage_context["decision"] = plan
     if plan and plan.get("calculation") == "portfolio_split":
         from app.answers.finance_calc import portfolio_scope
 
         plan = portfolio_scope(source_question, plan, getattr(conversation_memory, "finance_scenario", None))
+        coverage_context["decision"] = plan
+    elif plan and plan.get("requested_action") == "calculate":
+        from app.answers.finance_calc import handover_scope
+
+        plan = handover_scope(source_question, plan, getattr(conversation_memory, "finance_scenario", None))
         coverage_context["decision"] = plan
     from app.answers.buyer_context import references_buyer_requirements
 
@@ -12615,8 +12898,11 @@ async def _prepare_acot_turn_inner(
     if routed is not None:
         return routed
 
-    # Legacy retrieval still uses typo normalization; the central router sees the original words.
-    question = repair_typed_question(question)
+    # A general explanation already assigned to the writer must not be
+    # turned into a sales statistic by typo repair or either offline retry.
+    explanation = _writer_owns_explanation(components, decision)
+    if not explanation:
+        question = repair_typed_question(question)
     # After clarify: rewrite to a clean browse so SQL can answer (low tokens).
     prior = prior_anchor_question(conversation_memory, question)
     if not prior:
@@ -12669,7 +12955,7 @@ async def _prepare_acot_turn_inner(
         if shown_attr is not None:
             return shown_attr
 
-    transaction_first = await asyncio.to_thread(
+    transaction_first = None if explanation else await asyncio.to_thread(
         _transaction_turn, question, conversation_memory
     )
     if transaction_first is not None:
@@ -12789,7 +13075,7 @@ async def _prepare_acot_turn_inner(
             "small_talk": None,
         }
 
-    transaction_turn = await asyncio.to_thread(
+    transaction_turn = None if explanation else await asyncio.to_thread(
         _transaction_turn, question, conversation_memory
     )
     if transaction_turn is not None:
@@ -13380,8 +13666,30 @@ async def _prepare_chat_turn(question, components, language, *, repair_decision=
         return prepared
     filters = ("catalog_areas", "budget_aed", "search_budget_operator", "beds", "ready_only",
                "search_property_type", "search_developers")
-    if (previous.get("catalog_areas") and current.get("catalog_areas")
-            and (prepared.get("structured_summary") or {}).get("search_page")
+    summary = prepared.get("structured_summary") or {}
+    # Two different caps can both return zero. A fresh empty lookup has no
+    # project page, so compare its actual boundary with the applied state.
+    empty_lookup = prepared.get("_empty_budget_lookup")
+    if (empty_lookup and previous.get("action") == current.get("action") == "search"
+            and previous.get("place") == current.get("place") and current.get("place")
+            and empty_lookup == (current["place"], current.get("budget_aed"), current.get("search_budget_operator"))
+            and any(previous.get(k) != current.get(k) for k in ("budget_aed", "search_budget_operator"))
+            and not summary.get("projects")):
+        return prepared
+    # Single-community pages store their verified place separately from catalog_areas.
+    # Require a freshly scoped catalog page before accepting similar-looking results.
+    browse = getattr(memory, "project_browse", None) or {}
+    saved = browse.get("scope") or {}
+    single_area_edit = (
+        previous.get("action") == current.get("action") == "search"
+        and current.get("place") and previous.get("place") == current["place"] == summary.get("catalog_place")
+        and not previous.get("catalog_areas") and not current.get("catalog_areas")
+        and (prepared.get("retrieval_result") or {}).get("_catalog_page")
+        and summary.get("projects") and not summary.get("budget_miss")
+        and all(saved.get(key) == current.get(key) for key in ("place", *filters))
+    )
+    if ((previous.get("catalog_areas") and current.get("catalog_areas") or single_area_edit)
+            and summary.get("search_page")
             and any(current.get(field) != previous.get(field) for field in filters)):
         # A verified filter change may leave the same projects eligible.
         # Retrying without the purchase scope would discard the requested edit.
@@ -13794,7 +14102,8 @@ def _input_only_calculation(plan):
     """A personal calculation cannot be repaired with unrelated market records."""
     return (
         plan.get("requested_action") == "calculate"
-        and plan.get("route") == "buyer_calculation"
+        and (plan.get("route") == "buyer_calculation"
+             or (plan.get("route") == "delegate" and plan.get("calculation") == "handover_break_even"))
         and plan.get("calculation") != "portfolio_split"
         and plan.get("information_source") in (None, "none", "conversation", "user_inputs")
         and not set(plan.get("evidence_sources") or ()) - {"conversation", "user_inputs"}
@@ -13941,9 +14250,57 @@ async def _dld_query_rescue(question, memory, working, language, status, answer,
     return turn, text, {**status, "verdict": review["verdict"], "resolution": "dld_query"}
 
 
-async def _public_search_turn(question, memory, working, language, status, answer):
-    """Our records could not answer ("I couldn't verify", a limitation or no answer): search public web sources,
-    label the answer as public data with its sources, and check it with the same judge. None keeps the old result."""
+_PUBLIC_LABEL = {"en": "From public sources", "hi": "सार्वजनिक स्रोतों से"}
+
+_MERGE_PROMPT = """Write one reply to the customer's question, in {language}.
+Part A comes from ACOT's own records and takes precedence. Keep every fact, figure, date and name in Part A
+exactly. Drop a Part A statement that something is unavailable or unconfirmed only where Part B now answers it.
+Part B comes from public web pages. Present its facts as public information (for example "the developer's
+materials list ..."), never as ACOT's records. Advertised prices are not registered sales. If Part B conflicts
+with Part A, keep Part A and leave out the conflicting Part B claim. Add nothing that is in neither part.
+For availability questions, lead with matching advertised examples and distinguish them from historical
+benchmarks. An advertisement does not confirm availability. Preserve the scope of each source's limitations.
+Only call a source official if its provenance is established. Preserve individual unit numbers exactly.
+For published plans, report unit references and sizes by building. Omit ambiguous layout totals:
+units, distinct sizes and distinct designs are different measures. Refer to attached files by label only.
+Answer the question first, then the details. Keep the formatting simple. Do not name websites or URLs.
+
+Question: {question}
+
+Part A (ACOT records):
+{internal}
+
+Part B (public sources):
+{public}"""
+
+
+async def _merge_public_answer(question, internal, public, language, client, *, retain_sections=False):
+    """One reply from our reviewed answer and the public facts. Falls back to a labelled public section when the
+    rewrite fails or loses any of our figures."""
+    from app.answers.chat_language import _numbers
+
+    appended = f"{internal}\n\n**{_PUBLIC_LABEL.get(language, _PUBLIC_LABEL['en'])}**\n{public}"
+    if retain_sections:
+        return appended
+    try:
+        async with asyncio.timeout(30):
+            merged = str(await client.generate(_MERGE_PROMPT.format(
+                language="Hindi" if language == "hi" else "English",
+                question=question, internal=internal, public=public)) or "").strip()
+    except Exception:
+        logging.getLogger("acot.validation").warning("Public answer merge failed", exc_info=True)
+        return appended
+    if not merged.strip() or set(_numbers(internal)) - set(_numbers(merged)):
+        logging.getLogger("acot.validation").info("public_merge_kept_sections")
+        return appended
+    return merged
+
+
+async def _public_search_turn(question, memory, working, language, status, answer, internal=None):
+    """Our records could not answer all of it (a limitation, no answer, or an accepted answer with reviewed gaps):
+    search public web sources for the open parts only and check the result with the same judge. An answer from our
+    records stays and is combined with the public facts into one reply. The judge also sees the receipts from our
+    records (`internal`), so a public claim that contradicts them fails. None keeps the old result."""
     from app.answers import response_validation as validation
     from app.core.progress import report
     from app.retrieval.evidence_capture import capture_evidence
@@ -13951,7 +14308,10 @@ async def _public_search_turn(question, memory, working, language, status, answe
 
     if os.getenv("ACOT_PUBLIC_SEARCH", "1").strip().lower() in {"0", "false", "no"}:
         return None
-    if answer and status.get("verdict") != "VALID_LIMITATION":
+    gaps = status.get("public_gaps") or []
+    if status.get("internal_gaps_only") and not gaps:
+        return None
+    if answer and status.get("verdict") != "VALID_LIMITATION" and not gaps:
         return None
     turn_memory = (working or {}).get("conversation_memory") or memory
     understood = getattr(turn_memory, "last_understanding", None) or {}
@@ -13959,10 +14319,14 @@ async def _public_search_turn(question, memory, working, language, status, answe
     if understood.get("information_source") == "conversation" or client is None:
         return None  # about this chat itself, not the market
     asked = understood.get("standalone_question") or question
+    if gaps:
+        asked = f"{asked}\nAnswer only these parts: {'; '.join(gaps)}"
+    own = [row for row in ((internal or {}).get("response_judge_evidence") or {}).get("retrieval_receipts") or ()
+           if row.get("source") not in {"public_web_search", "web_sources"}]
     report("analysing", "Searching public sources")
     try:
         async with asyncio.timeout(60):
-            found = await asyncio.to_thread(public_answer, asked)
+            found = await asyncio.to_thread(public_answer, asked, answer)
             if not found:
                 logging.getLogger("acot.validation").info("public_search_none question=%r", asked)
                 return None
@@ -13971,26 +14335,46 @@ async def _public_search_turn(question, memory, working, language, status, answe
             if not sources or not text.strip():
                 return None
             if answer:
-                from app.answers.chat_language import _numbers
+                report("analysing", "Combining our records with public sources")
+                from app.answers.public_language import wants_one_sentence
 
-                # A public replacement must retain figures from the reviewed answer.
-                if set(_numbers(answer)) - set(_numbers(question)) - set(_numbers(text)):
-                    return None
+                # Keep the reviewed page or file list intact. The combined response
+                # still needs to pass the same evidence review below.
+                summary = (internal or {}).get("structured_summary") or {}
+                retain = bool(
+                    gaps and status.get("verdict") in validation.ACCEPTED
+                    and language == "en" and not wants_one_sentence(question)
+                    and (summary.get("search_page") and summary.get("projects")
+                         or any(doc.get("document_type") == "official_document"
+                                for doc in (internal or {}).get("documents") or []))
+                )
+                text = await _merge_public_answer(question, answer, text, language, client, retain_sections=retain)
             with capture_evidence() as receipts:
                 record_evidence("public_web_search", {
                     "question_searched": asked, "answer_from_web_search": found["text"], "cited_sources": sources,
                     "platform_records_result": {"verdict": status.get("verdict"),
                                                 "answer": answer or "no verified answer from ACOT's own records"},
-                    "note": "The answer's facts come from the cited public pages."})
-            prepared = {"response_judge_evidence": {"retrieval_receipts": list(receipts)},
+                    "note": "The public section's facts come from the cited public pages. ACOT's own records "
+                            "take precedence over them."})
+            # The judge's evidence is size-bounded: the public receipt goes first so our own rows cannot crowd it out.
+            prepared = {"response_judge_evidence": {"retrieval_receipts": [*receipts, *own]},
                         "advice_kind": "public_web_search", "response_judge_router": understood}
+            if answer and internal:
+                # Validate the combined text against the same cards and scope the customer will see.
+                for key in ("structured_summary", "retrieval_result", "documents", "response_judge_router"):
+                    if internal.get(key):
+                        prepared[key] = internal[key]
             report("checking", "Checking the public answer against its sources")
             payload = validation.evaluation_payload(question, validation.conversation_context(memory), prepared, text, language)
             review = await validation.review(payload, validation.judge_generator(client))
     except Exception:
         logging.getLogger("acot.validation").warning("Public search failed", exc_info=True)
         return None
-    if not review or review["verdict"] != "PASS":
+    # Added to our answer, supported public facts may close some gaps and still leave an honest limitation (live
+    # availability). They must close at least one.
+    supplemented = answer and gaps and review and review["verdict"] == "VALID_LIMITATION" and (
+        (review.get("checks") or {}).get("facts") == "pass") and len(validation.public_gaps(review)) < len(gaps)
+    if not review or (review["verdict"] != "PASS" and not supplemented):
         logging.getLogger("acot.validation").info("public_search_rejected reason=%s", (review or {}).get("reason", "")[:300])
         return None
     logging.getLogger("acot.validation").info("public_search_answer was=%s now=%s", status.get("verdict"), review["verdict"])
@@ -13999,10 +14383,11 @@ async def _public_search_turn(question, memory, working, language, status, answe
     def pdf_title(url):
         name = re.sub(r"[-_]+", " ", url.split("?")[0].rsplit("/", 1)[-1][:-4]).strip()
         return name if re.search(r"[a-z]{3}", name, re.I) and not re.fullmatch(r"[0-9a-f ]{12,}", name, re.I) else "PDF document"
-    prepared["documents"] = [{"document_title": pdf_title(url), "document_type": "public_document", "document_url": url}
-                             for _, url in sources if url.split("?")[0].lower().endswith(".pdf")]
-    return {**_fast_answer(question, text), **prepared}, text, {**status, "verdict": review["verdict"],
-                                                              "resolution": "public_web_search"}
+    turn = _fast_answer(question, text)
+    prepared["documents"] = [*((internal or {}).get("documents") or [] if answer else []),
+                             *({"document_title": pdf_title(url), "document_type": "public_document", "document_url": url}
+                               for _, url in sources if url.split("?")[0].lower().endswith(".pdf"))]
+    return {**turn, **prepared}, text, {**status, "verdict": review["verdict"], "resolution": "public_web_search"}
 
 
 async def _metro_turn(question, memory, language):
@@ -14044,6 +14429,12 @@ async def _grade_and_correct(question, components, original_context, prepared, a
                                            streaming=streaming, trail=trail)
     status = result[3]
     if result[1] is not None or status.get("verdict") in validation.ACCEPTED:
+        accepted = trail.get("second") if "repaired" in trail else trail.get("first")
+        logging.getLogger("acot.validation").info("unanswered=%s", (accepted or {}).get("unanswered"))
+        if gaps := validation.public_gaps(accepted):
+            status["public_gaps"] = gaps
+        elif (accepted or {}).get("unanswered"):
+            status["internal_gaps_only"] = True
         return result
     candidates = []
     if "repaired" in trail:
@@ -14060,6 +14451,13 @@ async def _grade_and_correct(question, components, original_context, prepared, a
             candidates.append((first, prepared, answer, working))
     else:  # a repair means the judge already discarded the first attempt
         candidates.append((trail.get("first"), prepared, answer, working))
+    # A correct answer that only leaves public facts open (schools, commute, amenities) is completed from public
+    # sources by the caller, outside this review budget. Without that, the result below stands.
+    for review, kept_prepared, kept_answer, kept_working in (*candidates, (trail.get("first"), prepared, answer, working)):
+        if kept_answer and (gaps := validation.public_gaps(review, partial=True)):
+            logging.getLogger("acot.validation").info("partial_public_gaps=%s", gaps)
+            status["partial_supplement"] = (kept_prepared, kept_answer, kept_working, gaps)
+            break
     for review, kept_prepared, kept_answer, kept_working in candidates:
         if validation.keep_with_caveat(review, kept_prepared, kept_answer, question):
             logging.getLogger("acot.validation").info("answer_kept_with_caveat stage=%s", (review or {}).get("stage"))
@@ -14141,6 +14539,8 @@ async def _grade_and_correct_once(question, components, original_context, prepar
         )
         if (not repair_plan or (recommendation and not _is_recommendation_plan(repair_plan))
                 or (input_only and not _input_only_calculation(repair_plan))
+                or (input_only and stage == "calculation" and plan.get("calculation")
+                    and repair_plan.get("calculation") != plan["calculation"])
                 or (plan.get("requested_action") == "search" and "catalog" in (plan.get("evidence_sources") or ())
                     and repair_plan.get("requested_action") in {"sales_list", "sales_count", "sales_stat"})):
             return prepared, None, working, {"verdict": "UNAVAILABLE", "initial": first["verdict"],
@@ -14213,9 +14613,17 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
             # An answer carrying our own brochure / floor-plan cards is never swapped for a web or DLD answer.
             ours = any(d.get("document_type") == "official_document" for d in (prepared or {}).get("documents") or [])
             deadline = status.pop("_review_deadline", None)
+            partial = status.pop("partial_supplement", None)
             judge_unavailable = (status.get("reason") in {"review_timeout", "review_unavailable"}
                                  or status.get("initial") == "UNAVAILABLE")
             searched = None
+            public_tried = False
+            if partial and not judge_unavailable:
+                kept_prepared, kept_answer, kept_working, gaps = partial
+                completed = await _public_search_turn(
+                    question, memory, kept_working, language, {**status, "public_gaps": gaps}, kept_answer, kept_prepared)
+                if completed:
+                    searched, working, preserve_answer = completed, kept_working, True
             calculation_plan = prepared.get("response_judge_router") or {}
             input_only = _input_only_calculation(calculation_plan)
             if not input_only and not preserve_answer and not ours and not judge_unavailable and working:
@@ -14239,9 +14647,16 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
                                 prepared, answer, status = rescued
                         if (loop.time() < deadline and not lookup_failed and not status.get("reason")
                                 and status.get("resolution") != "dld_query" and not _requires_registered_records(plan)):
-                            searched = await _public_search_turn(question, memory, working, language, status, answer)
+                            searched = await _public_search_turn(question, memory, working, language, status, answer,
+                                                                 prepared)
+                            public_tried = True
                 except TimeoutError:
                     logging.getLogger("acot.validation").info("Recovery deadline reached, retaining last reviewed result")
+            # An accepted answer can still leave parts open (amenities, schools, no matching project). The
+            # reviewed gaps are typed, so registered market figures never reach the web whatever the plan.
+            if (not searched and not public_tried and answer and status.get("public_gaps")
+                    and status.get("verdict") in validation.ACCEPTED and not judge_unavailable):
+                searched = await _public_search_turn(question, memory, working, language, status, answer, prepared)
             if searched:
                 identity = ((prepared or {}).get("retrieval_result") or {}).get("_project_identity")
                 prepared, answer, status = searched

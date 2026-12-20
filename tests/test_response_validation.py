@@ -170,6 +170,129 @@ def test_deterministic_checks_overrule_a_false_acceptance():
     assert result["verdict"] == "FAIL" and result["stage"] == "data_retrieval"
 
 
+@pytest.mark.parametrize("bad", [
+    "The off-plan home needs AED 240,000 in net rent during the wait.",
+    "The ready home needs AED 120,000 per month and AED 10,000 per year.",
+    "AED 120,000 per year, assuming rent starts at handover.",
+    "The break-even rent cannot be determined from these figures.",
+])
+def test_handover_role_errors_override_false_pass_and_cannot_be_kept(bad):
+    evidence = {"financial_scenario": {"kind": "handover_break_even", "scenario_results": {
+        "annual_net_rent_threshold_aed": "120000", "monthly_net_rent_threshold_aed": "10000"}}}
+    good = "The ready home needs AED 10,000 per month or AED 120,000 per year until handover."
+    prepared = {"response_judge_evidence": evidence, "response_judge_router": {"requested_action": "calculate"}}
+    assert not validation.deterministic_conflicts(prepared, good)
+    payload = validation.evaluation_payload("What net rent covers the premium?", {}, prepared, bad, "en")
+    verdict = asyncio.run(validation.review(payload, Model(_grade()).generate_structured))
+    assert verdict["verdict"] == "FAIL" and verdict["stage"] == "calculation"
+    assert not validation.keep_with_caveat(verdict, prepared, bad, payload["question"])
+
+
+def test_cashflow_sign_and_previous_scenario_are_distinct():
+    evidence = {"financial_scenario": {"kind": "purchase_cash_scenario", "scenario_results": {
+        "monthly_cash_flow_aed": "-320"}}}
+    prepared = {"response_judge_evidence": evidence}
+    assert validation.deterministic_conflicts(prepared, "Your monthly surplus is AED 320.")
+    assert not validation.deterministic_conflicts(prepared, "Your monthly shortfall is AED 320.")
+    assert not validation.deterministic_conflicts({}, "Your monthly surplus is AED 320.")
+
+
+def test_compared_rents_are_bound_to_their_project_and_corrected_without_retrieval():
+    receipt = {"source": "scoped_project_market_comparison", "data": {
+        "scope": {"projects": [{"name": "Bay House"}, {"name": "East Pier"}]},
+        "lease_value_statistic": "median registered annual rent",
+        "figures": [{"median": 93000, "count": 13}, {"median": 97000, "count": 18}]}}
+    prepared = {"response_judge_evidence": {"retrieval_receipts": [receipt]}}
+    table = "| Project | Median annual rent | Registered contracts |\n|---|---|---|\n"
+    valid = table + "| East Pier | **AED 97,000** | 18 |\n| Bay House | AED 93,000 | 13 |"
+    assert not validation.deterministic_conflicts(prepared, valid)
+    for bad in (valid.replace("97,000", "93,000"), valid.replace("13", "18")):
+        payload = validation.evaluation_payload("Compare rents.", {}, prepared, bad, "en")
+        verdict = asyncio.run(validation.review(payload, Model(_grade()).generate_structured))
+        assert verdict["verdict"] == "FAIL" and verdict["stage"] == "response_generation"
+    missing = valid.replace("AED 97,000", "Unavailable")
+    assert validation.deterministic_conflicts(prepared, missing)
+    receipt["data"]["figures"][1]["median"] = None
+    assert not validation.deterministic_conflicts(prepared, missing)
+
+
+def test_page_cursor_is_only_relabelled_for_a_verified_restart():
+    prior = {"state": {"action": "search", "exclude_names": ["Lake House"], "areas_remove": ["Hill"]}}
+    page = {"mode": "first_page_after_filter_change", "excluded_project_keys": []}
+    receipt = {"source": "project_search_scope", "data": {"pagination": page}}
+    prepared = {"structured_summary": {"search_page": {"more": False}},
+                "response_judge_evidence": {"retrieval_receipts": [receipt]}}
+    def state():
+        return validation.evaluation_payload("Increase my budget", prior, prepared, "Results", "en")["conversation"]["state"]
+    assert state() == {"action": "search", "previous_page_names": ["Lake House"], "areas_remove": ["Hill"]}
+    assert prior["state"]["exclude_names"] == ["Lake House"]
+    page["excluded_project_keys"] = ["explicit-id"]
+    assert state() == prior["state"]
+    page.update(mode="next_page", excluded_project_keys=[])
+    assert state() == prior["state"]
+
+
+def test_community_and_recommendation_comparison_conflicts():
+    receipt = {"source": "area_market_comparison", "data": {
+        "sales_rows": [{"area": "West", "median_sale_price": 1900000, "sales_count": 90}]}}
+    prepared = {"response_judge_evidence": {"retrieval_receipts": [receipt]}}
+    answer = "| Community | Median sale price |\n|---|---|\n| West | AED 1,900,000 |"
+    assert not validation.deterministic_conflicts(prepared, answer)
+    assert validation.deterministic_conflicts(prepared, answer.replace("1,900,000", "1,800,000"))
+    projects = [{"project": name, "sales": {"median_aed": value, "count": count, "statistic": "median",
+                                           "window_months": 12, "bedrooms": 1}}
+                for name, value, count in [("East Pier", 1150000, 20), ("Bay House", 990000, 32)]]
+    receipt.update(source="recommendation_project_cohorts", data={"projects": projects, "scope": {"budget_aed": 1400000}})
+    checks = validation.evaluation_payload("Which is closer?", {}, prepared, "East Pier.", "en")["deterministic"]
+    assert [x["budget_minus_median_aed"] for x in checks["recorded_price_gaps"]] == ["250000", "410000"]
+    assert validation.deterministic_conflicts(prepared, "East Pier has a lower median than Bay House.")
+    assert not validation.deterministic_conflicts(prepared, "East Pier has a higher median than Bay House.")
+    projects[0]["sales"]["bedrooms"] = 2
+    assert not validation.deterministic_conflicts(prepared, "East Pier has a lower median than Bay House.")
+
+
+def test_catalog_scoped_price_and_studio_filters_and_registered_leases():
+    filters = {"max_price": 690000, "strict_budget": True, "bedrooms": 0}
+    shown = {"price": 690000, "bedroom_min": 0, "bedroom_max": 2}
+    receipt = {"source": "project_search_scope", "data": {"filters": filters, "shown_projects": [shown]}}
+    route = {"requested_action": "search", "beds": 0}
+    prepared = {"structured_summary": {"search_page": {"bedrooms": 0}}, "response_judge_router": route,
+                "response_judge_evidence": {"retrieval_receipts": [receipt]}}
+    assert not validation.deterministic_conflicts(prepared, "Matches.")
+    filters["exclusive_max_price"] = True
+    shown["bedroom_min"] = 1
+    assert len(validation.deterministic_conflicts(prepared, "Matches.")) == 2
+    route["requested_action"] = "registered_rents"
+    receipt.update(source="registered_rent_cohort", data=[{"beds": 1}])
+    assert validation.deterministic_conflicts(prepared, "Studio.")
+    receipt["data"][0]["beds"] = 0
+    assert not validation.deterministic_conflicts(prepared, "Studio.")
+
+
+def test_delegated_handover_corrects_once_with_verified_answer(monkeypatch):
+    good = "The ready apartment needs AED 125,000 per year in net rent during the wait."
+    bad = "The off-plan apartment needs AED 125,000 in annual rent during the wait."
+    plan = dict(route="delegate", requested_action="calculate", calculation="handover_break_even",
+                information_source="none", evidence_sources=["user_inputs"])
+    assert run._input_only_calculation(plan)
+    assert not run._input_only_calculation(dict(plan, evidence_sources=["leases"]))
+    scenario = {"kind": "handover_break_even", "scenario_results": {"duration_months": "24"}}
+    async def prepare(question, working, language):
+        turn = _prepared(question, bad)
+        turn.update(response_judge_router=plan, verified_calculation=True, _strategy_update=scenario,
+                    response_judge_evidence={"verified_calculation": good})
+        return turn
+    monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
+    model = Model(_grade(), _grade())
+    components = _components(model)
+    _, answer, _, status = asyncio.run(run._review_and_repair(
+        "What net rent is needed?", components, components["conversation_memory"], "en"))
+    assert status["initial"] == "FAIL" and status["verdict"] == "PASS"
+    assert answer == good and not model.repair_calls
+    assert [p["candidate"] for p in model.review_calls] == [bad, good]
+    assert all(p["evidence"]["verified_handler_evidence"]["financial_scenario"] == scenario for p in model.review_calls)
+
+
 def test_deterministic_calculation_checks_match_translated_numbers():
     prepared = {"response_judge_evidence": {"verified_calculation": "Net income AED 45,000. Yield 5.36%."}}
     assert not validation.deterministic_conflicts(prepared, "AED ४५,००० और ५.३६%")
@@ -484,8 +607,8 @@ def test_genuine_gap_can_still_use_reviewed_public_evidence(monkeypatch):
         calls.append("records")
         return None
 
-    def public(question):
-        calls.append("public")
+    def public(question, known=None):
+        calls.append(("public", known))
         return {"text": text, "sources": [["Operator", "https://example.org/hours"]]}
 
     monkeypatch.setenv("ACOT_DLD_QUERY", "1")
@@ -493,12 +616,128 @@ def test_genuine_gap_can_still_use_reviewed_public_evidence(monkeypatch):
     monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
     monkeypatch.setattr(dld_query, "answer", records)
     monkeypatch.setattr(web_context, "public_answer", public)
-    model = Model(_grade("VALID_LIMITATION"), _grade("PASS"))
+    combined = "Public sources: the operator lists weekday opening hours."
+    model = Model(_grade("VALID_LIMITATION"), _grade("PASS"), repair=combined)
     staged, response = asyncio.run(run._validated_chat_turn("What are the opening hours?", _components(model), "en", streaming=True))
-    assert calls == ["records", "public"]
+    assert calls == ["records", ("public", "Opening hours are unconfirmed.")]
+    assert text in model.repair_calls[0] and "Opening hours are unconfirmed." in model.repair_calls[0]
     assert len(model.review_calls) == 2
+    assert model.review_calls[1]["candidate"] == combined
     assert staged["response_judge_status"]["resolution"] == "public_web_search"
-    assert response["answer"] == text
+    assert response["answer"] == combined
+
+
+@pytest.mark.parametrize(("source", "searched"), [("public", True), ("registered_records", False), ("user", False)])
+def test_approved_answer_fills_only_public_gaps_in_one_reply(monkeypatch, source, searched):
+    from app.retrieval import web_context
+
+    original = "Example Heights had 42 sales averaging AED 1,250,000. Its amenities are not in our records."
+    merged = "Example Heights had 42 sales averaging AED 1,250,000. Public sources list a pool and a gym."
+    lookups = []
+
+    async def prepare(question, *_args):
+        return _prepared(question, original)
+
+    def public(question, known=None):
+        lookups.append((question, known))
+        return {"text": "The developer lists a pool and a gym.", "sources": [["Developer", "https://example.org/x"]]}
+
+    first = {**_grade("PASS"), "unanswered": [{"part": "Example Heights amenities", "source": source}]}
+    monkeypatch.setenv("ACOT_PUBLIC_SEARCH", "1")
+    monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
+    monkeypatch.setenv("ACOT_DLD_QUERY", "0")
+    monkeypatch.setattr(web_context, "public_answer", public)
+    model = Model(first, _grade("PASS"), repair=merged)
+    staged, response = asyncio.run(run._validated_chat_turn("Sales and amenities?", _components(model), "en", streaming=True))
+    if not searched:
+        assert lookups == [] and response["answer"] == original
+        return
+    assert lookups == [("Sales and amenities?\nAnswer only these parts: Example Heights amenities", original)]
+    assert model.review_calls[1]["candidate"] == response["answer"] == merged
+    assert staged["response_judge_status"]["resolution"] == "public_web_search"
+
+
+def test_public_gap_is_still_filled_when_the_recovery_deadline_cut_the_first_search(monkeypatch):
+    original = "No ready villas matched in our records."
+    supplied = "No ready villas matched in our records. Advertised listings start at AED 1.1M (asking prices)."
+    attempts = []
+
+    async def prepare(question, *_args):
+        return run._fast_answer(question, original)
+
+    async def records(*_args):
+        return None
+
+    async def public(question, memory, working, language, status, answer, internal=None):
+        attempts.append(status.get("public_gaps"))
+        if len(attempts) == 1:
+            await asyncio.Event().wait()
+        return run._fast_answer(question, supplied), supplied, {**status, "resolution": "public_web_search"}
+
+    monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
+    monkeypatch.setattr(run, "_dld_query_rescue", records)
+    monkeypatch.setattr(run, "_public_search_turn", public)
+    monkeypatch.setattr(validation, "timeout_seconds", lambda: 0.1)
+    gap = {**_grade("VALID_LIMITATION"), "unanswered": [{"part": "Ready villa listings", "source": "public"}]}
+    staged, response = asyncio.run(asyncio.wait_for(
+        run._validated_chat_turn("Ready villas?", _components(Model(gap)), "en", streaming=True), timeout=2))
+    assert attempts == [["Ready villa listings"], ["Ready villa listings"]]
+    assert response["answer"] == supplied
+
+
+@pytest.mark.parametrize("failed", ["completeness", "facts"])
+def test_correct_but_incomplete_answer_is_completed_from_public_sources(monkeypatch, failed):
+    from app.retrieval import web_context
+
+    combined = "Example Heights 2-bedroom homes sold for a median AED 1,700,000. Public sources list two schools nearby."
+    lookups = []
+
+    async def prepare(question, *_args):
+        return _prepared(question, "Example Heights 2-bedroom homes sold for a median AED 1,700,000.")
+
+    def public(question, known=None):
+        lookups.append(question)
+        return {"text": "Two schools are nearby.", "sources": [["Guide", "https://example.org/schools"]]}
+
+    partial = {**_grade("PARTIAL", "response_generation", **{failed: "fail"}),
+               "unanswered": [{"part": "Family-friendly features near Example Heights", "source": "public"}]}
+    monkeypatch.setenv("ACOT_PUBLIC_SEARCH", "1")
+    monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
+    monkeypatch.setattr(run, "_dld_query_rescue", _unexpected_recovery if failed == "completeness" else _no_records)
+    monkeypatch.setattr(web_context, "public_answer", public)
+    model = Model(partial, partial, _grade("PASS"), repair=combined)
+    staged, response = asyncio.run(run._validated_chat_turn("Family 2BR?", _components(model), "en", streaming=True))
+    if failed == "facts":  # a wrong answer is never kept as Part A of a combined reply
+        assert not any("Answer only these parts" in question for question in lookups)
+        return
+    assert lookups == ["Family 2BR?\nAnswer only these parts: Family-friendly features near Example Heights"]
+    assert response["answer"] == combined
+    assert staged["response_judge_status"]["resolution"] == "public_web_search"
+    assert "partial_supplement" not in staged["response_judge_status"]
+
+
+async def _no_records(*_args, **_kwargs):
+    return None
+
+
+def test_merge_that_drops_our_figures_keeps_labelled_sections():
+    class Writer:
+        async def generate(self, prompt):
+            return "The project has a pool."
+
+    internal = "Example Heights had 42 sales."
+    text = asyncio.run(run._merge_public_answer("q", internal, "The developer lists a pool.", "en", Writer()))
+    assert text == f"{internal}\n\n**From public sources**\nThe developer lists a pool."
+
+
+def test_malformed_gap_list_never_voids_a_grade():
+    grade = {**_grade("PASS"), "unanswered": [{"part": "Amenities", "source": "public"}, {"part": " "}, "x",
+                                              {"part": "Sales", "source": "registered_records"}]}
+    result = asyncio.run(validation.review(validation.evaluation_payload("Q", {}, {}, "C", "en"),
+                                           Model(grade).generate_structured))
+    assert result["verdict"] == "PASS"
+    assert validation.public_gaps(result) == ["Amenities"]
+    assert validation.public_gaps({**result, "verdict": "FAIL"}) == []
 
 
 @pytest.mark.parametrize("verdict", ["PARTIAL", "FAIL", "VALID_LIMITATION"])
@@ -513,7 +752,7 @@ def test_public_candidate_must_pass_before_replacing_reviewed_limitation(monkeyp
     monkeypatch.setenv("ACOT_DLD_QUERY", "0")
     monkeypatch.setenv("ACOT_PUBLIC_SEARCH", "1")
     monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
-    monkeypatch.setattr(web_context, "public_answer", lambda _: {
+    monkeypatch.setattr(web_context, "public_answer", lambda *_: {
         "text": "Only a partial public description.", "sources": [["Operator", "https://example.org/gym"]],
     })
     grade = _grade(verdict, None if verdict == "VALID_LIMITATION" else "response_generation")
@@ -541,7 +780,7 @@ def test_incomplete_recovery_cannot_replace_failed_candidate_or_commit_state(mon
             record_evidence("dld_query", {"rows_returned": 1})
             return partial
 
-    def public(_question):
+    def public(_question, _known=None):
         calls.append("public")
         return {"text": partial, "sources": [["Source", "https://example.org/market"]]}
 
@@ -599,7 +838,7 @@ def test_registered_scope_can_retry_internal_records_but_never_use_asking_prices
     _, response = asyncio.run(run._validated_chat_turn("Check those figures.", _components(model), "en", streaming=True))
     assert attempts == ["records"]
     assert len(model.review_calls) == 1 and model.review_calls[0]["candidate"] == original
-    assert response["answer"] == "I need more information to confirm matching transactions."
+    assert response["answer"] == "Our records do not confirm matching transactions."
 
 
 def test_customer_wording_reaches_judged_text_voice_and_memory(monkeypatch):
@@ -645,7 +884,7 @@ def test_stream_distinguishes_failed_records_check_from_public_gap(monkeypatch, 
     async def prepare(question, *_args):
         return run._fast_answer(question, original)
 
-    def lookup(_question):
+    def lookup(_question, _known=None):
         calls.append("public")
         return {"text": public, "sources": [["Operator", "https://example.org/hours"]]}
 
@@ -658,14 +897,15 @@ def test_stream_distinguishes_failed_records_check_from_public_gap(monkeypatch, 
     monkeypatch.setattr(run, "_prepare_chat_turn", prepare)
     monkeypatch.setattr(web_context, "public_answer", lookup)
     monkeypatch.setattr("app.listings.tools.latest_sale_date", lambda: None)
-    model = RecordsModel(_grade("VALID_LIMITATION"), _grade("PASS"))
+    merged = "Public sources: the operator confirms weekday opening hours."
+    model = RecordsModel(_grade("VALID_LIMITATION"), _grade("PASS"), repair=merged)
     events = asyncio.run(stream())
     gap = decision == "out_of_scope"
     assert calls == (["records", "public"] if gap else ["records"])
     assert len(model.review_calls) == (2 if gap else 1)
     assert events[-1][0] == "done"
     delivered = "".join(event["text"] for kind, event in events if kind == "delta")
-    assert delivered == events[-1][1]["answer"] == (public if gap else original)
+    assert delivered == events[-1][1]["answer"] == (merged if gap else original)
 
 
 @pytest.mark.parametrize("plan", [

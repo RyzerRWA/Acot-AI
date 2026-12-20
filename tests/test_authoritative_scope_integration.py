@@ -30,6 +30,76 @@ def setup(monkeypatch, run):
     return propai_catalog
 
 
+def _portfolio_search(memory, question, cap, **changes):
+    import json
+    from app.answers.turn_resolve import resolve_contextual_turn
+
+    edits = [{"field": "bedrooms", "value": "2", "operation": "set"}]
+    if cap:
+        edits.append({"field": "budget_aed", "value": str(cap), "operation": "lte"})
+    plan = decision("search", route="project_browse", task_relation="new", scope="fresh",
+                    budget_aed=cap, ready=True, beds=2, home_type="apartment", record_limit=3,
+                    entities=[{"kind": "area", "role": "target", "name": n} for n in ("The Greens", "Al Safa")],
+                    constraints=edits)
+    async def generate(prompt):
+        return json.dumps({**plan, **changes})
+    return asyncio.run(resolve_contextual_turn(question, memory, generate))
+
+
+def test_new_multi_area_search_binds_revised_total_before_retrieval(monkeypatch):
+    import run
+    setup(monkeypatch, run)
+    memory = Memory(last_user_question="Suppose each flat is empty for a month?")
+    memory.finance_scenario = {"kind": "portfolio_split",
+        "strategy_inputs": {"total_budget": "3450000", "unit_count": "3", "alternative_count": "1"},
+        "scenario_results": {"equal_split_cap_aed": "1150000"}}
+    captured = []
+    monkeypatch.setattr(run, "_execute_search_from_state", lambda q, m: captured.append(m.get_dialogue_state()) or {})
+    q = "Find three ready 2-bedroom flats in The Greens and Al Safa within our updated budget."
+    plan = _portfolio_search(memory, q, 1150000)
+    assert plan["budget_aed"] == 3450000
+    assert [e["value"] for e in plan["constraints"] if e["field"] == "budget_aed"] == ["3450000"]
+    asyncio.run(run._execute_plan_action(q, {"conversation_memory": memory}, plan))
+    assert len(captured) == 1
+    state = captured[0]
+    assert state["budget_aed"] == 3450000 and state["search_budget_operator"] == "lte"
+    assert state["beds"] == 2 and state["ready_only"] and state["search_property_type"] == "apartment"
+    assert [a[0] for a in state["catalog_areas"]] == ["The Greens", "Al Safa"]
+
+
+def test_portfolio_budget_reference_distinguishes_per_home_and_independent_limits():
+    from app.answers.plan_scope import referenced_purchase_cap
+    memory = Memory(last_user_question="What about vacancy?")
+    memory.finance_scenario = {"kind": "portfolio_split",
+        "strategy_inputs": {"total_budget": "3800000", "unit_count": "2", "alternative_count": "1"},
+        "scenario_results": {"equal_split_cap_aed": "1900000"}}
+    for question, supplied, expected in [
+        ("Show flats within my revised budget", 1900000, 3800000),
+        ("Find homes below that budget", None, 3800000),
+        ("Use the same per-unit budget for the flats", 3800000, 1900000),
+        ("Stay within my budget per townhouse", 3800000, 1900000),
+        ("Use my original budget for the search", 3200000, 3200000),
+        ("Ignore my budget and list the newest homes", None, None),
+        ("Stay within my revised budget of AED 2.4m", 2400000, 2400000),
+        ("Find flats under AED 1.65 million", 1650000, 1650000),
+        ("List flats for a separate search", 1900000, None),
+        ("Find flats without a budget limit", None, None),
+    ]:
+        plan = _portfolio_search(memory, question, supplied)
+        assert plan.get("budget_aed") == expected, question
+        edits = [e for e in plan.get("constraints", []) if e["field"] == "budget_aed"]
+        assert [e["value"] for e in edits] == ([str(expected)] if expected else [])
+        if question.startswith("Find homes below"):
+            assert edits[0]["operation"] == "lt"
+            assert referenced_purchase_cap(question, memory) == (True, expected)
+    assert _portfolio_search(memory, "Show flats within my budget", None, purpose="rental_home").get("budget_aed") is None
+    assert _portfolio_search(memory, "Show flats within my all-in budget", None).get("budget_aed") is None
+    clear = [{"field": "budget_aed", "operation": "clear", "value": ""}]
+    assert _portfolio_search(memory, "Remove my budget", None, constraints=clear)["constraints"] == clear
+    memory.finance_scenario = None
+    assert _portfolio_search(memory, "Show flats within my budget", None).get("budget_aed") is None
+
+
 def test_multi_area_purchase_keeps_exact_scopes_and_pages_by_project_identity(monkeypatch):
     import run
     from app.memory.conversation_memory import ConversationMemory
@@ -134,6 +204,187 @@ def test_purchase_edits_preserve_canonical_scope_and_restart_only_the_cursor(mon
     assert calls[-1][1] is None
     ask("Show projects in Al Safa.", task_relation="new", place="Al Safa")
     assert calls[-1][0] == {"communities": ["Al Safa"], "catalog_place_level": "area"}
+
+
+def test_ready_budget_review_gets_completion_for_displayed_key_only(monkeypatch):
+    from app.retrieval import propai_catalog as catalog
+    from app.retrieval.evidence_capture import capture_evidence
+
+    def fetch(sql, params):
+        assert "status_group, development_status," in sql
+        return [dict(key=k, location_key=k, name=k, offplan_status="On Sale",
+                     status_group="Completed", development_status="FINISHED")
+                for k in ("Alpha", "Beta")]
+
+    def facts(projects, **kwargs):
+        for project, price in zip(projects, (900000, 800000)):
+            project.update(price=price, price_kind="recent_sale", last_sold_on="2026-10-01")
+
+    monkeypatch.setattr(catalog, "fetch", fetch)
+    monkeypatch.setattr(catalog, "_add_sale_facts", facts)
+    for fn in ("_add_rent_yield", "_attach_photos", "_attach_brochures"):
+        monkeypatch.setattr(catalog, fn, lambda *args, **kw: None)
+    with capture_evidence() as receipts:
+        projects, count = catalog.agent_projects({"max_price": 950000, "strict_budget": True,
+                                                   "ready_only": True}, limit=1, sort="cheapest")
+    assert count == 2 and [p["key"] for p in projects] == ["Beta"]
+    assert projects[0]["status"] == "On Sale" and "status_group" not in projects[0]
+    assert receipts == [{"source": "catalog_project_completion", "data": [
+        {"key": "Beta", "name": "Beta", "status_group": "Completed",
+         "development_status": "FINISHED", "offplan_status": "On Sale"}]}]
+
+
+def test_search_currency_slot_accepts_whole_aed_only_and_rejects_disagreement():
+    import pytest
+    from app.answers.plan_scope import normalize_scope_slots
+
+    def normalize(value):
+        return normalize_scope_slots(decision("search", budget_aed=1575000, constraints=[
+            {"field": "budget_aed", "value": value, "operation": "set"}]))
+
+    for amount in ("1575000 AED", "AED 1,575,000", "aed1575000"):
+        assert normalize(amount)["budget_aed"] == 1575000
+    for amount in ("1575000 USD", "AED 1575000 AED", "AED 157,50,00", "AED 0", "AED 1500000",
+                   "1575000.50 AED", "1.575 to 2m AED", "AED NaN"):
+        with pytest.raises(ValueError):
+            normalize(amount)
+
+
+def test_single_area_strict_empty_result_retains_scope_without_a_recovery_search(monkeypatch):
+    import run
+    from app.memory.conversation_memory import ConversationMemory
+
+    catalog = setup(monkeypatch, run)
+    monkeypatch.setattr(catalog, "developers_in_question", lambda question: [])
+    calls = []
+    monkeypatch.setattr(catalog, "agent_projects", lambda filters, **kwargs: calls.append(filters) or ([], 0))
+    memory = ConversationMemory(None)
+    memory.set_dialogue_state({"action": "search", "place": "Motor City", "beds": 0,
+                               "budget_aed": 800000, "strict_budget": True, "search_budget_operator": "lt",
+                               "ready_only": True, "search_property_type": "apartment"})
+    plan = decision("search", task_relation="continue", place="Motor City", budget_aed=250000,
+                    constraints=[{"field": "budget_aed", "operation": "set", "value": "250000 AED"}])
+    result = asyncio.run(run._execute_plan_action("Change the cap to AED 250,000.", {"conversation_memory": memory}, plan))
+    assert len(calls) == 1
+    assert calls[0]["strict_budget"] and calls[0]["exclusive_max_price"] and calls[0]["bedrooms"] == 0
+    assert calls[0]["max_price"] == 250000 and calls[0]["ready_only"]
+    assert "No projects" in result["fast_answer"] and "under AED 250,000" in result["fast_answer"]
+    assert "median recorded sale" in result["fast_answer"]
+    assert not result["structured_summary"].get("projects")
+
+
+def test_single_area_budget_edits_keep_the_boundary_and_filter_cards(monkeypatch):
+    import run
+    from app.memory.conversation_memory import ConversationMemory
+
+    catalog = setup(monkeypatch, run)
+    monkeypatch.setattr(catalog, "developers_in_question", lambda question: [])
+    calls = []
+
+    def browse(filters, *, limit, sort, skip_names):
+        calls.append((filters, skip_names))
+        # Include an exact match and an over-cap row to exercise the final screen.
+        rows = [{"name": name, "id": name, "key": name, "location_key": name,
+                 "price": price, "price_kind": "recent_sale"}
+                for name, price in (("Lower", 945000), ("Exact", 950000), ("Higher", 951000))]
+        return rows, len(rows), None
+
+    monkeypatch.setattr(catalog, "browse_projects_near_budget", browse)
+    for old_op, old_amount, edit, question, expected in (
+        ("lte", 800000, "set", "Raise the limit to AED 950,000.", "lte"),
+        ("lt", 1200000, "set", "Change the cap to AED 950,000.", "lt"),
+        ("lt", 1200000, "lte", "Change the cap to AED 950,000.", "lt"),
+        ("lt", 1200000, "lte", "Keep homes at or below AED 950,000.", "lte"),
+        ("lt", 950000, "lte", "Include the exact price too.", "lte"),
+        ("lt", 1200000, "lte", "Change the ceiling to AED 950,000, including the limit.", "lte"),
+        ("lt", 800000, "set", "Include homes up to AED 950,000.", "lte"),
+        ("lte", 1200000, "set", "Only show homes below AED 950,000.", "lt"),
+        ("lt", 1200000, "lte", "Make the new limit AED 950,000 inclusive.", "lte"),
+        ("lte", 800000, "lt", "Strictly less than AED 950,000 please.", "lt"),
+        ("lt", 800000, "clear", "Drop the budget filter.", None),
+    ):
+        memory = ConversationMemory(None)
+        memory.set_dialogue_state({
+            "action": "search", "place": "Motor City", "beds": 1,
+            "budget_aed": old_amount, "strict_budget": True, "search_budget_operator": old_op,
+            "ready_only": True, "search_property_type": "apartment", "offset": 3,
+            "exclude_names": ["Lower"],
+        })
+        cap = None if edit == "clear" else 950000
+        plan = decision("search", route="project_browse", task_relation="continue", scope="continue",
+                        place="Motor City", budget_aed=cap, record_limit=3,
+                        constraints=[{"field": "budget_aed", "operation": edit, "value": str(cap) if cap else ""}])
+        calls.clear()
+        turn = asyncio.run(run._execute_plan_action(question, {"conversation_memory": memory}, plan))
+        state = memory.get_dialogue_state()
+        assert state["search_budget_operator"] == expected, question
+        assert state["strict_budget"] is bool(expected)
+        assert state["budget_aed"] == cap
+        assert len(calls) == 1 and not calls[0][1]
+        filters = calls[0][0]
+        assert filters["ready_only"] and filters["bedrooms"] == 1 and filters["property_types"] == ["apartment"]
+        assert filters.get("max_price") == cap and bool(filters.get("strict_budget")) is bool(expected)
+        assert bool(filters.get("exclusive_max_price")) is (expected == "lt")
+        ids = [p["id"] for p in turn["structured_summary"]["projects"]]
+        assert ids == {"lt": ["Lower"], "lte": ["Lower", "Exact"], None: ["Lower", "Exact", "Higher"]}[expected]
+
+
+def test_two_empty_budget_searches_only_skip_retry_for_a_fresh_changed_cap(monkeypatch):
+    import run
+    from app.memory.conversation_memory import ConversationMemory
+
+    catalog = setup(monkeypatch, run)
+    monkeypatch.setattr(catalog, "developers_in_question", lambda question: [])
+    monkeypatch.setattr(catalog, "agent_projects", lambda *args, **kwargs: ([], 0))
+    for stale, next_cap, attempts in ((False, 290000, 1), (True, 290000, 2), (False, 310000, 2)):
+        memory = ConversationMemory(None)
+        memory.set_dialogue_state({"action": "search", "place": "Motor City", "beds": 1,
+                                   "ready_only": True, "budget_aed": 310000, "strict_budget": True,
+                                   "search_budget_operator": "lt", "search_property_type": "apartment"})
+        old = run._execute_search_from_state("Show matching apartments", memory)
+        memory.turns = [{"user_question": "Show matching apartments", "answer": old["fast_answer"]}]
+        calls = []
+
+        async def prepare(question, *args, **kwargs):
+            calls.append(memory.get_dialogue_state()["place"])
+            memory.patch_dialogue_state({"budget_aed": next_cap})
+            return old if stale else run._execute_search_from_state(question, memory)
+
+        monkeypatch.setattr(run, "_prepare_chat_turn_once", prepare)
+        turn = asyncio.run(run._prepare_chat_turn("Change the amount and keep the other filters",
+                                                 {"conversation_memory": memory}, "en"))
+        assert len(calls) == attempts
+        if attempts == 1:
+            assert "Motor City" in turn["fast_answer"] and "under AED 290,000" in turn["fast_answer"]
+
+
+def test_single_area_edit_requires_a_matching_catalog_page_before_skipping_retry(monkeypatch):
+    import run
+    from app.memory.conversation_memory import ConversationMemory
+    answer = "These two apartments match the selected area and bedroom filters at the recorded price."
+    for saved_cap, is_page, expected_calls in [(1750000, True, 1), (1500000, True, 2), (1750000, False, 2)]:
+        memory = ConversationMemory(None)
+        memory.turns = [{"user_question": "Show matching projects", "answer": answer}]
+        memory.set_dialogue_state({"action": "search", "place": "Motor City", "beds": 1,
+                                   "ready_only": True, "budget_aed": 1500000})
+        calls = []
+
+        async def prepare(*args, **kwargs):
+            calls.append(memory.get_dialogue_state().get("place"))
+            memory.patch_dialogue_state({"budget_aed": 1750000})
+            memory.project_browse = {"scope": {**memory.get_dialogue_state(), "budget_aed": saved_cap}}
+            turn = run._fast_answer(args[0], answer)
+            turn["retrieval_result"] = {"_catalog_page": is_page}
+            turn["structured_summary"].update(search_page={"more": False}, catalog_place="Motor City",
+                                              projects=[{"id": "test", "price": 1400000}])
+            return turn
+
+        monkeypatch.setattr(run, "_prepare_chat_turn_once", prepare)
+        asyncio.run(run._prepare_chat_turn("Increase the cap to 1.75m but keep everything else",
+                                           {"conversation_memory": memory}, "en"))
+        assert len(calls) == expected_calls
+        if expected_calls == 1:
+            assert memory.get_dialogue_state()["beds"] == 1 and memory.get_dialogue_state()["ready_only"]
 
 
 def test_scoped_edit_with_the_same_matches_keeps_its_verified_scope(monkeypatch):

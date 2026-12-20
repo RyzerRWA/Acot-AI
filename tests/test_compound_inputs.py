@@ -59,6 +59,102 @@ def test_purchase_balance_to_mortgage_to_cash_flow_through_executor():
     assert "principal and interest" not in answer
 
 
+def test_fresh_cash_allocation_to_emi_and_rent_keeps_verified_inputs():
+    import time
+    import run
+    memory = run.ConversationMemory(llm_client=None)
+
+    def ask(question, metric, **operands):
+        plan = dict(_strategy("purchase_cash_scenario", **operands), route="buyer_calculation",
+                    requested_metric=metric, task_relation="continue" if memory.finance_scenario else "new")
+        turn = asyncio.run(run._execute_plan_action(question, {"conversation_memory": memory}, plan))
+        assert turn and turn["verified_calculation"] and turn["action_status"] == "verified"
+        turn["conversation_memory"] = memory
+        run._finalize_acot_turn(turn, turn["fast_answer"], time.perf_counter(), defer_freshness=True)
+        return turn["fast_answer"]
+
+    answer = ask("I have AED 750,000 in cash. Keep AED 150,000 aside for emergencies and assume "
+                 "a 30% down payment. What property price can I afford?", "affordable_purchase_price",
+                 available_cash=(750000, "AED 750,000 in cash"),
+                 reserve_aed=(150000, "AED 150,000 aside for emergencies"), deposit_pct=(30, "30% down payment"))
+    assert "AED 2,000,000" in answer and "AED 600,000" in answer
+    assert memory.finance_scenario["scenario_results"]["remaining_balance_aed"] == "1400000"
+    # The captured continuation had no operands, despite explicit rate and term.
+    answer = ask("If I finance the remaining amount at 4.25% annual interest for 20 years, "
+                 "what will my monthly EMI be?", "monthly_emi")
+    assert "AED 8,669.28" in answer
+    answer = ask("Suppose the annual rent is AED 135,000 and annual operating expenses are AED 22,000. "
+                 "Will the rent cover my EMI? Explain my monthly cash flow.", "monthly_cash_flow_after_emi",
+                 annual_rent=(135000, "annual rent is AED 135,000"),
+                 annual_expenses=(22000, "annual operating expenses are AED 22,000"))
+    assert "surplus" in answer and "AED 747.39" in answer
+    assert memory.finance_scenario["strategy_inputs"] == {
+        "available_cash": "750000", "reserve_aed": "150000", "deposit_pct": "30",
+        "mortgage_rate_pct": "4.25", "mortgage_years": "20", "annual_rent": "135000",
+        "annual_expenses": "22000"}
+
+
+def test_fresh_cash_percentage_reserve_and_unrelated_prior_scenario():
+    from app.answers.finance_calc import strategy_comparison
+    previous = {"kind": "purchase_cash_scenario", "strategy_inputs": {
+        "available_cash": "900000", "reserve_aed": "80000", "mortgage_years": "25"}}
+    plan = dict(_strategy(previous["kind"], available_cash=(500000, "AED 500k"),
+                          reserve_pct=(10, "10%"), deposit_pct=(25, "25%")), task_relation="new")
+    update = {}
+    q = "With AED 500k savings, reserve 10% and put down 25%. What price can I afford?"
+    assert "1,800,000" in strategy_comparison(q, plan, previous, update=update)
+    assert update["strategy_inputs"] == {"available_cash": "500000", "reserve_pct": "10", "deposit_pct": "25"}
+    swapped = _strategy(previous["kind"], available_cash=(500000, "AED 500k"),
+                        deposit_pct=(10, "10%"), reserve_pct=(25, "25%"))
+    assert strategy_comparison(q, swapped) is None
+
+
+@pytest.mark.parametrize("text, fields", [
+    ("reserve AED 40k and keep 10% aside", dict(reserve_aed=(40000, "AED 40k"), reserve_pct=(10, "10%"))),
+    ("reserve AED 500k", dict(reserve_aed=(500000, "AED 500k"))),
+    ("transfer fees of 4%", dict(deposit_pct=(4, "4%"))),
+    ("deposit of 100%", dict(deposit_pct=(100, "100%"))),
+    ("deposit of -20%", dict(deposit_pct=(20, "20%"))),
+    ("deposit 25% plus another AED 15k", dict(deposit_pct=(25, "25%"))),
+    ("reserve AED 50k", dict(reserve_aed=(5000, "AED 50k"))),
+])
+def test_new_cash_scenario_rejects_conflicting_or_unconfirmed_allocation(text, fields):
+    from app.answers.finance_calc import strategy_comparison
+    plan = _strategy("purchase_cash_scenario", available_cash=(500000, "AED 500k"), **fields)
+    update = {}
+    assert strategy_comparison("Cash AED 500k, " + text, plan, update=update) is None
+    assert not update
+
+
+def test_missing_mortgage_operands_need_a_single_unambiguous_loan():
+    from app.answers.finance_calc import strategy_comparison
+    family = "purchase_cash_scenario"
+    previous = {"kind": family, "strategy_inputs": {
+        "available_cash": "500000", "reserve_pct": "10", "deposit_pct": "25"}}
+    plan = dict(_strategy(family), task_relation="continue", requested_metric="monthly_emi")
+    question = "Monthly EMI on the balance for 15 years at an annual interest rate of 5%?"
+    update = {}
+    assert "1,350,000" in strategy_comparison(question, plan, previous, update=update)
+    assert update["strategy_inputs"]["mortgage_years"] == "15"
+    partial = dict(plan, operands=[{"field": "mortgage_years", "basis": "15 years", "value": 15}])
+    assert strategy_comparison(question, partial, previous) == strategy_comparison(question, plan, previous)
+    partial["operands"][0]["value"] = 30
+    assert strategy_comparison(question, partial, previous) is None
+    assert strategy_comparison(question, dict(plan, task_relation="new"), previous) is None
+    assert strategy_comparison(question, plan, None) is None
+    for q in ("Mortgage over 20 years at 3% or 4% interest?",
+              "EMI at 5% monthly interest over 20 years?", "5% annual rent over 20 years?",
+              "EMI for a new AED 900k loan at 4% interest over 20 years?",
+              "EMI at 4% interest over 25 years with a rate reset?",
+              "At 4% interest, EMI over 15 years versus 20 years?",
+              "Monthly EMI for a deposit of 5% over 20 years?",
+              "EMI with a rental rate of 5% over 20 years?",
+              "EMI at 4% interest over 20 years, interest-only?"):
+        staged = {}
+        assert strategy_comparison(q, plan, previous, update=staged) is None
+        assert not staged
+
+
 def test_conditional_financing_needs_verified_roles_units_and_scope():
     from app.answers.finance_calc import strategy_comparison
     kind = "purchase_cash_scenario"
@@ -80,6 +176,119 @@ def test_conditional_financing_needs_verified_roles_units_and_scope():
         flow = edit(annual_rent=(9000, rent), annual_expenses=(5000, costs))
         assert strategy_comparison(f"{rent} and {costs}", flow, saved) is None
     assert strategy_comparison("Annual rent AED 9000", edit(annual_rent=(9000, "Annual rent AED 9000")), saved) is None
+
+
+def test_handover_missing_inputs_readback_and_signed_edit():
+    from app.answers.finance_calc import handover_scope, strategy_comparison
+    plan = dict(requested_action="calculate", calculation="handover_break_even", route="buyer_calculation",
+                task_relation="new", operands=[])
+    q = "Off-plan home for AED 1.35m against a completed home costing AED 1,650,000, with delivery in two years."
+    state = {}
+    assert "150,000" in strategy_comparison(q, handover_scope(q, plan, None), update=state)
+    assert not plan["operands"]
+    assert state["strategy_inputs"] == {"ready_price": "1650000", "alternative_price": "1350000", "wait_years": "2"}
+    recall = dict(plan, task_relation="continue", result_mode="reuse", evidence_sources=["conversation"])
+    assert "150,000" in strategy_comparison("What was the annual threshold?", recall, state)
+    for text in ("How about six months earlier?", "What about 3 years?", "What about AED 750k?"):
+        assert strategy_comparison(text, recall, state) is None
+    edit = dict(plan, task_relation="continue", operands=[
+        {"field": "add_wait_months", "value": -4, "basis": "four months"}])
+    new = {}
+    earlier = "Handover four months earlier."
+    assert "180,000" in strategy_comparison(earlier, handover_scope(earlier, edit, state), state, update=new)
+    assert new["strategy_inputs"]["wait_months"] == "20"
+    assert edit["operands"][0]["value"] == -4
+    later = "Handover four months later."
+    assert strategy_comparison(later, handover_scope(later, edit, state), state) is None
+
+
+def test_handover_omissions_require_unique_prices_roles_and_period():
+    from app.answers.finance_calc import handover_scope, strategy_comparison
+    plan = dict(requested_action="calculate", calculation=None, route="delegate", task_relation="new",
+                requested_metric="break_even_rental_income", operands=[])
+    q = "Ready apartment costing AED 2 million with an off-plan apartment costing AED 1.7 million, handed over in 30 months."
+    resolved = handover_scope(q, plan, None)
+    assert resolved["calculation"] == "handover_break_even" and not plan["calculation"]
+    assert "120,000" in strategy_comparison(q, resolved)
+    for fields in (dict(requested_metric="gross_yield"), dict(requested_action="search"),
+                   dict(calculation="purchase_cash_scenario"), dict(evidence_sources=["sales"]),
+                   dict(task_relation="continue"), dict(actions=[{"requested_action": "calculate"}])):
+        other = dict(plan, **fields)
+        assert handover_scope(q, other, None) is other
+    for bad in (q.replace("off-plan", "ready"), q.replace("handed over", "mortgage ends"),
+                q.replace("costing", "deposit of"), q + " Or 36 months?",
+                q + " Include AED 5000 costs.", q.replace("2 million", "2,00,0")):
+        staged = {}
+        assert handover_scope(bad, plan, None) is plan
+        assert strategy_comparison(bad, plan, update=staged) is None
+        assert not staged
+    conflict = dict(plan, operands=[dict(field="ready_price", value=2100000, basis="Ready apartment costing AED 2 million")])
+    assert handover_scope(q, conflict, None) is conflict
+
+
+def test_handover_scope_checks_direction_against_original_quote():
+    from app.answers.finance_calc import handover_scope, strategy_comparison
+    state = dict(kind="handover_break_even", strategy_inputs={
+        "ready_price": "1850000", "alternative_price": "1550000", "wait_months": "30"})
+    for quote, question in [("6 महीने पहले", "अगर हैंडओवर 6 महीने पहले हो तो क्या होगा?"),
+                            ("six months earlier", "What if it is handed over six months earlier?")]:
+        plan = dict(requested_action="calculate", route="buyer_calculation", calculation=state["kind"],
+                    task_relation="continue", operands=[dict(field="add_wait_months", value=6, basis=quote)])
+        fixed = handover_scope(question, plan, state)
+        assert fixed["operands"][0]["field"] == "subtract_wait_months"
+        assert plan["operands"][0]["field"] == "add_wait_months"
+        assert "150,000" in strategy_comparison(question, fixed, state)
+        assert handover_scope(question, plan, None) is plan
+        assert handover_scope(question + " Or eight months later?", plan, state) is plan
+        assert handover_scope(question.replace(quote, "not " + quote), plan, state) is plan
+
+
+def test_handover_revisions_preserve_prices_and_rebase_across_languages():
+    from copy import deepcopy
+    from app.answers.finance_calc import strategy_comparison
+    kind = "handover_break_even"
+    state = dict(kind=kind, strategy_inputs={"ready_price": "1850000", "alternative_price": "1550000",
+                                             "wait_months": "24"})
+    for text, basis, change, amount, total in [
+        ("Agar 6 months aur delay ho, kitna rent?", "6 months aur delay", "add_wait_months", 6, 30),
+        ("Allow for six additional months.", "six additional months", "add_wait_months", 6, 36),
+        ("अगर हैंडओवर ४ महीने पहले हो?", "४ महीने पहले", "subtract_wait_months", 4, 32),
+        ("What about a 4-month delay?", "4-month", "add_wait_months", 4, 36),
+        ("Handover 6 mahine pehle ho toh?", "6 mahine", "subtract_wait_months", 6, 30),
+        ("अगर ६ महीने की देरी हो?", "६ महीने", "add_wait_months", 6, 36),
+        ("Change the total to 20 months.", "20 months", "wait_months", 20, 20),
+    ]:
+        plan = dict(_strategy(kind, **{change: (amount, basis)}), task_relation="continue")
+        before = deepcopy(state)
+        new = {}
+        reply = strategy_comparison(text, plan, state, update=new)
+        assert state == before
+        assert reply and f"{total} months" in reply
+        assert new["strategy_inputs"] == {**state["strategy_inputs"], "wait_months": str(total)}
+        assert float(new["scenario_results"]["annual_net_rent_threshold_aed"]) == pytest.approx(3600000 / total)
+        state = new
+
+
+@pytest.mark.parametrize("text,field,basis", [
+    ("6 months aur delay", "wait_months", "6 months"),
+    ("6 mahine pehle", "add_wait_months", "6 mahine"),
+    ("Not a 6-month delay", "add_wait_months", "6-month delay"),
+    ("6 more months earlier", "add_wait_months", "6 more months earlier"),
+    ("6 additional years", "add_wait_months", "6 additional years"),
+    ("6 months or 10 months later", "add_wait_months", "6 months"),
+    ("6 additional months", "subtract_wait_months", "6 additional months"),
+    ("6 months", "add_wait_months", "6 months"),
+    ("6 months earlier", "subtract_wait_months", "6 months earlier"),
+])
+def test_uncertain_handover_edit_cannot_overwrite_verified_scenario(text, field, basis):
+    from app.answers.finance_calc import strategy_comparison
+    kind = "handover_break_even"
+    state = dict(kind=kind, strategy_inputs={"ready_price": "1850000", "alternative_price": "1550000",
+                                             "wait_months": "6"})
+    update = {}
+    plan = dict(_strategy(kind, **{field: (6, basis)}), task_relation="continue")
+    assert strategy_comparison(text, plan, state, update=update) is None
+    assert not update and state["strategy_inputs"]["wait_months"] == "6"
 
 
 def test_duration_changes_rebase_after_each_accepted_turn():
@@ -455,6 +664,51 @@ def test_portfolio_rental_scope_is_opt_in_and_preserves_studio(monkeypatch):
     assert queries[0][1] == (["example"], 0) and "btrim(property_type)" not in queries[0][0]
     assert queries[1][1] == (["example"], "apartment", 0) and "btrim(property_type)" in queries[1][0]
     assert queries[2][1] == (["example"], "townhouse", 3) and "townhouse.location_key" in queries[2][0]
+
+
+def test_parallel_portfolio_preserves_order_evidence_and_session_context(monkeypatch):
+    from contextvars import ContextVar
+    from threading import Event, get_ident
+    from app.answers import intent_turns
+    from app.answers.finance_calc import strategy_comparison
+    from app.database import postgres
+    from app.retrieval.evidence_capture import capture_evidence, record_evidence
+
+    session = ContextVar("test_session")
+    session.set("buyer-one")
+    parent = get_ident()
+    second = Event()
+    stats = dict(pool_max=3, pool_available=1, pool_size=1, requests_waiting=0)
+    monkeypatch.setattr(postgres, "_pool", SimpleNamespace(get_stats=lambda: stats))
+
+    def fetch(filters, **kwargs):
+        assert session.get() == "buyer-one"
+        beds = filters["bedrooms"]
+        if stats["requests_waiting"] or stats["pool_max"] == 1:
+            assert get_ident() == parent
+        elif beds == 0:
+            assert second.wait(3), "The second independent read never started"
+        record_evidence("cohort", {"beds": beds})
+        if beds:
+            second.set()
+        return [dict(name=f"Home {beds}", location_key=str(beds), price=filters["max_price"],
+                     median_rent_aed=60000, sales_count=12, rent_contracts=7)]
+
+    monkeypatch.setattr(intent_turns, "_verified_recommendation_pool", fetch)
+    plan = _strategy("portfolio_split", total_budget=(2400000, "AED 2.4m"), unit_count=(2, "two studios"))
+    def compare():
+        update = {}
+        with capture_evidence() as receipts:
+            answer = strategy_comparison("AED 2.4m for two studios or a spacious 3BR apartment?", plan, update=update)
+        return answer, receipts, update
+    result = compare()
+    assert result[0].index("Home 0") < result[0].index("Home 3")
+    assert [r["data"]["beds"] for r in result[1] if r["source"] == "cohort"] == [0, 3]
+    assert result[1][-1]["source"] == "portfolio_examples"
+    stats["requests_waiting"] = 1
+    assert compare() == result
+    stats.update(requests_waiting=0, pool_max=1)
+    assert compare() == result
 
 
 def test_portfolio_compares_matched_unit_categories_and_preserves_partial(monkeypatch):

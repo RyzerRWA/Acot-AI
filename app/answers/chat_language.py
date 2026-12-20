@@ -52,7 +52,19 @@ def uses_hindi(text: str) -> bool:
 
 
 def reply_language(question: str, preference: str | None) -> str:
-    return preference if preference in {"en", "hi"} else "hi" if uses_hindi(question) else "en"
+    if preference in {"en", "hi"}:
+        return preference
+    # A customer's explicit output language can differ from the language of the question.
+    request = re.search(
+        r"(?:^|[.!?;,।]\s*|\b(?:and|please|could you|can you)\s+)(?:please\s+)?"
+        r"(?:answer|respond|reply|explain|summarize|write)"
+        r"(?:\s+(?:this|that|it|to me))?\s+in\s+(?:(?:plain|simple|clear)\s+)?"
+        r"(english|hindi)(?=\s*(?:please\b|only\b|[.!?,;।]|$))",
+        question or "", re.I,
+    )
+    if request:
+        return "en" if request[1].casefold() == "english" else "hi"
+    return "hi" if uses_hindi(question) else "en"
 
 
 def simple_search_question(question: str) -> str | None:
