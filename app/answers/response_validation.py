@@ -139,11 +139,38 @@ def _section(value, budget, *, depth=7, **limits):
     return (result if result is not None else default), truncated
 
 
+# These receipts contain interpreted market cohorts and applied filters.
+# Raw SQL, arbitrary retrieved prose and previous answer text stay out of this section.
+_ANSWER_EVIDENCE_SOURCES = {
+    "project_search_leases", "project_search_scope", "villa_alternative_communities", "scoped_project_market_comparison",
+    "area_market_comparison", "area_yield_ranking", "recommendation_project_cohorts",
+    "recommendation_family_area_cohorts", "purchase_community_shortlist",
+}
+
+
+def writer_market_evidence(receipts):
+    """Use complete, bounded receipts so figures keep their filters and units."""
+    selected = []
+    remaining = 6500
+    for receipt in receipts:
+        if receipt.get("source") not in _ANSWER_EVIDENCE_SOURCES or not receipt.get("data"):
+            continue
+        safe = _bounded(receipt, length=500, items=25, depth=12)
+        size = len(json.dumps(safe, ensure_ascii=False))
+        if size <= remaining:
+            selected.append(safe)
+            remaining -= size
+    return selected
+
+
 def conversation_context(memory):
     turns = (getattr(memory, "turns", None) or [])[-6:]
     fields = ("user_question", "answer", "intent_attempt", "buyer_statements")
     return {
         "recent_turns_order": "newest_first",
+        **({"confirmed_shortlist": shortlist} if (shortlist := next((
+            t["intent_attempt"] for t in reversed(turns)
+            if (t.get("intent_attempt") or {}).get("shortlist")), None)) else {}),
         "state": memory.get_dialogue_state() if hasattr(memory, "get_dialogue_state") else {},
         "buyer_brief": getattr(memory, "buyer_brief", None),
         "recent_turns": [{"turns_ago": age, **{key: row[key] for key in fields if key in row}}
@@ -202,6 +229,8 @@ def evaluation_payload(question, prior, prepared, answer, language):
         browse_fields = ("name", "id", "key", "community", "sub_community", "developer_name", "developer",
                          "price", "price_kind", "last_sold_on", "last_sale", "bedroom_min", "bedroom_max",
                          "handover_time", "status", "project_status", "sale_evidence_scoped", "size_min", "size_max", "size_sqft")
+        if prepared.get("project_search_leases"):
+            browse_fields += ("median_rent_aed", "rent_contracts")
 
         def compact_projects(section):
             return {**section, "projects": [
@@ -215,6 +244,15 @@ def evaluation_payload(question, prior, prepared, answer, language):
         prepared.get("response_judge_requirements", prepared.get("requirements") or ()), answer, prepared)]
     documents = _document_evidence(prepared.get("documents") or retrieval.get("documents"))
     handler_evidence = prepared.get("response_judge_evidence") or {}
+    if contract := prepared.get("_turn_contract"):
+        handler_evidence = {"execution_coverage": contract.evidence_status(prepared), **handler_evidence}
+        receipts = handler_evidence.get("retrieval_receipts") or ()
+        if not documents and any(
+                r.get("source") in _ANSWER_EVIDENCE_SOURCES for r in receipts):
+            # Keep the executor's actual cohorts before raw samples (which
+            # may use unrelated windows for card enrichment).
+            handler_evidence["retrieval_receipts"] = sorted(
+                receipts, key=lambda r: r.get("source") not in _ANSWER_EVIDENCE_SOURCES)
     official = any(doc.get("document_type") == "official_document" and doc.get("document_url")
                    for doc in documents)
     if official:
@@ -243,6 +281,14 @@ def evaluation_payload(question, prior, prepared, answer, language):
         data = receipt.get("data")
         if not isinstance(data, dict):
             continue
+        if receipt.get("source") == "recommendation_family_area_cohorts" and data.get("areas"):
+            state = (prior or {}).get("state") or {}
+            if state.get("kind") == "family_areas" and state.get("exclude_names"):
+                # _remember_recommend_state stores the previous example project
+                # names here, even for a refinement of the community shortlist.
+                state = dict(state)
+                state["previous_page_project_names"] = state.pop("exclude_names")
+                prior = {**prior, "state": state}
         if receipt.get("source") == "project_search_scope" and displayed.get("search_page"):
             page = data.get("pagination") or {}
             state = (prior or {}).get("state") or {}
@@ -265,13 +311,20 @@ def evaluation_payload(question, prior, prepared, answer, language):
                     checks["recorded_price_gaps"] = _bounded(gaps)
     checks["conflicts"] = deterministic_conflicts(
         {**prepared, "question": question}, answer, requirements=requirements, checks=checks)
+    router = prepared.get("response_judge_router") or {}
+    if any(item.get("_budget_span") for item in router.get("actions") or () if isinstance(item, dict)):
+        # Prioritize the verified independent filters within the existing field
+        # bound. The previous area is history, not a filter on these searches.
+        router = {"actions": router["actions"], **router}
     return {
         "question": _bounded(question, length=7000),
         "conversation": _section(prior, 7400, length=1400)[0],
-        "router": _bounded(prepared.get("response_judge_router") or {}, length=1100, items=20),
+        "router": _bounded(router, length=1100, items=20),
         "handler": prepared.get("advice_kind") or prepared.get("question_type"),
         "evidence": {
             **{key: section for key, (section, _) in evidence_sections.items()},
+            **({"market_evidence_given_to_writer": prepared["writer_market_evidence"]}
+               if prepared.get("writer_market_evidence") else {}),
             "bounded_sections": [key for key, (_, truncated) in evidence_sections.items() if truncated],
             "retrieved_passages": _bounded(prepared.get("context") or "", length=7000),
             "lookup_error": bool((prepared.get("timing_ms") or {}).get("evidence_lookup_error")) or any(
@@ -351,6 +404,25 @@ def _financial_conflicts(prepared, answer):
                               r"monthly (surplus|shortfall)\b", text)
         if conclusion and (flow == 0 or (conclusion[1] == "surplus") != (flow > 0)):
             return ["The surplus or shortfall contradicts the verified monthly cash flow."]
+    if kind == "rental_return_scenario":
+        prior = scenario.get("previous_scenario_results") or {}
+        plain = re.sub(r"[*_]", "", text).translate(_DIGITS)
+        for match in re.finditer(
+                r"\b(gross|net)(?: annual| rental)* yield(?! including)(?:\s+on purchase price)?"
+                r"\s*(?:is|of|:|\|)\s*([+-]?\d+(?:\.\d+)?)\s*%", plain):
+            field = f"{match[1]}_yield"
+            expected = _decimal((prior if "|" in match[0] and prior else results).get(field))
+            if expected is not None and abs(Decimal(match[2]) - expected * 100) > Decimal("0.005"):
+                return ["The stated yield uses a different value or basis from the verified rental calculation."]
+        for match in re.finditer(
+                r"\|\s*(gross|net) yield\s*\|\s*([+-]?\d+(?:\.\d+)?)%\s*\|\s*([+-]?\d+(?:\.\d+)?)%\s*\|",
+                plain):
+            field = f"{match[1]}_yield"
+            if prior and any(
+                    (expected := _decimal(source.get(field))) is not None
+                    and abs(Decimal(value) - expected * 100) > Decimal("0.005")
+                    for value, source in ((match[2], prior), (match[3], results))):
+                return ["The comparison labels or values do not match the verified previous and revised yields."]
     return []
 
 
@@ -373,6 +445,12 @@ def _comparison_conflicts(prepared, answer, receipts):
                 tables.append((names, data["sales"], {"median recorded sale": "value", "recorded sales": "count"}))
             if names and data.get("lease_value_statistic") and len(names) == len(data.get("figures") or ()):
                 tables.append((names, data["figures"], {"median annual rent": "median", "registered contracts": "count"}))
+        elif source == "project_search_leases":
+            rows = data.get("rows") or []
+            tables.append(([row.get("project") for row in rows], rows, {
+                "median annual rent": "median_annual_rent", "contracts": "contracts",
+                "registered contracts": "contracts", "median recorded sale": "median_sale_12mo",
+            }))
         elif source == "area_market_comparison":
             for key, mapping in (
                 ("sales_rows", {"median sale price": "median_sale_price", "recorded sales": "sales_count"}),
@@ -425,6 +503,12 @@ def deterministic_conflicts(prepared, answer, *, requirements=None, checks=None)
     records = summary.get("transactions") or []
     action = route.get("requested_action") or route.get("route")
     if action == "search" and summary.get("search_page") and not summary.get("budget_miss"):
+        if leases := prepared.get("project_search_leases"):
+            page = summary.get("projects") or []
+            if [r.get("key") for r in page] != [r.get("key") for r in leases.get("rows") or ()]:
+                conflicts.append("The rental evidence does not match the displayed project identities and order.")
+            if summary["search_page"].get("bedrooms") != leases.get("bedrooms"):
+                conflicts.append("The registered rents use a different bedroom category from the search.")
         scopes = [row["data"] for row in receipts if row.get("source") == "project_search_scope" and row.get("data")]
         if len(scopes) == 1:
             filters = scopes[0].get("filters") or {}
@@ -544,6 +628,11 @@ def verified_template_verdict(prepared, answer, payload, reviewed):
         return None
     if answer != review_text(prepared.get("fast_answer") or ""):
         return None
+    if prepared.get("execution_contract") == "rental_return_rent_period_required":
+        from app.answers.finance_calc import unqualified_rental_amount
+
+        if unqualified_rental_amount(payload["question"]) is not None:
+            return "VALID_LIMITATION"
     handler = prepared.get("advice_kind")
     receipts = (prepared.get("response_judge_evidence") or {}).get("retrieval_receipts") or []
     plan = prepared.get("response_judge_router") or {}

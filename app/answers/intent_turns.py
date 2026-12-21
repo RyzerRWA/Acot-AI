@@ -317,7 +317,8 @@ def recommend_data_turn(question: str, conversation_memory=None, route: dict | N
     if turn is not None:
         projects = (turn.get("structured_summary") or {}).get("projects") or []
         _remember_recommend_state(conversation_memory, route, projects)
-        if kind == "community_shortlist" and hasattr(conversation_memory, "patch_dialogue_state"):
+        if (kind in {"community_shortlist", "family_areas"} and turn["structured_summary"].get("community")
+                and hasattr(conversation_memory, "patch_dialogue_state")):
             names = [row["name"] for row in turn["structured_summary"]["community"]]
             conversation_memory.patch_dialogue_state({"last_result": {"communities": names}})
         if kind == "filtered" and projects:
@@ -401,7 +402,7 @@ def _open_best_turn(question: str, route: dict | None = None, conversation_memor
             lines.append(f"I couldn’t confirm a community with enough comparable records for {basis}. "
                          "Individual homes may still be available. Which requirement can you adjust?")
         turn = _turn(question, "\n".join(lines), [])
-        communities = [{"name": row["place"], "signals": row} for row in rows]
+        communities = [{"name": row["place"], "entity_type": "community", "signals": row} for row in rows]
         turn["structured_summary"]["community"] = communities
         turn["retrieval_result"]["structured_data"]["community"] = communities
         record_evidence("purchase_community_shortlist", {"metric": metric, "scope": scope, "areas": rows})
@@ -753,6 +754,8 @@ def _family_areas_turn(question: str, route: dict | None = None, conversation_me
     # Always re-read the latest message so kids/towers follow-ups re-rank.
     asked = family_area_focus(question)
     focus = merge_family_area_focus(question, route)
+    limit = (route or {}).get("limit") or 5
+    limit = limit if type(limit) is int and 1 <= limit <= 5 else 5
     budget = (route or {}).get("budget_aed")
     prefer_cheaper = bool(
         (route or {}).get("prefer_cheaper")
@@ -817,6 +820,7 @@ def _family_areas_turn(question: str, route: dict | None = None, conversation_me
             areas = fitting[:5]
         else:
             areas = areas[:5]
+    areas = areas[:limit]
     projects: list[dict] = []
     villa_first = bool(focus.get("want_villas") or focus.get("avoid_towers") or focus.get("kids"))
 
@@ -891,12 +895,16 @@ def _family_areas_turn(question: str, route: dict | None = None, conversation_me
             prefer_cheaper=prefer_cheaper,
             prefer_premium=prefer_premium,
         )
+        if focus.get("avoid_towers") or focus.get("kids"):
+            answer += ("\n\nVilla share compares completed sales. Building heights and the number "
+                       "of high-rises need a separate check.")
         from app.retrieval.evidence_capture import record_evidence
 
         record_evidence("recommendation_family_area_cohorts", {
             "window_months": 12,
             "existing_sales": "Recorded completed villa and apartment sales after sale quality filters",
             "existing_villas": "Villa sales within those completed sales",
+            "villa_sales": "All villa sales including off-plan. Entries labelled completed use existing_villas only.",
             "median_family_sale": "Median recorded sale price for completed homes with three or more bedrooms",
             "areas": [{key: area.get(key) for key in (
                 "area", "existing_sales", "existing_villas", "existing_villa_share", "existing_family_sales",

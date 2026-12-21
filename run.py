@@ -716,10 +716,12 @@ _REQUESTED_PROJECT_ROWS = re.compile(
     re.I,
 )
 _PAGE_QUANTITY = r"(?:\d{1,2}|" + "|".join(_SALE_QUANTITIES) + r")"
+_PAGE_CARDINAL = rf"\b(?:(?:next|another|following)\s+(?P<leading>{_PAGE_QUANTITY})|(?P<trailing>{_PAGE_QUANTITY})\s+(?:more|additional))"
 _PAGE_SIZE = re.compile(
-    rf"\b(?:(?:next|another|following)\s+(?P<leading>{_PAGE_QUANTITY})|(?P<trailing>{_PAGE_QUANTITY})\s+(?:more|additional))"
+    _PAGE_CARDINAL +
     r"(?=\s+(?:sales?|transactions?|deals?|records?|entries|projects?|developments?)\b|\s*[,.;!?]|\s*$)", re.I,
 )
+_CATALOG_PAGE_SIZE = re.compile(_PAGE_CARDINAL + r"(?=\s+(?:within|with|in|from|under|at|for|without|using)\b)", re.I)
 # Bedroom-only / "same but 2 beds" after an active sales task (no "sales" word needed).
 _SALES_SLOT_TWEAK = re.compile(
     r"\b(?:same|again|instead|also|but|now|what about|how about)\b|"
@@ -738,14 +740,15 @@ def _parse_sale_limit(question: str | None) -> int | None:
     return max(1, min(int(count) if count.isdecimal() else _SALE_QUANTITIES[count], 15))
 
 
-def _explicit_page_size(question):
+def _explicit_page_size(question, *, catalog=False):
     """Read a cardinal quantity only for an already validated continuation."""
     sizes = set()
-    for match in _PAGE_SIZE.finditer(question or ""):
-        value = (match["leading"] or match["trailing"]).casefold()
-        size = int(value) if value.isdecimal() else _SALE_QUANTITIES[value]
-        if size > 0:
-            sizes.add(min(size, 15))
+    for pattern in ((_PAGE_SIZE, _CATALOG_PAGE_SIZE) if catalog else (_PAGE_SIZE,)):
+        for match in pattern.finditer(question or ""):
+            value = (match["leading"] or match["trailing"]).casefold()
+            size = int(value) if value.isdecimal() else _SALE_QUANTITIES[value]
+            if size > 0:
+                sizes.add(min(size, 15))
     return next(iter(sizes)) if len(sizes) == 1 else None
 
 
@@ -1870,6 +1873,37 @@ def _handover_bound(text: str) -> dict | None:
     return {"min": year + 1} if later else {"min": year} if from_year else {"max": year - 1} if before else {"max": year}
 
 
+def _villa_community_alternatives(payload, place):
+    """Change only geography, and keep alternative evidence out of the requested page."""
+    from app.answers.plan_scope import candidate_cap_rows
+    from app.retrieval.propai_catalog import agent_projects, known_dubai_label, RECENT_SALE_MONTHS
+
+    def canonical(value):
+        return (known_dubai_label(value) or value).strip().casefold()
+
+    filters = {k: v for k, v in payload.items()
+               if k not in {"communities", "catalog_place_level", "catalog_area_targets"}}
+    filters.update(strict_budget=True, verify_recommendation_scope=True)
+    rows, _ = agent_projects(filters, limit=200, sort="cheapest")
+    seen = {canonical(area) for area in payload.get("communities") or [place]}
+    picks = []
+    for row in candidate_cap_rows(rows, filters["max_price"], bool(filters.get("exclusive_max_price"))):
+        area = str(row.get("community") or "").strip()
+        if (not area or canonical(area) in seen or not row.get("location_key")
+                or row.get("price_kind") != "recent_sale" or not row.get("sale_evidence_scoped")
+                or not row.get("name") or not (row.get("last_sold_on") or row.get("last_sale"))):
+            continue
+        seen.add(canonical(area))
+        picks.append({field: row.get(field) for field in (
+            "community", "name", "location_key", "price", "price_kind", "last_sold_on", "last_sale")})
+        if len(picks) == 3:
+            break
+    record_evidence("villa_alternative_communities", {
+        "outside_requested_area": place, "filters": filters, "sales_window_months": RECENT_SALE_MONTHS,
+        "measure": "median recorded villa sale price per example project", "alternatives": picks})
+    return picks
+
+
 def _execute_search_from_state(question, conversation_memory, *, more: bool = False, constraint_note=None,
                                page_size=None, preserve_browse=False):
     """Re-run project browse from dialogue_state slots."""
@@ -2044,6 +2078,25 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
     })
     if not rows:
         where = place or "Dubai"
+        if (empty_price_scope and not more and not skip and home_types == ["villa"]
+                and payload.get("communities") and not catalog_areas):
+            criteria = ", ".join(_applied_filters(payload, beds, None))
+            lines = [f"No projects in **{where}** matched the recorded sales filters ({criteria})."]
+            try:
+                alternatives = _villa_community_alternatives(payload, where)
+            except Exception:
+                logging.getLogger("acot.chat").exception("Villa alternative lookup failed")
+                alternatives = []
+                lines.append("The search for alternatives in other communities is temporarily unavailable.")
+            if alternatives:
+                lines.extend(["", f"**Alternatives outside {where}** with the same filters. "
+                              f"Each example shows its median recorded villa sale price over the last {RECENT_SALE_MONTHS} months.", ""])
+                lines.extend(f"- **{row['community']}** — {row['name']}, **AED {row['price']:,}**" for row in alternatives)
+            lines.extend(["", "These are historical sales. Confirm current asking prices and availability before viewing."])
+            turn = _fast_answer(question, "\n".join(lines), question_type="search")
+            turn["_empty_budget_lookup"] = (place, payload["max_price"], "lt" if payload.get("exclusive_max_price") else "lte")
+            turn["retrieval_result"]["_catalog_page"] = True
+            return turn
         if catalog_areas and not more:
             conversation_memory.project_browse = {"scope": state, "pages": pages, "cursor_start": cursor_start}
             filters = ", ".join(_applied_filters(payload, beds, place))
@@ -2147,6 +2200,12 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
         conversation_memory.project_browse = {"scope": saved, "pages": [*pages, [dict(row) for row in rows]]}
         if cursor_start:
             conversation_memory.project_browse["cursor_start"] = cursor_start
+        if (browse or {}).get("searches") and browse.get("search_ref"):
+            # Keep each sibling's filters and cursor. Store flat snapshots,
+            # never a recursive copy of the other searches.
+            searches = list(browse["searches"])
+            searches[browse["search_ref"] - 1] = dict(conversation_memory.project_browse)
+            conversation_memory.project_browse.update(searches=searches, search_ref=browse["search_ref"])
     return {
         "question": question,
         "standalone_question": question,
@@ -5259,7 +5318,52 @@ def _inclusive_cap_requested(question):
 
 
 def _keep_yield_cap(plan, memory, question):
-    """Resolve a kept price ceiling only from the last delivered budgeted ranking."""
+    """Bind an explicit budget reference or a refinement of the active ranking."""
+    if plan and plan.get("requested_action") == "area_rank" and (
+            plan.get("requested_metric") == "gross_yield" or plan.get("kind") == "best_yield"):
+        state = memory.get_dialogue_state() if hasattr(memory, "get_dialogue_state") else {}
+        last = state.get("last_result") or {}
+        constraints = plan.get("constraints") or ()
+        if any(c["field"] == "personal_budget_aed" for c in constraints):
+            plan = {**plan, "constraints": [
+                {**c, "field": "budget_aed"} if c["field"] == "personal_budget_aed" else c for c in constraints]}
+        edits = {c["field"]: c["operation"] for c in plan.get("constraints") or ()}
+        continuing = (state.get("action") == "area_rank" and last.get("metric") == "gross_yield"
+                      and plan.get("task_relation") == "continue")
+        if continuing:
+            plan = dict(plan)
+            for field, slot, edit in (("beds", "beds", "bedrooms"), ("record_limit", "limit", "record_limit"),
+                                      ("ready", "ready_only", "ready")):
+                if plan.get(field) is None and edits.get(edit) in (None, "keep"):
+                    plan[field] = state.get(slot)
+            plan["constraints"] = [c for c in plan.get("constraints") or () if not (
+                c["operation"] == "keep" and c["field"] in {"ready", "bedrooms", "record_limit"}
+                and str(c.get("value")).lower() in {"none", "", str(plan.get("beds" if c["field"] == "bedrooms" else c["field"])).lower()})]
+        referenced = bool(re.search(r"\b(?:my|our|same|previous|that)\s+(?:original\s+)?(?:budget|cap)\b", question, re.I))
+        if (parse_budget_aed(question) is None and edits.get("budget_aed") in (None, "keep", "lte", "lt", "set")
+                and (continuing or edits.get("budget_aed") == "keep" or referenced)):
+            from app.answers.buyer_context import purchase_context_values
+            amount = state.get("budget_aed") if continuing else None
+            if not amount and (referenced or edits.get("budget_aed") == "keep"):
+                amount = purchase_context_values(getattr(memory, "buyer_context", None))["budget_aed"]
+            if not amount and (referenced or edits.get("budget_aed") == "keep"):
+                amount = (getattr(memory, "buyer_brief", None) or {}).get("budget")
+            if not amount and (referenced or edits.get("budget_aed") == "keep"):
+                turns = getattr(memory, "turns", None) or []
+                amount = (turns[-1].get("intent_attempt") or {}).get("purchase_budget") if turns else None
+            if referenced and not amount and not plan.get("budget_aed"):
+                return {**plan, "_unresolved_cap": True}
+            caps = [c for c in plan.get("constraints") or () if c["field"] == "budget_aed"]
+            if (type(amount) is int and amount > 0 and plan.get("budget_aed") in (None, amount)
+                    and len(caps) <= 1 and all(c.get("value") in ("", None, str(amount), amount) for c in caps)):
+                op = last.get("operator", "lte") if continuing else "lte"
+                if edits.get("budget_aed") == "lt":
+                    op = "lt"
+                elif _inclusive_cap_requested(question):
+                    op = "lte"
+                return {**plan, "budget_aed": amount, "constraints": [
+                    *(c for c in plan.get("constraints") or () if c["field"] != "budget_aed"),
+                    {"field": "budget_aed", "operation": op, "value": str(amount)}]}
     if (not plan or plan.get("requested_action") != "area_rank"
             or plan.get("task_relation") != "continue"
             or plan.get("requested_metric") not in (None, "gross_yield")
@@ -5291,6 +5395,152 @@ def _keep_yield_cap(plan, memory, question):
         {"field": "budget_aed", "operation": cap["operator"], "value": str(cap["amount"])}]}
 
 
+def _bind_ranked_areas(plan, memory, question):
+    """Resolve positions only against the active typed result, never a project page."""
+    if not plan or not hasattr(memory, "get_dialogue_state") or plan.get("result_page"):
+        return plan
+    state = memory.get_dialogue_state()
+    group = state.get("last_result") or {}
+    names = group.get("communities") or []
+    if state.get("action") != "area_rank" or not names or group.get("metric") != "gross_yield":
+        return plan
+    action = plan.get("requested_action")
+    if plan.get("subject") not in (None, "unspecified", "area") or plan.get("project"):
+        return plan
+    positions = plan.get("result_positions") or []
+    if not positions and action == "area_comparison" and hasattr(memory, "_extract_ordinal_pair"):
+        positions = memory._extract_ordinal_pair(question) or []
+    if positions:
+        if (any(type(i) is not int or i < 1 or i > len(names) for i in positions)
+                or len(set(positions)) != len(positions)):
+            return {**plan, "_invalid_area_positions": True}
+        selected = [names[i-1] for i in positions]
+    else:
+        selected = [e["name"] for e in plan.get("entities") or () if e.get("kind") == "area"
+                    and e.get("role") in ("target", "reference") and e.get("name")]
+        if not selected and plan.get("place"):
+            selected = [plan["place"]]
+        if not selected and action == "search" and group.get("preferred") and plan.get("task_relation") in {"continue", "switch"}:
+            selected = [group["preferred"]]
+        if not selected or not all(name in names for name in selected):
+            return plan
+    if action not in {"area_comparison", "recommend", "search"}:
+        return plan
+    if action == "search" and len(selected) != 1:
+        return plan
+    implicit_choice = (action == "search" and selected == [group.get("preferred")]
+                       and selected[0].casefold() not in question.casefold())
+    if not positions and plan.get("task_relation") == "new" and not implicit_choice:
+        return plan
+    for entity in plan.get("entities") or ():
+        if entity.get("kind") == "project" or entity.get("role") in {"exclude", "replace"}:
+            return plan
+        name = str(entity.get("name") or "").strip()
+        if entity.get("kind") == "area" and name and name not in selected and name.casefold() in question.casefold():
+            # A planner can put a position label in both the target and position slots.
+            from app.answers.chat_language import BEDROOM_NUMBERS
+            from app.memory.conversation_memory import ConversationMemory
+            token = name.casefold().removeprefix("number ").lstrip("#")
+            position = int(token) if token.isdecimal() and len(token) <= 2 else (
+                ConversationMemory._ordinal_to_number(token) or BEDROOM_NUMBERS.get(token))
+            if position not in positions:
+                return plan
+    bound = {**plan, "subject": "area", "result_positions": [],
+             "entities": [e for e in plan.get("entities") or () if e.get("kind") != "area"] +
+                         [dict(kind="area", name=name, role="target") for name in selected],
+             "place": selected[0] if len(selected) == 1 else None}
+    if implicit_choice:
+        bound["task_relation"] = "switch"
+    if action == "search" and len(selected) == 1:
+        bound["_selected_ranked_area"] = selected[0]
+    edits = {c["field"]: c["operation"] for c in plan.get("constraints") or ()}
+    for field, value, edit in (("beds", state.get("beds"), "bedrooms"), ("ready", state.get("ready_only"), "ready"),
+                               ("home_type", group.get("home_type"), "property_type"),
+                               ("budget_aed", state.get("budget_aed"), "budget_aed")):
+        if bound.get(field) is None and edits.get(edit) in (None, "keep"):
+            bound[field] = value
+    if (action == "search" and len(selected) == 1 and bound.get("budget_aed")
+            and "budget_aed" not in edits and bound["budget_aed"] == state.get("budget_aed")):
+        bound["constraints"] = [*(bound.get("constraints") or ()), {
+            "field": "budget_aed", "operation": group["operator"], "value": str(bound["budget_aed"])}]
+    if action in {"area_comparison", "recommend"} and len(selected) >= 2:
+        bound["_rank_selection"] = selected
+    return bound
+
+
+def _ranked_area_comparison(question, memory, decision):
+    """Compare like-for-like facts from the displayed ranking only for an unchanged scope."""
+    from app.answers.plan_scope import normalize_scope_slots
+
+    state = memory.get_dialogue_state()
+    group = state["last_result"]
+    names = decision["_rank_selection"]
+    metrics = set(decision.get("requested_metrics") or ()) | {decision.get("requested_metric")}
+    # A planner may repeat active filters as "set". Check each assertion
+    # against the saved cohort rather than treating repetition as an edit.
+    slots = {"bedrooms": "beds", "budget_aed": "budget_aed", "property_type": "home_type",
+             "ready": "ready", "months": "months"}
+    for constraint in decision.get("constraints") or ():
+        op, field = constraint.get("operation"), constraint.get("field")
+        if field == "area" and op in {"set", "keep"} and constraint.get("value") in names:
+            continue
+        if field not in slots or (op not in {"set", "keep"} and not (
+                field == "budget_aed" and op == group["operator"])):
+            return None
+        if op == "keep" and not constraint.get("value"):
+            continue
+        try:
+            edited = normalize_scope_slots({"constraints": [{**constraint, "operation": "set"}]},
+                                           project_comparison=True)
+        except ValueError:
+            return None
+        expected = 12 if field == "months" else decision.get(slots[field])
+        if edited.get(slots[field]) != expected or ("beds" in edited and edited["beds"] != state.get("beds")):
+            return None
+    if (metrics - {None, "gross_yield", "gross_rental_yield", "rental_income", "rental_income_potential",
+                   "long_term_rental_income", "sale_statistics", "rental_statistics", "sale_count", "sales_count",
+                   "rental_contract_count",
+                   "investment_performance", "registered_rent", "median_annual_rent", "median_sale_price",
+                   "recorded_sale_price", "net_income", "net_rental_income"}
+            or decision.get("months") not in (None, 12) or decision.get("month") or decision.get("year")
+            or decision.get("beds") != state.get("beds") or decision.get("ready") != state.get("ready_only")
+            or decision.get("home_type") != group.get("home_type") or decision.get("budget_aed") != state.get("budget_aed")
+            or decision.get("developer") or decision.get("qualifiers")):
+        return None
+    rows = [row for row in group["rows"] if row["place"] in names]
+    if len(rows) != len(names):
+        return None
+    best = rows[0]
+    preferred = best["place"] if best["yield_pct"] > rows[1]["yield_pct"] else None
+    lead = (f"For rental income per dirham invested, I’d start with **{preferred}**. "
+            f"It led this group on historical gross yield at **{best['yield_pct']:.2f}%**."
+            if preferred else "The leading areas are tied on displayed gross yield.")
+    scope = ("completed " if state.get("ready_only") else "") + _beds_label(state.get("beds")) + "apartments"
+    if state.get("budget_aed"):
+        scope += f" screened by typical sale price {'below' if group['operator'] == 'lt' else 'at or below'} {_aed(state['budget_aed'])}"
+    counts = bool(metrics & {"sale_count", "sales_count", "rental_contract_count"})
+    if counts and not all("sales" in r and "rents" in r for r in rows):
+        return None
+    lines = [lead, "", "| Community | Typical sale | Annual rent | Gross yield |" +
+             (" Matched sales | Matched leases |" if counts else ""),
+             "| --- | ---: | ---: | ---: |" + (" ---: | ---: |" if counts else "")]
+    for r in rows:
+        lines.append(f"| {r['place']} | {_aed(r['price'])} | {_aed(r['rent'])} | {r['yield_pct']:.2f}% |"
+                     + (f" {r['sales']:,} | {r['rents']:,} |" if counts else ""))
+    method = ("The yield is the median of matched project and bedroom group yields."
+              if state.get("ready_only") or not state.get("budget_aed") else
+              "Yields compare typical rent with sale price by bedroom type, weighted by sales count.")
+    lines.extend(["", _yield_tradeoff(rows, capped=False), "",
+                  f"DLD recorded sales and registered rents for {scope}, last 12 months. {method}",
+                  "For long-term net income, compare service charges, maintenance and vacancy for each unit. "
+                  "These gross figures cannot establish future income or which home will earn more after costs."])
+    record_evidence("area_yield_ranking", {"rows": rows, "scope": scope, "months": 12, "method": method})
+    memory.set_dialogue_state({**state, "last_result": {**group, "selected": names, "preferred": preferred}})
+    turn = _fast_answer(question, "\n".join(lines), question_type="comparison")
+    turn["comparison_has_internal_evidence"] = True
+    return turn
+
+
 def _area_rank_turn(question, resolution):
     """Dubai areas ranked by rent, price or gross yield (apartments, last 12 months)."""
     from app.retrieval.propai_catalog import area_ranking
@@ -5301,7 +5551,7 @@ def _area_rank_turn(question, resolution):
     beds = resolution.get("beds")
     limit = resolution.get("limit") or 8
     budget = resolution.get("budget_aed")
-    if kind == "best_yield" and budget:
+    if kind == "best_yield" and budget and not resolution.get("ready"):
         from app.answers.analytical_context import comparison_bounds
         from app.answers.turn_resolve import market_today
         from app.retrieval.dld_query import _yield_rows
@@ -5352,11 +5602,16 @@ def _area_rank_turn(question, resolution):
                       "Check current asking prices, service charges and vacancy before buying."])
         turn = _fast_answer(question, "\n".join(lines))
         turn["_yield_cap"] = {"amount": budget, "operator": "lt" if exclusive else "lte", "limit": limit}
+        turn["_ranked_areas"] = [{"place": r["community"], "price": r["typical_price"],
+                                  "rent": r["typical_annual_rent"], "yield_pct": r["gross_yield_pct"]} for r in rows]
         return turn
-    rows = area_ranking(kind, beds=beds, limit=limit)
+    cap = (budget, resolution.get("exclusive", False)) if kind == "best_yield" and budget else None
+    rows = area_ranking(kind, beds=beds, limit=limit, **({"ready_cap": cap} if cap else {}))
     if kind == "best_yield":
         record_evidence("area_yield_ranking", {
-            "scope": {"place": "Dubai", "property_type": "apartment", "bedrooms": beds, "months": 12},
+            "scope": {"place": "Dubai", "property_type": "apartment", "bedrooms": beds, "months": 12,
+                      "ready": True, **({"project_bedroom_median_sale_aed": {
+                          "operator": "lt" if cap[1] else "lte", "value": budget}} if cap else {})},
             "method": "Match ready apartment sales to single-unit 11–13 month leases in the same area, "
                       "project and bedroom category. At least 3 sales and 3 leases per group. Report the "
                       "median of group yields, each median annual rent / median sale price. Price and rent "
@@ -5365,6 +5620,11 @@ def _area_rank_turn(question, resolution):
         })
     word, _, measure = _AREA_RANK_TEXT[kind]
     homes = f"{_beds_label(beds)}apartments" if beds is not None else "apartments"
+    if cap:
+        homes = f"completed {homes} with project and bedroom group medians {'below' if cap[1] else 'at or below'} {_aed(budget)}"
+    if not rows and cap:
+        return _fast_answer(question, f"No area met the evidence minimums for {homes} over the last 12 months. "
+                            "Each area needs at least 100 matched sales and 200 leases.")
     if not rows:
         return _fast_answer(question, "I don't have enough recorded data to rank areas for that.")
     def line(i, r):
@@ -5385,7 +5645,12 @@ def _area_rank_turn(question, resolution):
         note = takeaway + "\n\n" + note
     answer = (title + " (last 12 months):\n\n" + "\n".join(line(i, r) for i, r in enumerate(rows, 1))
               + "\n\n" + note)
-    return _fast_answer(question, answer)
+    turn = _fast_answer(question, answer)
+    if kind == "best_yield":
+        turn["_ranked_areas"] = rows
+        if cap:
+            turn["_yield_cap"] = {"amount": budget, "operator": "lt" if cap[1] else "lte", "limit": limit}
+    return turn
 
 
 def _top_projects_turn(question, resolution):
@@ -7946,6 +8211,91 @@ def _area_search_lead(decision, summary):
               "availability need separate confirmation.\n\n")
 
 
+async def _attach_search_leases(question, decision, prepared, memory, *, linked_scope=None):
+    """Fulfil the lease side of a catalog search against this page's exact keys."""
+    from datetime import date, timedelta
+    from app.answers.analytical_context import comparison_bounds, _sale_amount
+    from app.answers.semantic_contract import TurnContract
+    from app.answers.plan_scope import date_scope, normalize_scope_slots
+    from app.answers.turn_resolve import market_today
+    from app.retrieval.propai_catalog import project_lease_comparison
+
+    if not TurnContract.from_plan(decision).needs_leases:
+        return
+    summary = prepared.get("structured_summary") or {}
+    rows = summary.get("projects") or []
+    if (not rows or summary.get("budget_miss") or prepared.get("project_search_leases")
+            or linked_scope is None and (not summary.get("search_page") or summary.get("comparison"))):
+        return
+    state = linked_scope if linked_scope is not None else (
+        memory.get_dialogue_state() if hasattr(memory, "get_dialogue_state") else {})
+    keys = [row.get("key") for row in rows]
+    if state.get("action") != "search":
+        return
+    from collections import Counter
+
+    key_counts = Counter(keys)
+    verified_keys = [key for key in keys if key and key_counts[key] == 1]
+    try:
+        scope = normalize_scope_slots(decision, project_comparison=True)
+        bounds = date_scope(question, scope, {}, carry=False)
+        start, end = comparison_bounds({**scope, "sales_scope": bounds}, market_today())
+    except ValueError:
+        prepared["fast_answer"] += "\n\nPlease confirm the rent period and unit filters for these projects."
+        return
+    beds = state.get("beds") if state.get("beds") is not None else scope.get("beds")
+    home = state.get("search_property_type") or scope.get("home_type")
+    home = None if home == "any" else home
+    through = (date.fromisoformat(end) - timedelta(days=1)).isoformat()
+    existing = (linked_scope or {}).get("_rendered_leases")
+    if (existing and verified_keys == keys and len(keys) > 1
+            and keys == [r["key"] for r in existing["rows"]]
+            and (beds, home, start, through) == (
+                existing["bedrooms"], existing["property_type"], existing["date_from"], existing["through_inclusive"])):
+        prepared["project_search_leases"] = existing
+        prepared["_already_rendered"] = True
+        return
+    failed = False
+    try:
+        rents = (await asyncio.to_thread(project_lease_comparison, verified_keys, bedrooms=beds,
+                                         property_type=home, date_from=start, date_to=end)
+                 if verified_keys else {})
+    except Exception:
+        logging.getLogger("acot.chat").exception("Registered project lease comparison failed")
+        prepared.setdefault("timing_ms", {})["evidence_lookup_error"] = True
+        rents, failed = {}, True
+    facts = []
+    for row, key in zip(rows, keys):
+        lease = rents.get(key, {}) if key in verified_keys else {}
+        status = ("unresolved_project" if key not in verified_keys else "lookup_failed" if failed
+                  else "verified" if lease.get("median") is not None else "no_records")
+        facts.append({
+            "project": row["name"], "key": key,
+            "lease_status": status,
+            "contracts": lease.get("count", 0) if status in {"verified", "no_records"} else None,
+            "median_sale_12mo": row.get("price") if row.get("price_kind") == "recent_sale" else None,
+            "median_annual_rent": lease.get("median"),
+        })
+    receipt = {"bedrooms": beds, "property_type": home, "date_from": start, "through_inclusive": through,
+               "source": "DLD registered single-unit leases", "rows": facts}
+    record_evidence("project_search_leases", receipt)
+    lines = [f"**Registered rents** for {_beds_label(beds)}{home + ' ' if home else ''}units, {start} to {through}",
+             "", "| Project | Median annual rent | Contracts |", "| --- | ---: | ---: |"]
+    for row in facts:
+        rent = row["median_annual_rent"]
+        name = row["project"].replace("|", r"\|")
+        label = (_sale_amount(rent) if rent is not None else
+                 {"unresolved_project": "Project link unverified", "lookup_failed": "Records temporarily unavailable",
+                  "no_records": "No matching records"}[row["lease_status"]])
+        contracts = row["contracts"] if row["contracts"] is not None else "—"
+        lines.append(f"| {name} | {label} | {contracts} |")
+    lines.extend(["", "These are historical registered rents. Current asking rents may differ."])
+    prepared["fast_answer"] = "\n\n".join(filter(None, (prepared["fast_answer"], "\n".join(lines))))
+    prepared["project_search_leases"] = receipt
+    prepared["comparison_has_internal_evidence"] = any(
+        row["median_sale_12mo"] is not None or row["lease_status"] == "verified" for row in facts)
+
+
 async def _prepare_acot_turn(question, components, *, semantic_decision=None, input_question=None):
     """Prepare a turn; a broker's CRM/claim part carried from a mixed question rides along with the market answer."""
     components.pop("_carry_companion", None)
@@ -7968,9 +8318,18 @@ async def _prepare_acot_turn(question, components, *, semantic_decision=None, in
     prepared = await _prepare_acot_turn_inner(request, components, original_question=question,
                                              coverage_context=coverage_context)
     decision = coverage_context.get("decision") or {}
-    from app.answers.semantic_contract import execution_summary
+    from app.answers.semantic_contract import TurnContract, execution_summary
+
+    contract = TurnContract.from_plan(decision)
+    prepared["_turn_contract"] = contract
 
     if prepared.get("use_fast") and prepared.get("fast_answer"):
+        if contract.action in {"search", "page_next"} and len(contract.operations) == 1:
+            await _attach_search_leases(input_question or question, decision, prepared, components.get("conversation_memory"))
+        if prepared.get("project_search_leases") or prepared.get("project_market_comparison"):
+            from app.answers.grounding import align_registered_rents
+
+            align_registered_rents(prepared)
         prepared["fast_answer"] = _area_search_lead(decision, prepared.get("structured_summary") or {}) + prepared["fast_answer"]
 
     prepared["verified_calculation"] = prepared.get("verified_calculation", False) or coverage_context.get("verified_calculation", False)
@@ -7995,8 +8354,57 @@ async def _prepare_acot_turn(question, components, *, semantic_decision=None, in
             "source": decision.get("information_source"),
             "status": "lookup_failed" if (prepared.get("timing_ms") or {}).get("evidence_lookup_error") else "attempted",
         }
+        page = prepared.get("structured_summary") or {}
+        if prepared.get("independent_searches"):
+            prepared["intent_attempt"]["displayed_searches"] = prepared["independent_searches"]
+        elif (page.get("search_page") and page.get("projects") and not page.get("budget_miss")
+                and contract.action in {"search", "page_next"}):
+            state = components["conversation_memory"].get_dialogue_state()
+            if state.get("action") == "search":
+                prepared["intent_attempt"]["displayed_search"] = {
+                    "budget_aed": state.get("budget_aed"), "area": state.get("place"),
+                    "beds": state.get("beds"), "home_type": state.get("search_property_type"),
+                    "ready": state.get("ready_only"),
+                    "projects": [{"name": p.get("name"), "key": p.get("key") or p.get("id")}
+                                 for p in page["projects"] if p.get("name")],
+                }
         if prepared.get("_yield_cap"):
             prepared["intent_attempt"]["yield_cap"] = prepared["_yield_cap"]
+        if (decision["requested_action"] == "guidance" and decision.get("purpose") == "investment"
+                and not decision.get("buyer_context_hypothetical")):
+            from app.answers.buyer_context import _amount
+            amount = _amount(question)
+            if (amount and amount == parse_budget_aed(question) and re.search(
+                    r"\b(?:my|our)\s+budget\b|\b(?:I|we)(?:['’]m|['’]re| am| are)?\s+"
+                    r"(?:(?:plan(?:ning)?|want|intend|looking) to|can|will)\s+invest\s+(?:AED\s*)?\d", question, re.I)):
+                prepared["intent_attempt"]["purchase_budget"] = amount
+                prepared["intent_attempt"]["budget_statement"] = question[:500]
+                if decision.get("task_relation") == "new":
+                    _forget_previous_task(components.get("conversation_memory"))
+        if prepared.get("_ranked_areas") or prepared.get("project_search_leases") or decision.get("_rank_selection"):
+            memory = components.get("conversation_memory")
+            history = getattr(memory, "turns", None) or []
+            prior = (history[-1].get("intent_attempt") or {}) if history else {}
+            attempt = prepared["intent_attempt"]
+            if prior.get("budget_statement") and prior.get("purchase_budget") == decision.get("budget_aed"):
+                attempt.update(purchase_budget=prior["purchase_budget"], budget_statement=prior["budget_statement"])
+            if decision.get("_rank_selection"):
+                attempt["compared_areas"] = decision["_rank_selection"]
+            if leases := prepared.get("project_search_leases"):
+                browse = getattr(memory, "project_browse", None)
+                pages = (browse or {}).get("pages") or []
+                if (pages and [p.get("key") for p in pages[-1]] == [row["key"] for row in leases["rows"]]):
+                    browse["lease_period"] = (leases["date_from"], leases["through_inclusive"])
+                attempt["shortlist"] = {
+                    "projects": [row["project"] for row in leases["rows"]],
+                    "market_rows": leases["rows"],
+                    "rent_period": [leases["date_from"], leases["through_inclusive"]],
+                    "beds": leases["bedrooms"], "home_type": leases["property_type"],
+                    "ready": memory.get_dialogue_state().get("ready_only"),
+                    "area": memory.get_dialogue_state().get("place"),
+                }
+                if decision.get("_selected_ranked_area") in (prior.get("compared_areas") or ()):
+                    attempt["compared_areas"] = prior["compared_areas"]
     if decision.get("information_source"):
         prepared["memory_information_source"] = decision["information_source"]
     if coverage_context.get("buyer_statements"):
@@ -9288,7 +9696,8 @@ async def _scoped_project_market_comparison(question, memory, decision, *, pendi
     measures = set(decision.get("requested_metrics") or ()) | {metric}
     sources = set(decision.get("evidence_sources") or ())
     gross_yield = bool(measures & {"gross_yield", "gross_rental_yield"})
-    income = bool(measures & {"net_income", "net_rental_income", "rental_income", "net_yield", "net_operating_income"})
+    income = bool(measures & {"net_income", "net_rental_income", "rental_income", "rental_income_potential",
+                              "net_yield", "net_operating_income"})
     leases = "leases" in sources or bool(measures & RENT_COMPARISON_FIELDS)
     newest = bool(measures & {"latest_sale_date", "latest_sale_record", "latest_recorded_sale", "latest_transaction_date"})
     leases = leases or gross_yield
@@ -9379,6 +9788,8 @@ async def _scoped_project_market_comparison(question, memory, decision, *, pendi
     referenced_card = (subject == "named_project" and named and decision.get("task_relation") in {"continue", "switch"}
                        and not _explicit_project_community(decision, question)
                        and any(named.casefold() == row["name"].casefold() for row in _active_projects(memory)))
+    if subject == "area" and action == "area_comparison":
+        return None
     shown = (subject == "shown_projects" or bool(decision.get("result_positions")) or bool(decision.get("result_page"))
              or referenced_card)
     named_rent = (not explicit_projects and (focus is not None or not shown) and subject == "named_project"
@@ -9664,6 +10075,23 @@ async def _scoped_project_market_comparison(question, memory, decision, *, pendi
             if "mean_sale_price" in measures:
                 mean = (row.get("statistics") or {}).get("mean")
                 values_row.append(_sale_amount(mean) if mean is not None else "Unavailable")
+    indicative = {}
+    if (income and not gross_yield and sale_figures and beds is not None and home and len(projects) > 1
+            and sale_segment.get("status") == "Existing" and all(keys) and len(set(keys)) == len(keys)):
+        from app.answers.analytical_context import area_median_yields
+
+        indicative = area_median_yields(
+            {key: {"median_sale_price": row.get("value")} for key, row in zip(keys, sale_figures)},
+            {key: {"median_annual_rent": row.get("median")} for key, row in zip(keys, figures)})
+        if indicative:
+            header.append("Indicative gross yield")
+            rates = [f"{indicative[key]['yield']:.2f}" for key in keys]
+            for values_row, rate in zip(values, rates):
+                values_row.append(f"{rate}%")
+            top = max(rates, key=float)
+            leaders = [p["name"] for p, rate in zip(projects, rates) if rate == top]
+            lead += f"\n\n**{' and '.join(leaders)}** led on rent per dirham invested at **{top}%**."
+            method += " Indicative gross yield divides median annual rent by median sale price for the selected unit type. The units may differ."
     if gross_yield:
         header.append("Indicative gross yield")
         for values_row, row in zip(values, yield_figures):
@@ -9741,7 +10169,7 @@ async def _scoped_project_market_comparison(question, memory, decision, *, pendi
                     method += " No matching registered leases were found. The sales comparison is still useful, but the lease records do not establish rental income."
                 else:
                     rent_lead = _project_market_comparison_lead(projects, figures, "median", "typical yearly rent", currency=True)
-                    if rent_lead != lead:
+                    if rent_lead != lead and not income:
                         lead += f" {rent_lead}"
             elif sale_figures:
                 method += " Use recorded prices as a guide when comparing current asking prices for similar homes."
@@ -9782,6 +10210,23 @@ async def _scoped_project_market_comparison(question, memory, decision, *, pendi
                 lead = "I can’t rank all these projects by gross yield without comparable recorded rents and completed sales."
             method += " Compare service charges and likely vacancy before deciding. Net returns can rank differently."
         answer = f"{lead}\n\n" + "\n".join(table) + f"\n\n- **Scope:** {scope}{period}.\n- {method}"
+        if income and len(projects) > 1:
+            amounts = [r["median"] for r in figures if r.get("median") is not None]
+            for index, (project, rent) in enumerate(zip(projects, figures)):
+                if rent.get("median") is None:
+                    detail = "Matching registered rent is unavailable, so its rental potential remains open."
+                else:
+                    relative = ("Highest observed typical rent" if rent["median"] == max(amounts)
+                                else "Lower typical rent than the leading figure")
+                    detail = f"{relative}. "
+                    if indicative:
+                        detail += ("Top displayed gross yield. " if rates[index] == top
+                                   else "Less rent per dirham than the leading yield. ")
+                    detail += ("Only one contract supports it, so one lease sets the figure."
+                               if rent["count"] == 1 else f"The median reflects {rent['count']} contracts.")
+                    if any(other.get("count", 0) > rent["count"] for other in figures):
+                        detail += " A smaller sample makes this estimate more sensitive to individual leases."
+                answer += f"\n- **{project['name']}:** {detail}"
     turn = _fast_answer(question, answer, projects=projects, question_type="comparison")
     turn["structured_summary"]["comparison"] = True
     turn["shown_comparison"] = {"compared_count": len(projects), "recorded_sales_basis": bool(sales and not leases and not income)}
@@ -9797,7 +10242,9 @@ async def _scoped_project_market_comparison(question, memory, decision, *, pendi
                              or all(row.get("count") for row in [*figures, *sale_figures]) else "unverified")
     if len(projects) > 1 and any(keys) and any(row.get("count") for row in [*figures, *sale_figures]):
         turn["comparison_has_internal_evidence"] = True
-    record_evidence("scoped_project_market_comparison", {"scope": receipt, "figures": figures, "sales": sale_figures,
+    record_evidence("scoped_project_market_comparison", {"scope": receipt, "date_to_is_exclusive": True,
+                                                        "period_displayed": period, "figures": figures, "sales": sale_figures,
+                                                        "indicative_gross_yield_by_key": indicative,
                                                         "sales_value_statistic": "median recorded sale price" if sales else None,
                                                         "lease_value_statistic": "median registered annual rent" if leases or income else None,
                                                         "yields": yield_figures, "lease_lookup_failed": lease_unavailable,
@@ -10100,7 +10547,15 @@ def _execute_multi_area_budget_search(question, memory, decision, raw_request):
             or decision.get("actions") or decision.get("secondary_actions")
             or decision.get("buyer_context_hypothetical") or not hasattr(memory, "get_dialogue_state")):
         return None
-    edits = decision.get("constraints") or ()
+    from app.retrieval.propai_catalog import RECENT_SALE_MONTHS
+
+    # The catalog already enforces this rolling sale window. Consume only
+    # matching edits here, keeping the original dates on the lease operation.
+    edits = [edit for edit in decision.get("constraints") or ()
+             if not (edit.get("field") == "months" and edit.get("operation") == "set"
+                     and str(edit.get("value")) == str(RECENT_SALE_MONTHS))]
+    if decision.get("months") in (None, RECENT_SALE_MONTHS):
+        decision = {**decision, "months": None, "constraints": edits}
     prior = memory.get_dialogue_state()
     continuing = decision.get("task_relation") == "continue" or (
         decision.get("task_relation") == "switch" and decision.get("result_mode") == "reuse"
@@ -10111,6 +10566,9 @@ def _execute_multi_area_budget_search(question, memory, decision, raw_request):
         ):
             prior = {**prior, "catalog_areas": ((prior["place"], prior["catalog_place_level"]),)}
         if prior.get("catalog_areas"):
+            if decision.get("months") or decision.get("year") or decision.get("month"):
+                return _fast_answer(question, f"This project screen uses {RECENT_SALE_MONTHS} months of sales. "
+                                    "Would you like a separate transaction comparison for the other period?")
             return _edit_catalog_purchase_search(question, memory, decision, raw_request, prior)
     names = list(dict.fromkeys(
         [item["name"] for item in decision.get("entities") or ()
@@ -10224,6 +10682,34 @@ def _income_affordability_turn(question, decision, limits):
     return _fast_answer(question, answer)
 
 
+def _fresh_purchase_location(decision, previous, question):
+    """Drop a copied location only on independent searches without a location reference."""
+    from app.answers.area_comparison import areas_in
+    from app.answers.plan_scope import referenced_area
+    from app.answers.query_rewrite import named_location
+
+    place = previous.get("place")
+    if (not place or decision.get("task_relation") != "new" or decision.get("requested_action") != "search"
+            or decision.get("subject") in {"named_project", "shown_projects"} or decision.get("project")
+            or decision.get("result_positions") or decision.get("areas_add") or decision.get("areas_remove")
+            or decision.get("place") and decision["place"].casefold() != place.casefold()):
+        return decision
+    edits = decision.get("constraints") or ()
+    entities = decision.get("entities") or ()
+    if (place.casefold() in question.casefold()
+            or any(c.get("field") == "area" and (c.get("operation") not in {"keep", "set"}
+                    or (c.get("value") or place).casefold() != place.casefold()) for c in edits)
+            or any(e.get("kind") == "area" and (e.get("role") == "exclude"
+                    or (e.get("name") or "").casefold() != place.casefold()) for e in entities)):
+        return decision
+    named = areas_in(question)
+    if named or named_location(question) or referenced_area(question, decision, previous, named):
+        return decision
+    return {**decision, "place": "Dubai", "scope": "fresh", "subject": "area",
+            "constraints": [c for c in edits if c.get("field") != "area"],
+            "entities": [e for e in entities if e.get("kind") != "area"]}
+
+
 async def _execute_plan_action(question, components, decision, *, input_question=None):
     """Run a validated action directly when its existing executor accepts the scope."""
     from app.answers.intent_route import _property_type_from_text
@@ -10238,6 +10724,16 @@ async def _execute_plan_action(question, components, decision, *, input_question
     memory = components["conversation_memory"]
     raw_request = input_question or question
     decision = normalize_subject(normalize_sale_operation(decision))
+    if decision.get("_unresolved_cap"):
+        turn = _fast_answer(question, "What purchase budget should I use for the yield ranking?")
+        turn["action_status"] = "clarification"
+        return turn
+    if decision.get("_invalid_area_positions"):
+        return _fast_answer(question, "Which communities from the displayed ranking would you like to use?")
+    if decision.get("_rank_selection"):
+        compared = _ranked_area_comparison(question, memory, decision)
+        if compared is not None:
+            return compared
     from app.answers.finance_calc import affordability_limits
 
     if limits := affordability_limits(raw_request):
@@ -10320,6 +10816,8 @@ async def _execute_plan_action(question, components, decision, *, input_question
         from app.answers.buyer_context import bind_purchase_context
 
         state = memory.get_dialogue_state()
+        if decision.get("task_relation") == "new" and state.get("place") and decision.get("place"):
+            decision = await asyncio.to_thread(_fresh_purchase_location, decision, state, raw_request)
         areas = (state.get("last_result") or {}).get("communities") or []
         positions = decision.get("result_positions") or []
         if (state.get("action") == "recommend" and areas and positions
@@ -10335,7 +10833,7 @@ async def _execute_plan_action(question, components, decision, *, input_question
                 turn["action_status"] = "clarification"
                 return turn
             decision = {**decision, "place": selected_area, "task_relation": "continue", "result_positions": []}
-        selected_community = (state.get("action") == "recommend" and decision.get("place") in areas
+        selected_community = (state.get("action") in {"recommend", "area_rank"} and decision.get("place") in areas
                               and decision.get("task_relation") in {"continue", "switch", "review"})
         decision = bind_purchase_context(decision, memory, state, raw_request)
         if (selected_community and state.get("search_budget_operator") in {"lt", "lte"}
@@ -10385,16 +10883,17 @@ async def _execute_plan_action(question, components, decision, *, input_question
                 if not (c.get("field") == "property_type" and c.get("operation") == "keep"
                         and str(c.get("value")).casefold() in apartments)]
         budget = scope.get("budget_aed")
-        # False removes the ready-only restriction. Only the uncapped method
-        # explicitly restricts the sales evidence to existing homes.
+        # A completed-home cap applies to matched project/bedroom medians.
         ready = scope.get("ready")
         ready_edits = [c for c in scope.get("constraints") or () if c.get("field") == "ready"]
         if (ready is not None and type(ready) is not bool
-                or ready and budget is not None
+                or ready and budget is not None and not (parse_budget_aed(raw_request) or any(
+                    c.get("field") == "budget_aed" and str(c.get("value")) == str(budget)
+                    for c in scope.get("constraints") or ()))
                 or decision.get("ready") is not None and decision["ready"] is not ready
                 or len(ready_edits) > 1 or scope.get("offplan_only") or _OFF_PLAN_ASK.search(raw_request)):
             return _fast_answer(question, "The yield ranking needs comparable sales and leases for the requested filters. "
-                                "The standard ready-home ranking covers Dubai apartments without a price cap.")
+                                "Please confirm the completion requirement and purchase price limit.")
         caps = [item for item in scope.get("constraints") or () if item.get("field") == "budget_aed"]
         quoted_cap = parse_budget_aed(raw_request)
         if (not citywide or scope.get("home_type") not in {None, *apartments}
@@ -10409,11 +10908,26 @@ async def _execute_plan_action(question, components, decision, *, input_question
                 or any(item.get("field") not in supported_filters or item.get("operation") != "set"
                        for item in scope.get("constraints") or () if item.get("field") != "budget_aed")):
             return _fast_answer(question, "I couldn’t verify a rental-yield ranking for the requested filters.")
-        return await asyncio.to_thread(_area_rank_turn, question, {
+        turn = await asyncio.to_thread(_area_rank_turn, question, {
             "kind": "best_yield", "beds": scope.get("beds"), "limit": scope.get("record_limit"),
+            "ready": ready,
             "budget_aed": budget, "exclusive": has_exclusive_price_cap(raw_request) or any(
                 c["operation"] == "lt" for c in caps),
         })
+        if turn and turn.get("_ranked_areas") and hasattr(memory, "set_dialogue_state"):
+            rows = turn["_ranked_areas"]
+            _forget_previous_task(memory)
+            _reset_market_references(memory, None)
+            memory.set_dialogue_state({
+                "action": "area_rank", "place": "Dubai", "beds": scope.get("beds"), "budget_aed": budget,
+                "ready_only": bool(ready), "limit": scope.get("record_limit") or 8, "source_question": raw_request,
+                "last_result": {"metric": "gross_yield", "home_type": "apartment",
+                                "operator": (turn.get("_yield_cap") or {}).get("operator", "lte"),
+                                "communities": [r["place"] for r in rows],
+                                "rows": [{k: float(v) if k in {"price", "rent", "yield_pct"} else v
+                                          for k, v in r.items()} for r in rows]},
+            })
+        return turn
     if (action in {"page_next", "search"} and decision.get("task_relation") == "continue"
             and _EACH_PLACE_ASK.search(raw_request) and hasattr(memory, "get_dialogue_state")):
         size = decision.get("record_limit")
@@ -10488,6 +11002,23 @@ async def _execute_plan_action(question, components, decision, *, input_question
                      "property_type": home,
                      "limit": scoped.get("record_limit"), "source_question": raw_request,
                      "search_budget_operator": "lt" if strict else "lte"}
+            # Unconstrained family advice has its own evidence and formatter.
+            # Keep the price-screened community executor for scoped requests.
+            prior_family = memory.get_dialogue_state()
+            continuing_family = (prior_family.get("kind") == "family_areas"
+                                 and prior_family.get("action") == "recommend"
+                                 and decision.get("task_relation") == "continue" and not goal)
+            if ((goal == "family" or continuing_family) and not cap and not home and scoped.get("beds") is None
+                    and scoped.get("ready") is None and (scoped.get("record_limit") or 5) <= 5
+                    and not scoped.get("requested_metric") and not scoped.get("requested_metrics")
+                    and not scoped.get("qualifiers") and not scoped.get("school")):
+                route["kind"] = "family_areas"
+                if prior_family.get("kind") == "family_areas" and (
+                        continuing_family or decision.get("task_relation") == "continue"
+                        or scoped.get("record_limit") and goal == "family"):
+                    from app.answers.intent_route import family_area_focus
+
+                    route["focus"] = family_area_focus(prior_family.get("source_question"))
             return await asyncio.to_thread(recommend_data_turn, raw_request, memory, route)
     if action == "search":
         multiple_areas = await asyncio.to_thread(_execute_multi_area_budget_search, question, memory, decision, raw_request)
@@ -10617,15 +11148,28 @@ async def _execute_plan_action(question, components, decision, *, input_question
             browse = None
     excluded_projects = [item.get("name") for item in decision.get("entities") or ()
                          if item.get("kind") == "project" and item.get("role") == "exclude" and item.get("name")]
+    excluded_projects.extend(edit.get("value") or "" for edit in decision.get("constraints") or ()
+                             if edit.get("field") == "project" and edit.get("operation") == "exclude")
     active_project_search = (action == "search" and decision.get("task_relation") == "continue"
                              and bool(excluded_projects))
-    if browse and (active_project_search or action == "page_next" and decision.get("subject") == "shown_projects"):
+    catalog_next = (action == "page_next" and decision.get("subject") != "named_project"
+                    and (decision.get("subject") == "shown_projects" or
+                         memory.get_dialogue_state().get("action") == "search"))
+    if browse and (active_project_search or catalog_next):
         from app.answers.plan_scope import requested_scope_is_unchanged
 
         saved = browse["scope"]
-        already_shown = {row["name"].casefold() for page in browse["pages"] for row in page if row.get("name")}
-        if (requested_scope_is_unchanged(decision, saved)
-                and all(name.casefold() in already_shown for name in excluded_projects)):
+        pages = browse["pages"][browse.get("cursor_start", 0):]
+        already_shown = {row["name"].strip().casefold() for page in pages for row in page if row.get("name")}
+        # The cursor already excludes these rows. Only consume exclusions
+        # that are provably redundant within the current filter generation.
+        if pages and all(name.strip().casefold() in already_shown for name in excluded_projects):
+            paging = {**decision, "constraints": [
+                edit for edit in decision.get("constraints") or ()
+                if not (edit.get("field") == "project" and edit.get("operation") == "exclude")]}
+        else:
+            paging = None
+        if paging and requested_scope_is_unchanged(paging, saved):
             size = decision.get("record_limit")
             # Reuse the query that produced the cards, including its exclusions.
             memory.set_dialogue_state(saved)
@@ -10673,7 +11217,7 @@ async def _execute_plan_action(question, components, decision, *, input_question
             cursor = state["displayed_sales"].get("next_offset", state.get("offset"))
             return await asyncio.to_thread(_execute_sales_from_state, question, memory, more=True,
                                            strict_scope=True, page_size=page_size, cursor=cursor)
-        if (state.get("action") == "search" and state.get("exclude_names")
+        if (state.get("action") == "search" and state.get("exclude_names") and not excluded_projects
                 and decision.get("subject") != "named_project" and "sales" not in (decision.get("evidence_sources") or ())):
             return await asyncio.to_thread(_execute_search_from_state, question, memory, more=True,
                                            page_size=page_size)
@@ -10813,7 +11357,26 @@ async def _execute_plan_action(question, components, decision, *, input_question
 
         original = input_question or question
         scenario_update = {}
-        if decision.get("calculation") in _SCENARIO_FIELDS:
+        if decision.get("calculation") == "rental_return_scenario":
+            from app.answers.finance_calc import _aed, rental_return_scenario, unqualified_rental_amount
+
+            answer = rental_return_scenario(decision.get("_verbatim_question") or original, decision,
+                                            getattr(memory, "finance_scenario", None), update=scenario_update)
+            if answer is None:
+                if (decision.get("task_relation") == "new" and
+                        (rent := unqualified_rental_amount(decision.get("_verbatim_question") or original)) is not None):
+                    turn = _fast_answer(question, f"Is the {_aed(rent)} rent monthly or annual? "
+                                        "That period determines the collected rent, NOI and yield.")
+                    turn.update(action_status="clarification", advice_kind="calc",
+                                execution_contract="rental_return_rent_period_required")
+                    return turn
+                turn = _fast_answer(question, "Please confirm the purchase price, rent and its period, "
+                                    "annual operating costs, and vacancy duration. For an adjustment, include "
+                                    "the amount and whether it increases or decreases the previous figure.")
+                turn.update(action_status="clarification", advice_kind="calc",
+                            execution_contract="rental_return_inputs_unverified")
+                return turn
+        elif decision.get("calculation") in _SCENARIO_FIELDS:
             answer = await asyncio.to_thread(strategy_comparison, decision.get("_verbatim_question") or original,
                                              decision, getattr(memory, "finance_scenario", None), update=scenario_update)
         elif decision.get("calculation"):
@@ -10826,6 +11389,11 @@ async def _execute_plan_action(question, components, decision, *, input_question
             turn = _fast_answer(question, answer)
             if scenario_update:
                 turn["_strategy_update"] = scenario_update
+            if decision.get("calculation") == "rental_return_scenario":
+                # Vacancy is an annual income assumption for this calculation.
+                # The generic availability note belongs to live-listing requests.
+                turn["advice_kind"] = "calc"
+                turn["execution_contract"] = "rental_return_scenario"
             turn["verified_calculation"] = True
             if isinstance(answer, VerifiedYieldCheck):
                 turn["covered_evidence_family"] = "quoted_yield_check"
@@ -11128,7 +11696,7 @@ async def _execute_plan_action(question, components, decision, *, input_question
         scope["beds"] = 0
     if property_type and property_type not in {"apartment", "villa", "townhouse", "any"}:
         return None
-    if action == "search" and (property_type in {"villa", "townhouse"}
+    if action == "search" and (property_type == "townhouse" or property_type == "villa" and not scope.get("budget_aed")
                                or "recall" in (decision.get("secondary_actions") or [])):
         return None
     previous = memory.get_dialogue_state()
@@ -11248,12 +11816,16 @@ async def _execute_plan_action(question, components, decision, *, input_question
                     operator = "lt"
                 else:
                     operator = prior_op
+            elif property_type == "villa" and has_exclusive_price_cap(raw_request):
+                operator = "lt"
             elif cap_op in {"lt", "lte"}:
                 operator = cap_op
             elif has_exclusive_price_cap(question):
                 operator = "lt"
             elif carry and cap_op in {None, "keep"}:
                 operator = previous.get("search_budget_operator")
+            if not operator and property_type == "villa":
+                operator = "lte"
         updates["search_budget_operator"] = operator
         if updates["search_budget_operator"]:
             updates["strict_budget"] = True
@@ -11270,6 +11842,8 @@ async def _execute_plan_action(question, components, decision, *, input_question
         updates["limit"] = previous.get("limit")
     _set_dialogue_state(memory, updates, replace=True)
     if action == "search":
+        if decision.get("search_ref") and carry:
+            return await asyncio.to_thread(_execute_search_from_state, question, memory, preserve_browse=True)
         return await asyncio.to_thread(_execute_search_from_state, question, memory)
     if action == "sales_stat":
         size = decision.get("record_limit") if statistic in {"cheapest", "highest"} else None
@@ -11571,7 +12145,10 @@ async def _compare_search_results(question, decision, search_result):
         projects = select_displayed_candidates(projects, names, excluded)
     if not positions and type(decision.get("record_limit")) is int and decision["record_limit"] > 0:
         projects = projects[:decision["record_limit"]]
-    if len(projects) < 2:
+    from app.answers.semantic_contract import TurnContract
+
+    contract = TurnContract.from_plan(decision)
+    if not projects or len(projects) < 2 and not contract.needs_leases:
         return limitation("I couldn’t compare two verified project matches from the linked search with that selection.")
     if decision.get("result_page") not in (None, 1) or not requested_scope_is_unchanged(decision, scope):
         return limitation("The linked results don’t verify the comparison’s requested page or filters.")
@@ -11592,6 +12169,41 @@ async def _compare_search_results(question, decision, search_result):
     requested_metrics = set(decision.get("requested_metrics") or ())
     if decision.get("requested_metric"):
         requested_metrics.add(decision["requested_metric"])
+    from app.answers.analytical_context import RENT_COMPARISON_FIELDS
+    from app.answers.plan_scope import explicit_date_range
+
+    # The first section already shows the search's recorded sale medians.
+    # Bind the other requested measure to this dependency's exact page, even
+    # when the planner put *all* market metrics on the second action.
+    # Collapse a redundant umbrella/concatenation only when the caller
+    # also supplied independent typed sales and lease measures.
+    scalar = decision.get("requested_metric")
+    typed = set(decision.get("requested_metrics") or ())
+    if (len(typed) > 1 and scalar and scalar not in typed and contract.needs_leases
+            and (scalar == "investment_performance" or set(re.split(r"(?:_and_| and |,\s*)", scalar)) == typed)):
+        requested_metrics = typed
+    if (contract.needs_leases and scope.get("action") == "search"
+            and contract.sources <= {"catalog", "sales", "leases"}
+            and requested_metrics <= (RENT_COMPARISON_FIELDS - {"latest_lease_date"}) | {
+                "recorded_sale_price", "median_sale_price", "median_price", "sale_price"}
+            and attribute in (None, "price") and decision.get("stat") in (None, "median")
+            and not any(decision.get(k) for k in ("qualifiers", "metric", "sale_order"))
+            and not explicit_date_range(question)):
+        turn = _fast_answer(question, "", projects=projects)
+        await _attach_search_leases(question, decision, turn, None, linked_scope=scope)
+        lease_rows = (turn.get("project_search_leases") or {}).get("rows") or []
+        if lease_rows:
+            complete = all(r["lease_status"] == "verified" for r in lease_rows)
+            if len(projects) < 2:
+                turn["fast_answer"] += "\n\nOnly one project matched, so a side-by-side comparison is unavailable."
+                complete = False
+            if "sales" in contract.sources or requested_metrics - RENT_COMPARISON_FIELDS:
+                complete = complete and all(r["median_sale_12mo"] is not None for r in lease_rows)
+            turn["action_status"] = "verified" if complete else "unverified"
+            return turn
+        return limitation("Please confirm the lease period for the selected projects.")
+    if len(projects) < 2:
+        return limitation("Only one project matched. A comparison needs another eligible project.")
     if ((attribute in size_metrics or requested_metrics & (size_metrics | {value_metric}))
             and set(decision.get("evidence_sources") or ()) <= {"catalog", "sales"}):
         if (requested_metrics - size_metrics - {value_metric}
@@ -11847,6 +12459,99 @@ async def _multi_project_information(question, components, plan, actions):
     return turn, resolved
 
 
+def _ground_purchase_actions(question, plan):
+    """Recover separated home and cap spans only when each can be bound uniquely."""
+    from app.answers.intent_route import _BUDGET, _property_type_from_text, parse_bedrooms, parse_budget_aed
+    from app.answers.plan_scope import normalize_scope_slots
+    from app.answers.query_rewrite import has_exclusive_price_cap
+
+    actions = (plan or {}).get("actions") or []
+    if not isinstance(actions, list) or not plan or plan.get("requested_action") != "search":
+        return None
+    # Some plans group several complete filter sets under one search. Split
+    # only complete groups and still prove every cap from its original clause.
+    if len(actions) <= 1:
+        template = actions[0] if actions else plan
+        if not isinstance(template, dict) or template.get("requested_action") != "search":
+            return None
+        groups = []
+        for edit in template.get("constraints") or ():
+            if not isinstance(edit, dict):
+                return None
+            if edit.get("field") == "property_type":
+                groups.append([])
+            if not groups or edit.get("field") not in {"property_type", "bedrooms", "budget_aed", "purpose"}:
+                return None
+            groups[-1].append(edit)
+        if len(groups) < 2 or any(
+                sorted(c["field"] for c in group if c["field"] != "purpose") != ["bedrooms", "budget_aed", "property_type"]
+                for group in groups):
+            return None
+        actions = [{**template, "actions": [], "constraints": group, "budget_aed": None,
+                    "entities": [e for e in template.get("entities") or () if e.get("kind") != "property_type"]}
+                   for group in groups]
+    if (len(actions) < 2 or plan.get("requested_action") != "search"
+            or plan.get("task_relation") != "new"
+            or any(not isinstance(a, dict) or a.get("requested_action") != "search"
+                   or a.get("depends_on") is not None or a.get("project") or a.get("developer")
+                   or a.get("result_positions") or a.get("task_relation") not in {None, "new"}
+                   for a in actions)):
+        return None
+    spans = []
+    for part in re.split(r"[,.;!?](?!\d)|\b(?:and|while|but|और)\b", question, flags=re.I):
+        text = part.strip()
+        beds = parse_bedrooms(text)
+        home = _property_type_from_text(text) or ("apartment" if beds == [0] else None)
+        amounts = list(_BUDGET.finditer(text))
+        if len(amounts) > 1 or len(beds) > 1:
+            return None
+        spans.append((text, home, beds[0] if beds else None, parse_budget_aed(text)))
+    if sum(cap is not None for _, _, _, cap in spans) != len(actions):
+        return None
+    used, grounded = set(), []
+    for action in actions:
+        try:
+            item = normalize_scope_slots(action)
+        except ValueError:
+            return None
+        home, beds, cap = item.get("home_type"), item.get("beds"), item.get("budget_aed")
+        if home == "studio":
+            home, beds = "apartment", 0
+        if not home or beds is None or not cap or action.get("budget_aed") not in (None, cap):
+            return None
+        # A price in a later clause must name the corresponding home type or
+        # bedroom category. Position alone cannot assign two different caps.
+        descriptions = [s for s, kind, count, _ in spans if kind == home and count == beds]
+        prices = [s for s, kind, count, amount in spans if amount == cap
+                  and kind in (None, home) and count in (None, beds)
+                  and (kind is not None or count is not None)]
+        if not descriptions or len(prices) != 1 or prices[0] in used:
+            return None
+        price = prices[0]
+        if not parse_bedrooms(price) and len({n for _, k, n, _ in spans if k == home and n is not None}) != 1:
+            return None
+        used.add(price)
+        quote = descriptions[0]
+        caps = [c for c in item.get("constraints") or () if c.get("field") == "budget_aed"]
+        if any(c.get("operation") not in {"lt", "lte", "set"} for c in caps):
+            return None
+        operator = "lt" if has_exclusive_price_cap(price) or any(c["operation"] == "lt" for c in caps) else "lte"
+        edits = [c for c in item.get("constraints") or () if c.get("field") != "budget_aed"]
+        for edit in edits:
+            if edit.get("field") == "purpose" and edit.get("operation") == "set" and not item.get("purpose"):
+                item["purpose"] = edit.get("value")
+        edits.append({"field": "budget_aed", "operation": operator, "value": str(cap)})
+        from app.answers.semantic_contract import buyer_search_scope
+
+        grounded.append(buyer_search_scope(quote, {
+            **item, "quote": quote, "home_type": home, "beds": beds, "constraints": edits,
+            "task_relation": "new", "scope": "fresh", "_budget_span": price,
+            "subject": "area", "place": item.get("place") or "Dubai"}))
+    if len({a["quote"] for a in grounded}) != len(grounded):
+        return None
+    return {**plan, "actions": grounded}
+
+
 async def _execute_compound_plan(question, components, actions, *, original_question):
     """Compose actions using verified results from declared same-turn dependencies."""
     from app.answers.chat_language import uses_hindi, validated_english_question
@@ -11877,6 +12582,7 @@ async def _execute_compound_plan(question, components, actions, *, original_ques
     prior_record = None
     rendered_gaps = set()
     search_outputs = {}
+    independent = []
     dependency_sources = {item["depends_on"] for item in actions if item.get("depends_on") is not None}
     # Use the same session so a later action can refer to the scope just established.
     for index, action in enumerate(actions, 1):
@@ -11885,6 +12591,9 @@ async def _execute_compound_plan(question, components, actions, *, original_ques
         action_index = item.pop("_action_index", index)
         dependency = item.pop("depends_on", None)
         label = item.pop("quote")
+        price_span = item.pop("_budget_span", None)
+        if price_span and price_span != label:
+            label = f"{label} — {price_span}"
         action_question = label
         if uses_hindi(label):
             action_question = validated_english_question(label, item.get("canonical_question")) or label
@@ -11918,9 +12627,12 @@ async def _execute_compound_plan(question, components, actions, *, original_ques
                     prepared = await _compare_search_results(action_question, item, linked)
             elif action_index in dependency_sources:
                 from app.answers.plan_scope import explicit_date_range
+                from app.answers.semantic_contract import buyer_search_scope
                 from app.answers.sales_window import sales_window
                 from app.retrieval.propai_catalog import RECENT_SALE_MONTHS
 
+                if item["requested_action"] == "search":
+                    item = buyer_search_scope(original_question, item)
                 date_edits = [edit for edit in item.get("constraints") or () if edit.get("operation") != "keep"
                               and edit["field"] in {"year", "month", "months", "from_date", "to_date"}]
                 asked_window = sales_window(label, default_recent=False)
@@ -11960,6 +12672,10 @@ async def _execute_compound_plan(question, components, actions, *, original_ques
                 fallback_question = original_question if item["requested_action"] == "calculate" else action_question
                 prepared = await _prepare_acot_turn(fallback_question, components, semantic_decision=item,
                                                    input_question=original_question if item["requested_action"] == "calculate" else label)
+            elif item["requested_action"] == "search" and prepared.get("use_fast"):
+                await _attach_search_leases(label, item, prepared, components.get("conversation_memory"))
+            if action_index in search_outputs and prepared.get("project_search_leases"):
+                search_outputs[action_index][1]["_rendered_leases"] = prepared["project_search_leases"]
             answer = await _render_chat_answer(prepared)
             if prepared.get("companion_suffix"):
                 answer += f"\n\n{prepared['companion_suffix']}"
@@ -11971,6 +12687,18 @@ async def _execute_compound_plan(question, components, actions, *, original_ques
             execution_failures.append({"action": item["requested_action"], "kind": "lookup_failed"})
         if prepared.get("recommendation_evidence"):
             result["recommendation_evidence"] = True
+        if prepared.get("comparison_has_internal_evidence"):
+            result["comparison_has_internal_evidence"] = True
+        if prepared.get("project_search_leases"):
+            # Preserve a single page's lease receipt for recall. An independent
+            # second search must not overwrite another page's identities.
+            page = result["structured_summary"].get("projects") or prepared["structured_summary"]["projects"]
+            if [p.get("key") for p in page] == [r["key"] for r in prepared["project_search_leases"]["rows"]]:
+                result["project_search_leases"] = prepared["project_search_leases"]
+        if prepared.get("_already_rendered"):
+            outcomes.append({"action": item["requested_action"], "request": label,
+                             "status": prepared["action_status"]})
+            continue
         if not answer or answer == _NO_ANSWER:
             answer = "I couldn’t verify the evidence needed for this part of the request."
             status = "unverified"
@@ -12001,6 +12729,20 @@ async def _execute_compound_plan(question, components, actions, *, original_ques
             candidate = (prepared.get("structured_summary") or {}).get("data_freshness")
             prior_record = candidate if status == "verified" and item.get("requested_metric") == "latest_sale_record" else None
         outcomes.append({"action": item["requested_action"], "request": label, "status": status})
+        if (item["requested_action"] == "search" and dependency is None
+                and status in {"verified", "rendered"}):
+            browse = getattr(components["conversation_memory"], "project_browse", None) or {}
+            page = prepared.get("structured_summary") or {}
+            rows = page.get("projects")
+            if rows and page.get("search_page") and not page.get("budget_miss") and browse.get("pages"):
+                # Rendering normalizes dates and prices. Bind by the ordered
+                # canonical keys and remember the actual displayed values.
+                keys = [p.get("key") or p.get("id") for p in rows]
+                if (all(keys) and len(set(keys)) == len(keys) and all(p.get("name") for p in rows)
+                        and keys == [p.get("key") or p.get("id") for p in browse["pages"][-1]]):
+                    entry = {k: browse[k] for k in ("scope", "cursor_start", "lease_period") if k in browse}
+                    entry["pages"] = [*browse["pages"][:-1], [dict(p) for p in rows]]
+                    independent.append(entry)
         for key, value in (prepared.get("structured_summary") or {}).items():
             if value and not result["structured_summary"].get(key):
                 result["structured_summary"][key] = value
@@ -12017,11 +12759,25 @@ async def _execute_compound_plan(question, components, actions, *, original_ques
             if document not in result["documents"]:
                 result["documents"].append(document)
     record_evidence("requested_action_coverage", outcomes)
+    if (leases := result.get("project_search_leases")) and (
+            [r["key"] for r in leases["rows"]] !=
+            [p.get("key") for p in result["structured_summary"].get("projects") or ()]):
+        # Multiple independent pages have separate receipts, not one shortlist.
+        result.pop("project_search_leases")
     result["fast_answer"] = "\n\n".join(sections)
     result["advice_kind"] = "compound_request"
     result["requested_action_coverage"] = outcomes
     result["compound_execution_failures"] = execution_failures
     result["conversation_memory"] = components["conversation_memory"]
+    if len(independent) == len(actions) > 1 and not execution_failures:
+        result["conversation_memory"].project_browse = {**independent[-1], "searches": independent}
+        result["independent_searches"] = [
+            {"budget_aed": entry["scope"].get("budget_aed"), "area": entry["scope"].get("place"),
+             "beds": entry["scope"].get("beds"), "home_type": entry["scope"].get("search_property_type"),
+             "ready": entry["scope"].get("ready_only"),
+             "projects": [{"name": p["name"], "key": p.get("key") or p.get("id")} for p in entry["pages"][-1]]}
+            for entry in independent
+        ]
     if any(item.get("_verified_project") for item in actions):
         result["retrieval_result"]["structured_data"] = dict(result["structured_summary"])
     return result
@@ -12158,11 +12914,130 @@ def _record_understanding(question, plan, memory):
         "task_relation": plan.get("task_relation"),
         "requested_action": plan.get("requested_action"),
         "information_source": plan.get("information_source"),
+        "subject": plan.get("subject"),
+        "result_positions": list(plan.get("result_positions") or ()),
     }
     if memory is not None:
         memory.last_understanding = understanding
     _UNDERSTANDING_LOG.info("understanding %s", json.dumps({"question": question[:200], **understanding}, ensure_ascii=False))
     return understanding
+
+
+def _saved_card_fields(plan, page):
+    """Canonicalize planner field labels only. Names already accompany every card field."""
+    from app.answers.plan_scope import normalize_card_sales_metric
+
+    action = plan.get("requested_action")
+    if action not in {"attribute", "project_detail", "project_comparison"}:
+        return plan
+    fields = [plan.get("attribute"), plan.get("requested_metric"), *(plan.get("requested_metrics") or ())]
+    metrics = {normalize_card_sales_metric("_".join(label.split()))
+               for field in fields if field
+               for label in re.split(r"\band\b|[,+&]", field.casefold().replace("_", " "))
+               if label.strip()} - {"name", "project_name"}
+    if (not metrics or metrics - {"price", "recorded_sale_price", "median_sale_price"}
+            or set(plan.get("evidence_sources") or ()) - {"catalog", "sales", "conversation"}
+            or plan.get("stat") not in {None, "median"}
+            or any(plan.get(k) for k in ("qualifiers", "deliverables", "secondary_actions",
+                                         "months", "month", "year", "metric"))
+            or not all(p.get("price_kind") == "recent_sale" and p.get("price") for p in page)):
+        return plan
+    metric = "median_sale_price" if "median_sale_price" in metrics else "recorded_sale_price"
+    if action == "project_comparison":
+        return {**plan, "attribute": None, "requested_metric": metric}
+    if plan.get("result_positions") and (action == "attribute" or plan.get("attribute")):
+        return {**plan, "requested_action": "attribute", "attribute": "price", "requested_metric": metric}
+    return plan
+
+
+def _resume_catalog_search(memory, plan, question=""):
+    """Bind a follow-up to one displayed search before resolving edits or positions."""
+    browse = getattr(memory, "project_browse", None) or {}
+    searches = browse.get("searches")
+    if not browse or not plan:
+        return plan
+    action = plan.get("requested_action")
+    reference = plan.get("search_ref")
+    related = plan.get("task_relation") in {"continue", "switch", "review"}
+    paging = action == "page_next" and plan.get("subject") in {"shown_projects", "area", "unspecified", None}
+    if paging and plan.get("subject") != "shown_projects" and memory.get_dialogue_state().get("action") != "search":
+        paging = False
+    if paging and plan.get("task_relation") == "continue" and not plan.get("project"):
+        from app.answers.buyer_context import contains_span
+        from app.answers.plan_scope import requested_scope_is_unchanged
+
+        selected = (searches[reference - 1] if searches and type(reference) is int
+                    and 1 <= reference <= len(searches) else None)
+        saved = (selected or browse).get("scope") or {}
+        edits = [c for c in plan.get("constraints") or () if c.get("operation") != "keep"
+                 and c.get("field") in {"budget_aed", "bedrooms", "property_type", "area", "ready"}]
+        # A grounded replacement changes the query even if result_mode also
+        # says "advance". Do not turn a transaction cursor into a purchase.
+        replace_place = (plan.get("replace_areas") and plan.get("place")
+                         and contains_span(question, plan["place"])
+                         and any(c.get("field") == "area" and c.get("operation") == "set"
+                                 and c.get("value") == plan["place"] for c in edits))
+        if (edits and (selected or not searches) and saved.get("action") == "search"
+                and memory.get_dialogue_state().get("action") == "search"
+                and (replace_place or plan.get("result_mode") == "start")
+                and not requested_scope_is_unchanged(plan, saved)):
+            action, paging = "search", False
+            plan = {**plan, "requested_action": action, "route": "project_browse",
+                    "result_mode": "start", "subject": "area"}
+    if not searches:
+        return plan
+    editing = action == "search" and plan.get("task_relation") == "continue"
+    shown = (plan.get("subject") == "shown_projects" and plan.get("result_mode") == "reuse"
+             and (plan.get("information_source") != "conversation" or action == "attribute"))
+    if not related or not (editing or paging or shown):
+        return {k: v for k, v in plan.items() if k != "search_ref"}
+    if reference is None and not (paging or editing):
+        return plan
+    if paging or (editing and reference is None):
+        from app.answers.plan_scope import normalize_scope_slots
+
+        try:
+            typed = normalize_scope_slots(plan, project_comparison=True)
+        except ValueError:
+            return None
+        # A cursor can only be advanced with its original filters.
+        fields = {"home_type": "search_property_type", "beds": "beds", "budget_aed": "budget_aed"}
+        if editing:
+            for edit in plan.get("constraints") or ():
+                if edit.get("operation") != "keep":
+                    fields.pop({"property_type": "home_type", "bedrooms": "beds"}.get(
+                        edit.get("field"), edit.get("field")), None)
+        supplied = {key: typed[key] for key in fields if typed.get(key) not in (None, "any")}
+        matches = [i for i, entry in enumerate(searches, 1)
+                   if all(entry["scope"].get(fields[k]) == v for k, v in supplied.items())]
+        if len(matches) == 1 and (reference is None or (type(reference) is int and reference == 0 and supplied)):
+            reference = matches[0]
+        elif reference is None and browse.get("search_ref") in matches:
+            reference = browse["search_ref"]
+        if reference not in matches:
+            return None
+    if type(reference) is not int or not 1 <= reference <= len(searches):
+        return None
+    chosen = searches[reference - 1]
+    result = {**plan, "search_ref": reference}
+    if paging and result.get("record_limit") is None:
+        result["record_limit"] = _explicit_page_size(question, catalog=True)
+    if shown:
+        page = result.get("result_page")
+        if page is None:
+            page = len(chosen["pages"])
+        if type(page) is not int or not 1 <= page <= len(chosen["pages"]):
+            return None
+        result["result_page"] = page
+        result = _saved_card_fields(result, chosen["pages"][page - 1])
+    if editing or paging or (shown and memory.get_dialogue_state().get("action") == "search"):
+        memory.set_dialogue_state(chosen["scope"])
+        selected = chosen["pages"][result["result_page"] - 1] if shown else chosen["pages"][-1]
+        memory.active_candidates = [dict(row) for row in selected]
+        if editing and result.get("subject") == "shown_projects" and result.get("result_mode") == "start":
+            result["subject"] = "area"
+    memory.project_browse = {**chosen, "search_ref": reference, "searches": searches}
+    return result
 
 
 def _forget_previous_task(memory):
@@ -12377,7 +13252,27 @@ async def _prepare_acot_turn_inner(
     from app.answers.turn_resolve import _SEMANTIC_ACTIONS, _CONTEXT_ROUTES, coalesce_linked_recommendation
 
     source_question = coverage_context.get("input_question") or routing_question
+    if plan and not plan.get("actions") and not plan.get("secondary_actions"):
+        from app.answers.finance_calc import rental_return_scope
+
+        plan = rental_return_scope(plan, getattr(conversation_memory, "finance_scenario", None))
+        coverage_context["decision"] = plan
     issues = plan_contract_issues(source_question, plan, _SEMANTIC_ACTIONS, _CONTEXT_ROUTES)
+    if issues in ((), ("ungrounded_subaction_quote",)) and (grounded := _ground_purchase_actions(source_question, plan)):
+        # Resolve each location against the same pre-turn state before either
+        # search can replace it. This also applies to a judge-proposed retry.
+        previous = conversation_memory.get_dialogue_state()
+        if previous.get("place"):
+            grounded = await asyncio.to_thread(_fresh_purchase_location, grounded, previous, source_question)
+            grounded["actions"] = [
+                await asyncio.to_thread(_fresh_purchase_location, item, previous, source_question)
+                for item in grounded["actions"]]
+        places = {item["place"] for item in grounded["actions"]}
+        if len(places) == 1:
+            grounded["place"] = places.pop()
+        if not plan_contract_issues(source_question, grounded, _SEMANTIC_ACTIONS, _CONTEXT_ROUTES):
+            plan, issues = grounded, ()
+            coverage_context["decision"] = plan
     if issues == ("incompatible_action_dependency",) and (combined := _coalesce_yield_explanation(plan)):
         # Both original quotes were validated. Recheck the standalone operation before execution.
         if not plan_contract_issues(source_question, combined, _SEMANTIC_ACTIONS, _CONTEXT_ROUTES):
@@ -12505,6 +13400,25 @@ async def _prepare_acot_turn_inner(
     if len(actions) == 1:
         plan = single_action_decision(plan, actions, question=source_question)
         coverage_context["decision"] = plan
+    plan = _bind_ranked_areas(plan, conversation_memory, source_question)
+    if plan and getattr(conversation_memory, "project_browse", None):
+        bound = _resume_catalog_search(conversation_memory, plan, routing_question)
+        if bound is None:
+            turn = _fast_answer(question, "Which search should I use? Please specify the property type or budget.")
+            turn.update(action_status="clarification", timing_ms=timing_ms, ask_started=ask_started,
+                        rag_chain=rag_chain, conversation_memory=conversation_memory)
+            coverage_context["execution_path"] = "search_reference_clarification"
+            return turn
+        plan = bound
+    if plan and plan.get("requested_action") in {"search", "page_next"}:
+        from app.answers.plan_scope import resume_search_measures
+
+        history = getattr(conversation_memory, "turns", None) or ()
+        pending = ((history[-1].get("intent_attempt") or {}).get("pending_purchase") if history else None)
+        if pending:
+            plan = _resume_purchase_area_edit(plan, pending)
+        plan = resume_search_measures(plan, conversation_memory, source_question)
+    coverage_context["decision"] = plan
     if plan and plan.get("requested_action") == "area_rank":
         plan = _keep_yield_cap(plan, conversation_memory, source_question)
         coverage_context["decision"] = plan
@@ -12514,9 +13428,11 @@ async def _prepare_acot_turn_inner(
         plan = portfolio_scope(source_question, plan, getattr(conversation_memory, "finance_scenario", None))
         coverage_context["decision"] = plan
     elif plan and plan.get("requested_action") == "calculate":
-        from app.answers.finance_calc import handover_scope
+        from app.answers.finance_calc import handover_scope, rental_return_scope
 
-        plan = handover_scope(source_question, plan, getattr(conversation_memory, "finance_scenario", None))
+        previous_scenario = getattr(conversation_memory, "finance_scenario", None)
+        plan = rental_return_scope(plan, previous_scenario)
+        plan = handover_scope(source_question, plan, previous_scenario)
         coverage_context["decision"] = plan
     from app.answers.buyer_context import references_buyer_requirements
 
@@ -13638,6 +14554,12 @@ async def _prepare_chat_turn(question, components, language, *, repair_decision=
         return prepared
     previous = snapshot.get("dialogue_state") or {}
     current = memory.get_dialogue_state() if hasattr(memory, "get_dialogue_state") else {}
+    if (prepared.get("_ranked_areas") and current.get("action") == previous.get("action") == "area_rank"
+            and [r["place"] for r in prepared["_ranked_areas"]] == (current.get("last_result") or {}).get("communities")
+            and (any(current.get(k) != previous.get(k) for k in ("beds", "budget_aed", "ready_only", "limit"))
+                 or (current.get("last_result") or {}).get("operator") != (previous.get("last_result") or {}).get("operator"))):
+        # A re-run for a changed cohort can share the same prose and even the same winners.
+        return prepared
     # Matching text is expected when the same query still has the same latest
     # records. Require a new lookup, identical scope and matching delivered rows.
     page = current.get("displayed_sales") or {}
@@ -13704,7 +14626,9 @@ async def _prepare_chat_turn(question, components, language, *, repair_decision=
 
 async def _prepare_chat_turn_once(question, components, language, *, repair_decision=None):
     from app.answers.chat_language import simple_search_question, uses_hindi, validated_english_question
+    from app.answers.response_validation import writer_market_evidence
     from app.answers.turn_resolve import resolve_contextual_turn
+    from app.retrieval.evidence_capture import capture_evidence
 
     memory = components.get("conversation_memory")
     generate = _llm_generate_from(memory, components)
@@ -13716,19 +14640,27 @@ async def _prepare_chat_turn_once(question, components, language, *, repair_deci
         canonical = validated_english_question(question, (decision or {}).get("canonical_question"))
     if canonical is None:
         canonical = await english_search_question(question, generate)
-    if canonical is None:
-        prepared = _fast_answer(question, HINDI_CLARIFY if language == "hi" else
-                                "Which area or project would you like to know about, and what should I check?")
-        prepared["conversation_memory"] = memory
-    elif decision:
-        if repair_decision is not None:
-            components["_reviewed_route"] = True
-        try:
-            prepared = await _prepare_acot_turn(canonical, components, semantic_decision=decision, input_question=question)
-        finally:
-            components.pop("_reviewed_route", None)
-    else:
-        prepared = await _prepare_acot_turn(canonical, components, input_question=question)
+    # Each attempt owns its receipts. A discarded repeat/retry cannot feed the
+    # writer or the judge with data from an earlier execution scope.
+    with capture_evidence() as receipts:
+        if canonical is None:
+            prepared = _fast_answer(question, HINDI_CLARIFY if language == "hi" else
+                                    "Which area or project would you like to know about, and what should I check?")
+            prepared["conversation_memory"] = memory
+        elif decision:
+            if repair_decision is not None:
+                components["_reviewed_route"] = True
+            try:
+                prepared = await _prepare_acot_turn(canonical, components, semantic_decision=decision, input_question=question)
+            finally:
+                components.pop("_reviewed_route", None)
+        else:
+            prepared = await _prepare_acot_turn(canonical, components, input_question=question)
+    evidence = list(reversed(receipts))
+    if components.get("_judge_staged"):
+        prepared.setdefault("response_judge_evidence", {})["retrieval_receipts"] = evidence
+    if not prepared.get("use_fast") and (market_evidence := writer_market_evidence(evidence)):
+        prepared["writer_market_evidence"] = market_evidence
     prepared["question"] = question
     if language == "hi" and not prepared.get("repeat_answer"):
         answer = await _render_chat_answer(prepared)
@@ -13749,6 +14681,14 @@ async def _prepare_chat_turn_once(question, components, language, *, repair_deci
 
 
 
+def _answer_writer_inputs(prepared):
+    inputs = {"question": prepared["standalone_question"], "context": prepared["context"],
+              "question_type": prepared["question_type"]}
+    if market_evidence := prepared.get("writer_market_evidence"):
+        inputs["market_evidence"] = market_evidence
+    return inputs
+
+
 async def _render_chat_answer(prepared):
 
     # Temporary response debugging
@@ -13763,11 +14703,7 @@ async def _render_chat_answer(prepared):
     else:
         print("Response Mode: LLM GENERATION")
 
-        answer = await prepared["rag_chain"].generate_answer(
-            question=prepared["standalone_question"],
-            context=prepared["context"],
-            question_type=prepared["question_type"]
-        )
+        answer = await prepared["rag_chain"].generate_answer(**_answer_writer_inputs(prepared))
 
     print("====================================\n")
 
@@ -13850,11 +14786,7 @@ async def _judged_candidate(question, working, language, *, streaming=False, rep
             len(prepared.get("context") or ""),
         )
         if streaming and not prepared["use_fast"]:
-            parts = [part async for part in prepared["rag_chain"].stream_answer(
-                question=prepared["standalone_question"],
-                context=prepared["context"],
-                question_type=prepared["question_type"],
-            ) if part]
+            parts = [part async for part in prepared["rag_chain"].stream_answer(**_answer_writer_inputs(prepared)) if part]
             answer = "".join(parts).strip() or _NO_ANSWER
         else:
             answer = await _render_chat_answer(prepared)
@@ -13863,7 +14795,7 @@ async def _judged_candidate(question, working, language, *, streaming=False, rep
     summary = prepared["structured_summary"]
     summary["projects"] = ground_project_rows(summary.get("projects"))
     evidence = prepared.setdefault("response_judge_evidence", {})
-    evidence["retrieval_receipts"] = list(reversed(receipts))
+    evidence.setdefault("retrieval_receipts", list(reversed(receipts)))
     scenario = prepared.get("_strategy_update")
     if prepared.get("verified_calculation") and scenario and (
             scenario.get("kind") == "portfolio_split"
@@ -14183,6 +15115,12 @@ async def _dld_query_rescue(question, memory, working, language, status, answer,
         return None
     turn_memory = working.get("conversation_memory") or memory
     understood = {} if direct else getattr(turn_memory, "last_understanding", None) or {}
+    from app.answers.semantic_contract import TurnContract
+
+    if TurnContract.from_plan(understood).requires_displayed_projects:
+        # This query accepts only free text, so it cannot enforce the exact
+        # displayed project keys or resolve missing positions safely.
+        return None
     client = getattr(turn_memory, "llm_client", None)
     if (status.get("preserve_recommendation") or understood.get("requested_action") == "recommend"
             or understood.get("information_source") == "conversation" or client is None):
@@ -14441,13 +15379,16 @@ async def _grade_and_correct(question, components, original_context, prepared, a
         candidates.append((trail.get("second"), *trail["repaired"]))
         first = trail.get("first") or {}
         checks = first.get("checks") or {}
-        if (prepared.get("recommendation_evidence") and first.get("stage") == "response_generation"
+        if ((prepared.get("recommendation_evidence") or prepared.get("project_search_leases")
+             or prepared.get("comparison_has_internal_evidence") or prepared.get("_ranked_areas")
+             or (prepared.get("response_judge_evidence") or {}).get("retrieval_receipts"))
+                and first.get("stage") == "response_generation"
                 and first.get("verdict") == "PARTIAL" and all(checks.get(key) == "pass" for key in (
                     "relevance", "semantic_correctness", "logical_consistency", "facts", "faithfulness",
                     "context", "entities_and_constraints", "metric", "numbers", "hallucinations",
                 ))):
-            # Preserve a factually approved scoped shortlist if its rewrite
-            # failed. The same caveat safety check still gates delivery below.
+            # All handlers use the same factual, numerical and evidence gates
+            # below before a partial original can survive a failed rewrite.
             candidates.append((first, prepared, answer, working))
     else:  # a repair means the judge already discarded the first attempt
         candidates.append((trail.get("first"), prepared, answer, working))
@@ -14515,6 +15456,10 @@ async def _grade_and_correct_once(question, components, original_context, prepar
     )
     needs_new_evidence = (stage in {"question_understanding", "intent_routing", "conversation_context"}
                           or (stage == "data_retrieval" and not evidence_matches_task))
+    if (contract := prepared.get("_turn_contract")) and prepared.get("action_status") == "clarification":
+        logging.getLogger("acot.validation").info(
+            "Clarification review action=%s receipts=%d stage=%s",
+            contract.action, len(prepared["response_judge_evidence"].get("retrieval_receipts") or ()), stage)
     input_only = _input_only_calculation(plan)
     if (input_only and stage == "data_retrieval" and calculation
             and prepared["response_judge_evidence"].get("financial_scenario")
@@ -14573,6 +15518,51 @@ async def _grade_and_correct_once(question, components, original_context, prepar
     return prepared, answer if status["verdict"] in validation.ACCEPTED else None, working, status
 
 
+def _pending_purchase_filters(question, prepared):
+    """Keep only independently grounded buyer inputs, never a rejected page."""
+    from app.answers.intent_route import _property_type_from_text
+    from app.answers.query_rewrite import has_exclusive_price_cap
+
+    plan = prepared.get("response_judge_router") or {}
+    if (plan.get("requested_action") != "search" or plan.get("actions") or plan.get("secondary_actions")
+            or plan.get("task_relation") not in {"new", "switch"}
+            or plan.get("buyer_context_hypothetical") or plan.get("developer") or plan.get("project")):
+        return None
+    receipts = (prepared.get("response_judge_evidence") or {}).get("retrieval_receipts") or ()
+    scopes = [row["data"]["filters"] for row in receipts if row.get("source") == "project_search_scope"
+              and (row.get("data") or {}).get("filters")]
+    if len(scopes) != 1:
+        return None
+    filters = scopes[0]
+    home, cap = _property_type_from_text(question), parse_budget_aed(question)
+    if (not home or not cap or filters.get("property_types") != [home] or filters.get("max_price") != cap
+            or filters.get("communities") or filters.get("developers") or filters.get("offplan_only")
+            or filters.get("handover_year_min") or filters.get("handover_year_max")
+            or parse_bedrooms(question) != ([] if filters.get("bedrooms") is None else [filters["bedrooms"]])):
+        return None
+    return {"home_type": home, "budget_aed": cap, "beds": filters.get("bedrooms"),
+            "ready": bool(filters.get("ready_only")), "operator": "lt" if has_exclusive_price_cap(question) else "lte"}
+
+
+def _resume_purchase_area_edit(plan, pending):
+    """A location-only edit may refer to the immediately preceding search attempt."""
+    edits = plan.get("constraints") or ()
+    if (plan.get("requested_action") != "search" or plan.get("task_relation") != "continue"
+            or plan.get("project") or plan.get("developer") or plan.get("result_positions")
+            or not any(e.get("field") == "area" and e.get("operation") == "set" for e in edits)
+            or any(e.get("field") != "area" and e.get("operation") != "keep" for e in edits)):
+        return plan
+    carried = [e for e in edits if e.get("field") == "area"]
+    carried.append({"field": "budget_aed", "operation": pending["operator"], "value": str(pending["budget_aed"])})
+    for field, slot in (("bedrooms", "beds"), ("property_type", "home_type"), ("ready", "ready")):
+        value = pending[slot]
+        carried.append({"field": field, "operation": "set" if value is not None else "clear",
+                        "value": str(value).lower() if value is not None else None})
+    return {**plan, "constraints": carried, "entities": [e for e in plan.get("entities") or ()
+            if e.get("kind") not in {"property_type", "bedrooms", "budget_aed"}],
+            **{k: pending[k] for k in ("beds", "home_type", "ready", "budget_aed")}}
+
+
 async def _validated_chat_turn(question, components, language, *, streaming=False):
     from app.answers import response_validation as validation
 
@@ -14626,6 +15616,9 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
                     searched, working, preserve_answer = completed, kept_working, True
             calculation_plan = prepared.get("response_judge_router") or {}
             input_only = _input_only_calculation(calculation_plan)
+            contract = prepared.get("_turn_contract")
+            if contract and contract.requires_displayed_projects and prepared.get("action_status") == "clarification":
+                preserve_answer = True
             if not input_only and not preserve_answer and not ours and not judge_unavailable and working:
                 # Missing evidence can warrant another lookup. A missing verdict cannot.
                 plan = prepared.get("response_judge_router") or getattr(
@@ -14691,7 +15684,11 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
             # A rejected edit must neither overwrite nor erase the last accepted scenario.
             plan = prepared.get("response_judge_router") or {}
             prior = getattr(memory, "finance_scenario", None) or {}
+            pending_purchase = _pending_purchase_filters(question, prepared)
             prepared = _fast_answer(question, answer)
+            if pending_purchase:
+                prepared["intent_attempt"] = {"action": "search", "status": "validation_limitation",
+                                              "pending_purchase": pending_purchase}
             portfolio_edit = (plan.get("requested_action") == "calculate"
                               and plan.get("calculation") == "portfolio_split"
                               and not any(plan.get(k) for k in ("actions", "secondary_actions", "project", "developer"))
@@ -15194,11 +16191,7 @@ async def stream_acot(
             parts = []
             reply_stream = PublicAnswerStream()
 
-            async for delta in prepared["rag_chain"].stream_answer(
-                question=prepared["standalone_question"],
-                context=prepared["context"],
-                question_type=prepared["question_type"]
-            ):
+            async for delta in prepared["rag_chain"].stream_answer(**_answer_writer_inputs(prepared)):
                 if not delta:
                     continue
 

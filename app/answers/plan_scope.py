@@ -297,6 +297,57 @@ def select_displayed_candidates(rows, names, excluded):
             and not any(row is matches[0] for matches in omitted)]
 
 
+def resume_search_measures(plan, memory, question):
+    """Use the accepted page's lease period only on a refinement of that search."""
+    if (plan.get("task_relation") != "continue" or plan.get("scope") == "fresh" or plan.get("project")
+            or plan.get("actions") or plan.get("secondary_actions")):
+        return plan
+    browse = getattr(memory, "project_browse", None) or {}
+    period = browse.get("lease_period")
+    if not period or not hasattr(memory, "get_dialogue_state"):
+        return plan
+    state, previous = memory.get_dialogue_state(), browse.get("scope") or {}
+    if state.get("action") != "search" or any(state.get(k) != previous.get(k) for k in (
+            "place", "catalog_areas", "budget_aed", "beds", "search_property_type", "ready_only")):
+        return plan
+    from app.answers.analytical_context import comparison_bounds
+    from app.answers.turn_resolve import market_today
+    from app.retrieval.propai_catalog import RECENT_SALE_MONTHS
+
+    start, end = comparison_bounds({"months": RECENT_SALE_MONTHS}, market_today())
+    through = (date.fromisoformat(end) - timedelta(days=1)).isoformat()
+    if tuple(period) != (start, through) or explicit_date_range(question):
+        return plan
+    dates = {"from_date", "to_date", "month", "year", "months"}
+    edits = plan.get("constraints") or ()
+    supplied = [e for e in edits if e.get("field") in dates and e.get("operation") != "keep"]
+    if (any(plan.get(k) is not None for k in ("year", "month"))
+            or plan.get("months") not in (None, RECENT_SALE_MONTHS)):
+        return plan
+    # Planner dates can echo the inclusive UI end or exclusive SQL end.
+    # Neither representation changes a previously verified window.
+    allowed = {"from_date": {start}, "to_date": {through, end}, "months": {str(RECENT_SALE_MONTHS)}}
+    if any(e.get("operation") != "set" or str(e.get("value")) not in allowed.get(e["field"], ())
+           for e in supplied):
+        return plan
+    # A change to the active purchase filters keeps the measures from the
+    # accepted page even when the planner omits unchanged date/metric slots.
+    filter_edit = plan.get("requested_action") == "search" and any(
+        e.get("field") in {"bedrooms", "budget_aed", "area", "ready", "property_type"}
+        and e.get("operation") in {"set", "add", "remove", "replace", "clear"} for e in edits)
+    if supplied and not (filter_edit or _SAME_PERIOD.search(question)) and any(e["field"] != "months" for e in supplied):
+        return plan
+    result = {**plan, "constraints": [
+        {**e, "operation": "keep"} if e in supplied else e for e in edits]}
+    if (not plan.get("requested_metric") and not plan.get("requested_metrics")
+            and not plan.get("metric") and not plan.get("attribute")
+            and (filter_edit or plan.get("requested_action") == "page_next" or _SAME_PERIOD.search(question)
+                 or any(e.get("field") in dates and e.get("operation") == "keep" for e in edits))):
+        result.update(requested_metrics=["median_annual_rent"],
+                      evidence_sources=list(dict.fromkeys([*(plan.get("evidence_sources") or ()), "leases"])))
+    return result
+
+
 def requested_scope_is_unchanged(decision, state):
     """Distinguish copied filter values from actual changes to a saved result set."""
     sale = state.get("action") in _SALES
@@ -320,8 +371,24 @@ def requested_scope_is_unchanged(decision, state):
         "from_date": sold_scope.get("date_from"), "to_date": end,
     }
     cap_operator = ("lt" if state.get("strict_budget") else "lte") if sale else state.get("search_budget_operator")
+    if not sale and state.get("catalog_areas"):
+        from app.retrieval.propai_catalog import known_dubai_label
+
+        targets = [item for item in decision.get("constraints") or ()
+                   if item.get("field") == "area" and item.get("operation") != "keep"]
+        if targets:
+            if any(c.get("operation") != "set" or not c.get("value") for c in targets):
+                return False
+
+            def canonical(name):
+                return (known_dubai_label(name) or name).strip().casefold()
+
+            if {canonical(c["value"]) for c in targets} != {canonical(name) for name, _ in state["catalog_areas"]}:
+                return False
     for item in decision.get("constraints") or []:
         field, operation = item.get("field"), item.get("operation")
+        if field == "area" and not sale and state.get("catalog_areas"):
+            continue  # Checked as a complete set, never against the display label.
         if operation == "keep" or (field == "record_limit" and operation == "set"):
             continue
         if operation == "clear" and saved.get(field) is None and field in saved:

@@ -14,6 +14,69 @@ CALCULATIONS = ('typed_gross_yield', 'typed_noi', 'typed_unit_price', 'typed_com
 SUBJECT_TYPES = ('shown_projects', 'named_project', 'area', 'unspecified')
 
 
+@dataclass(frozen=True)
+class TurnContract:
+    """One attempt's requested work. Only executor receipts can supply facts."""
+    action: str | None
+    subject: str | None
+    operations: tuple[str, ...]
+    metrics: frozenset[str]
+    sources: frozenset[str]
+    constraints: tuple[tuple, ...]
+    positions: tuple[int, ...]
+
+    @classmethod
+    def from_plan(cls, plan):
+        # Invalid plans also produce a reviewed clarification. Do not raise
+        # while describing a schema error or invent an executed operation.
+        def items(value):
+            return value if isinstance(value, (list, tuple)) else ()
+
+        steps = [plan, *(s for s in items(plan.get("actions")) if isinstance(s, dict))]
+        return cls(
+            plan.get("requested_action"), plan.get("subject"),
+            tuple(s["requested_action"] for s in steps[1:] if s.get("requested_action"))
+            or tuple(filter(None, (plan.get("requested_action"), *items(plan.get("secondary_actions"))))),
+            frozenset(m for s in steps for m in [s.get("requested_metric"), *items(s.get("requested_metrics"))]
+                      if isinstance(m, str) and m),
+            frozenset(v for s in steps for v in items(s.get("evidence_sources")) if isinstance(v, str)),
+            tuple((c.get("field"), c.get("operation"), c.get("value"))
+                  for c in items(plan.get("constraints")) if isinstance(c, dict)),
+            tuple(items(plan.get("result_positions"))),
+        )
+
+    @property
+    def needs_leases(self):
+        from app.answers.analytical_context import RENT_COMPARISON_FIELDS
+        return "leases" in self.sources or bool(self.metrics & RENT_COMPARISON_FIELDS)
+
+    @property
+    def requires_displayed_projects(self):
+        return self.subject == "shown_projects" or (
+            self.action == "project_comparison" and bool(self.positions))
+
+    def evidence_status(self, prepared):
+        """Keep per-action outcomes and per-key gaps distinct from raw SQL hits."""
+        coverage = prepared.get("requested_action_coverage") or ()
+        slots = [{"action": item["action"], "status": item.get("status", "unverified")}
+                 for item in coverage if item.get("action")]
+        if not slots and self.action:
+            slots = [{"action": self.action, "status": prepared.get("action_status", "rendered")}]
+        leases = prepared.get("project_search_leases") or {}
+        missing = list(self.operations)
+        for item in slots:
+            if item["action"] in missing and item["status"] in {"verified", "rendered"}:
+                missing.remove(item["action"])
+        return {
+            "operations": slots, "requested_metrics": sorted(self.metrics),
+            "lease_status_by_project": [
+                {"key": row.get("key"), "status": row.get("lease_status")}
+                for row in leases.get("rows") or ()
+            ],
+            "missing_operations": missing,
+        }
+
+
 def normalize_subject(decision):
     """Recover a displaced category only from an independently typed target."""
     subject = decision.get('subject')
@@ -43,7 +106,7 @@ def normalize_subject(decision):
 def buyer_search_scope(question, decision):
     """Bind a buyer statement's grounded search fields without editing the saved brief."""
     from app.answers.buyer_context import apply_updates
-    from app.answers.intent_route import _BED_NAMED, _property_type_from_text
+    from app.answers.intent_route import _BED_NAMED, _property_type_from_text, parse_budget_aed
     from app.answers.query_rewrite import has_exclusive_price_cap
 
     edits = decision.get('constraints') or []
@@ -52,7 +115,12 @@ def buyer_search_scope(question, decision):
     cap = decision.get('budget_aed')
     # A personal ceiling is usable as the search cap only when both values agree.
     # Do not replace a separate price filter, an all-in limit or an optional preference.
-    bind_cap = (cap is not None and cap == grounded.get('budget_aed', {}).get('value')
+    explicit_cap = (decision.get("requested_action") == "search" and not decision.get("buyer_context_hypothetical")
+                    and any(e.get("field") == "personal_budget_aed" for e in edits)
+                    and not any(e.get("field") == "all_in" for e in edits)
+                    and not re.search(r"\ball[- ]in\b|\b(?:including|inclusive of)\b.*\b(?:fees|costs)\b", question, re.I)
+                    and parse_budget_aed(question) == cap)
+    bind_cap = (cap is not None and (cap == grounded.get('budget_aed', {}).get('value') or explicit_cap)
                 and not any(e.get('field') in {'budget_aed', 'all_in'} for e in edits)
                 and 'budget_basis' not in grounded and decision.get('purpose') != 'rental_home')
     text = decision.get('canonical_question') or question
@@ -87,7 +155,13 @@ def _invalid_metric_ids(decision):
     from app.answers.plan_scope import PROJECT_RECORD_METRICS
 
     values = decision.get('requested_metrics')
-    return values is not None and (not isinstance(values, list) or any(value not in PROJECT_RECORD_METRICS for value in values))
+    metrics = set(PROJECT_RECORD_METRICS)
+    if decision.get('requested_action') == 'calculate':
+        from app.answers.finance_calc import _RENTAL_RETURN_METRICS
+
+        metrics.update(_RENTAL_RETURN_METRICS - {None})
+    return values is not None and (not isinstance(values, list)
+                                   or any(not isinstance(value, str) or value not in metrics for value in values))
 
 
 def _norm(value):

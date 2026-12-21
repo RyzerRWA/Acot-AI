@@ -2039,10 +2039,9 @@ def _family_area_label(raw: str) -> str:
         return _FAMILY_LABELS[key]
     if key in ALIASES:
         return ALIASES[key]
-    for alias, proper in ALIASES.items():
-        if key == alias or key.startswith(alias + " "):
-            return proper
-    return text.title()
+    # A numbered phase is a separate community, even when its parent is an alias.
+    return " ".join(word if word.isupper() and re.fullmatch(r"[IVXLCDM]+", word)
+                    else word.title() for word in text.split())
 
 
 def _family_share(part, whole) -> float:
@@ -2253,7 +2252,7 @@ def format_family_areas(
         elif prefer_premium:
             scope = "These areas are ordered by typical recorded price for homes with three or more bedrooms, highest first."
         elif focus.get("avoid_towers") or focus.get("kids"):
-            scope = "For low-rise options, the shortlist weighs villa sales among completed villa and apartment sales over the last 12 months."
+            scope = "The shortlist weighs the villa share of completed villa and apartment sales over the last 12 months."
             villa_sales = first.get("existing_villas")
             completed_sales = first.get("existing_sales")
             if villa_sales and completed_sales and villa_sales <= completed_sales:
@@ -2263,9 +2262,10 @@ def format_family_areas(
 
     lines = [lead, "", scope]
     if areas:
-        lines.extend(["", "| Community | Villa sales | Villa share of completed villa and apartment sales | Sales of homes with 3+ bedrooms | Typical 3+ bedroom sale |",
-                      "|---|---:|---:|---:|---:|"])
         shown = (fitting or areas)[:5]
+        villa_label = "Completed villa sales" if all(r.get("existing_villas") for r in shown) else "Villa sales"
+        lines.extend(["", f"| Community | {villa_label} | Villa share of completed villa and apartment sales | Sales of homes with 3+ bedrooms | Typical 3+ bedroom sale |",
+                      "|---|---:|---:|---:|---:|"])
         for row in shown:
             name = str(row.get("area") or "This area").strip().replace("|", "\\|")
             ready_villas = row.get("existing_villas")

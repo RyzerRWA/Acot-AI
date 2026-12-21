@@ -227,11 +227,10 @@ def test_filtered_buy_keeps_household_and_bedrooms():
     assert "Jumeirah Village Circle" in (route["subject"] or "")
 
 
-def test_family_questions_read_different_intents():
+def test_family_questions_read_different_intents(monkeypatch):
     general = classify_intent("Which Dubai areas are best for families?")
-    towers = classify_intent(
-        "Best communities for a family with kids, not just the busiest towers."
-    )
+    tower_question = "Best communities for a family with kids, not just the busiest towers."
+    towers = classify_intent(tower_question)
     villas = classify_intent(
         "Where should a family live in Dubai if they want more 3-bedroom and villa stock?"
     )
@@ -242,13 +241,20 @@ def test_family_questions_read_different_intents():
     assert villas["focus"]["want_3bed"] is True
     assert villas["focus"]["want_villas"] is True
     general_text = format_family_areas(_family_sample(), general["focus"])
-    towers_text = format_family_areas(_family_sample(), towers["focus"])
-    # Both lead with the shortlist, then explain the buyer's different priorities.
-    assert general_text.startswith("Start with **")
+    # The turn adds the building-height limitation after formatting the table.
+    monkeypatch.setattr(intent_turns, "fetch_family_areas", lambda pool, focus: _family_sample())
+    monkeypatch.setattr(intent_turns, "_search", lambda *args, **kwargs: ([], []))
+    towers_text = intent_turns._family_areas_turn(tower_question, towers)["fast_answer"]
+    # The opening describes the evidence, then the scope explains the buyer's priorities.
+    for answer in (general_text, towers_text):
+        intro = answer.split("\n\n", 1)[0].lower()
+        assert "family home" in intro and "recorded villa sales" in intro
+        assert "Mudon" in answer and "2,500,000" in answer
     assert general_text.split("\n\n")[1] != towers_text.split("\n\n")[1]
     assert "does not tag" not in general_text.lower()
-    assert "towers" in towers_text.lower() or "low-rise" in towers_text.lower()
-    assert "villa share" in towers_text.lower() or "high share of villas" in towers_text.lower() or "lead on villa" in towers_text.lower()
+    assert "high-rises need a separate check" in towers_text.lower()
+    assert "villa share" in towers_text.split("\n\n")[1].lower()
+    assert "88%" in towers_text
 
 
 def test_kids_followup_reranks_away_from_busy_tower_volume(monkeypatch):
@@ -1263,6 +1269,8 @@ def test_show_more_skips_projects_already_on_screen(monkeypatch):
 
     def fake_pool(filters, skip_names=None, limit=6):
         skip = {str(name).lower() for name in (skip_names or set())}
+        assert {"hanover square", "diamond views 1"} <= skip
+        assert filters["verify_recommendation_scope"]
         assert filters.get("communities")
         assert filters.get("bedrooms") == 3
         assert filters.get("max_price") == 1_800_000
@@ -1272,7 +1280,12 @@ def test_show_more_skips_projects_already_on_screen(monkeypatch):
             {"id": "P3", "name": "Later Match", "price": 1_650_000, "bedroom_min": 3, "bedroom_max": 3, "sales_count": 8},
             {"id": "P4", "name": "Another Match", "price": 1_720_000, "bedroom_min": 3, "bedroom_max": 3, "sales_count": 14},
         ]
-        kept = [row for row in rows if row["name"].lower() not in skip]
+        kept = [
+            {**row, "price_kind": "recent_sale", "sale_evidence_scoped": True,
+             "community": "Jumeirah Village Circle", "last_sold_on": "2026-10-01"}
+            for row in rows if row["name"].lower() not in skip
+        ]
+        kept.append({**kept[0], "id": "P5", "name": "Unscoped sale", "sale_evidence_scoped": False})
         return kept, []
 
     monkeypatch.setattr(intent_turns, "_recommend_pool", fake_pool)
@@ -1281,8 +1294,7 @@ def test_show_more_skips_projects_already_on_screen(monkeypatch):
     names = [row["name"] for row in turn["structured_summary"]["projects"]]
     assert "Hanover Square" not in names
     assert "Diamond Views 1" not in names
-    assert "Later Match" in names
-    assert names[0] == "Another Match"
+    assert names == ["Another Match", "Later Match"]
     assert "specify" not in turn["fast_answer"].lower()
     assert "Jumeirah Village Circle" in turn["fast_answer"]
     assert turn["standalone_question"] == prior
@@ -1455,14 +1467,17 @@ def test_show_me_villas_turn_uses_propai_sales(monkeypatch):
             "community": "DAMAC Islands",
             "price": 2_903_000,
             "price_kind": "recent_sale",
+            "sale_evidence_scoped": True,
+            "last_sold_on": "2026-10-01",
             "sales_count": 300,
         }
     ]
 
     def fake_pool(filters, skip_names=None, pool_size=None):
         assert filters.get("property_type") == "villa"
+        assert filters["verify_recommendation_scope"]
         assert not filters.get("communities")
-        return rows, []
+        return [*rows, {**rows[0], "name": "Unverified villa", "sale_evidence_scoped": False}], []
 
     monkeypatch.setattr(intent_turns, "_recommend_pool", fake_pool)
     turn = intent_turns.recommend_data_turn("show me villas properties")
@@ -1470,7 +1485,8 @@ def test_show_me_villas_turn_uses_propai_sales(monkeypatch):
     text = turn["fast_answer"].lower()
     assert "starting price" not in text
     assert "damac islands" in text
-    assert turn["structured_summary"]["projects"][0]["name"] == "DAMAC Islands 2 - Bahamas 1"
+    assert [p["name"] for p in turn["structured_summary"]["projects"]] == ["DAMAC Islands 2 - Bahamas 1"]
+    assert "unverified villa" not in text
 
 
 def test_villas_under_budget_in_business_bay_is_filtered():
@@ -1523,7 +1539,14 @@ def test_villa_filter_does_not_fill_with_apartments(monkeypatch):
 
 
 def test_villa_miss_in_business_bay_lists_villas_elsewhere(monkeypatch):
+    import run
+    from app.memory.conversation_memory import ConversationMemory
+    from app.retrieval import propai_catalog as catalog
+
     def fake_pool(filters, skip_names=None, pool_size=None):
+        assert filters["communities"] == ["Business Bay"]
+        assert filters["property_types"] == ["villa"]
+        assert filters["max_price"] == 4_000_000 and filters["exclusive_max_price"]
         return [], []
 
     alts = [
@@ -1532,13 +1555,14 @@ def test_villa_miss_in_business_bay_lists_villas_elsewhere(monkeypatch):
             "community": "DAMAC Islands",
             "price": 2_903_000,
             "price_kind": "recent_sale",
+            "location_key": "villa-1",
+            "sale_evidence_scoped": True,
+            "last_sold_on": "2026-10-01",
             "sales_count": 300,
         }
     ]
     monkeypatch.setattr(intent_turns, "_recommend_pool", fake_pool)
-    monkeypatch.setattr(
-        intent_turns, "fetch_villa_projects_under_budget", lambda *a, **k: alts
-    )
+    # Direct recommendations must keep the requested community strict.
     turn = intent_turns.recommend_data_turn(
         "Only villas under AED 4M. in business bay",
         None,
@@ -1554,8 +1578,29 @@ def test_villa_miss_in_business_bay_lists_villas_elsewhere(monkeypatch):
     text = turn["fast_answer"].lower()
     assert "business bay" in text
     assert "recorded" in text or "transaction" in text or "acot recommend" in text
-    assert "damac islands" in text
-    assert turn["structured_summary"]["projects"][0]["name"] == "DAMAC Islands 2 - Bahamas 1"
+    assert "damac islands" not in text
+    assert turn["structured_summary"]["projects"] == []
+
+    # The catalog search owns outside-area suggestions, separate from exact matches.
+    memory = ConversationMemory()
+    memory.set_dialogue_state(dict(action="search", place="Business Bay", search_property_type="villa",
+                                   strict_budget=True, budget_aed=4_000_000, search_budget_operator="lt"))
+    monkeypatch.setattr(catalog, "browse_projects_near_budget", lambda *a, **kw: ([], 0, None))
+    monkeypatch.setattr(catalog, "known_dubai_label", lambda name: name)
+
+    def alternatives(filters, **kwargs):
+        assert "communities" not in filters and filters["property_types"] == ["villa"]
+        assert filters["max_price"] == 4_000_000 and filters["exclusive_max_price"]
+        assert filters["verify_recommendation_scope"] and filters["strict_budget"]
+        return alts, len(alts)
+
+    monkeypatch.setattr(catalog, "agent_projects", alternatives)
+    search = run._execute_search_from_state("Only villas under AED 4M. in business bay", memory)
+    text = search["fast_answer"].lower()
+    assert "alternatives outside business bay" in text
+    assert "damac islands 2 - bahamas 1" in text and "2,903,000" in text
+    assert not search["structured_summary"]["projects"]
+    assert memory.get_dialogue_state()["place"] == "Business Bay"
     assert "1,799,825" not in text
 
 
@@ -1647,16 +1692,20 @@ def test_split_turn_rejects_handover_only_towers(monkeypatch):
         },
     ]
 
-    monkeypatch.setattr(
-        intent_turns,
-        "fetch_studio_projects_under_budget",
-        lambda budget=None, limit=8: studios,
-    )
-    monkeypatch.setattr(
-        intent_turns,
-        "fetch_villa_projects_under_budget",
-        lambda budget=None, limit=8, property_type="villa", bedrooms=None: villas,
-    )
+    from app.retrieval import propai_catalog as catalog
+
+    def lookup(filters, **kwargs):
+        assert filters["max_price"] == 700_000 and filters["exclusive_max_price"]
+        assert filters["verify_recommendation_scope"] and filters["strict_budget"]
+        kind, beds = filters["property_type"], filters["bedrooms"]
+        assert (kind, beds) in {("apartment", 0), ("villa", 4)}
+        rows = studios if kind == "apartment" else villas
+        result = [{**row, "bedroom_min": beds, "bedroom_max": beds,
+                   "sale_evidence_scoped": bool(row.get("sales_count"))} for row in rows]
+        result.append({**result[-1], "name": "At exclusive cap", "price": 700_000})
+        return result, len(result)
+
+    monkeypatch.setattr(catalog, "agent_projects", lookup)
     turn = intent_turns.recommend_data_turn(
         "I need a 4-bedroom villa and a studio under AED 700,000",
         None,
@@ -1668,8 +1717,7 @@ def test_split_turn_rejects_handover_only_towers(monkeypatch):
     )
     assert turn is not None
     names = [row["name"] for row in turn["structured_summary"]["projects"]]
-    assert "Ajmal Sarah" in names
-    assert "Evidence Villa Park" in names
+    assert names == ["Ajmal Sarah", "Evidence Villa Park"]
     assert "Forest City Tower 3" not in names
     assert "Sobha Central" not in names
     text = turn["fast_answer"].lower()
@@ -1701,7 +1749,9 @@ def test_villa_deepen_miss_is_positive_and_empty(monkeypatch):
     assert turn is not None
     assert turn["structured_summary"]["projects"] == []
     text = turn["fast_answer"].lower()
-    assert "acot recommend" in text
+    assert "recorded sales" in text and "4-bedroom villas" in text
+    assert "at or below aed 700,000" in text
+    assert "couldn’t verify any projects" in text
     assert "forest city" not in text
     assert "sobha central" not in text
     assert "mostly apartments" not in text

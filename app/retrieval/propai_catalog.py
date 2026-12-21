@@ -2297,7 +2297,7 @@ def _place_label(value) -> str:
 
 
 def area_ranking(metric: str, beds: int | None = None, limit: int = 8, *,
-                 purchase_scope: dict | None = None) -> list[dict]:
+                 purchase_scope: dict | None = None, ready_cap: tuple[int, bool] | None = None) -> list[dict]:
     """Dubai areas ranked over the last 12 months, apartments unless a purchase scope specifies another type.
 
     cheapest_rent / priciest_rent: median yearly rent (registered contracts).
@@ -2307,7 +2307,17 @@ def area_ranking(metric: str, beds: int | None = None, limit: int = 8, *,
     """
     place = "coalesce(nullif(btrim(master_project_prop_ai), ''), area_name_prop_ai)"
     bed_sql, bed_params = ("and bedrooms = %s", [int(beds)]) if beds is not None else ("", [])
+    if ready_cap is not None and (metric != "best_yield" or purchase_scope is not None):
+        raise ValueError("Ready price caps require matched apartment yields")
     if metric == "best_yield" and purchase_scope is None:
+        cap_sql, cap_params = "", []
+        if ready_cap is not None:
+            amount, exclusive = ready_cap
+            if type(amount) is not int or amount <= 0 or type(exclusive) is not bool:
+                raise ValueError("Invalid ready apartment price cap")
+            # Screen the complete group's median, never truncate individual sales.
+            cap_sql = "and price < %s" if exclusive else "and price <= %s"
+            cap_params.append(amount)
         # Same matching and minimum group size as _matched_yield_evidence, in
         # one citywide query. Apply the existing area floors after matching.
         sql = f"""
@@ -2336,10 +2346,10 @@ def area_ranking(metric: str, beds: int | None = None, limit: int = 8, *,
                    percentile_cont(0.5) within group (order by rent)::bigint as rent,
                    round((percentile_cont(0.5) within group (order by 100.0 * rent / price))::numeric, 2) as yield_pct
             from ready join leases using (place, location_key_project, bedrooms)
-            where btrim(place) <> '' and place !~* 'industrial'
+            where btrim(place) <> '' and place !~* 'industrial' {cap_sql}
             group by place having sum(sales) >= 100 and sum(rents) >= 200
             order by yield_pct desc, place limit %s"""
-        params = (*bed_params, *bed_params, max(1, min(int(limit), 15)))
+        params = (*bed_params, *bed_params, *cap_params, max(1, min(int(limit), 15)))
         return [{**row, "place": _place_label(row["place"])} for row in fetch(sql, params)]
     # For purchase shortlists compare the same type of completed home across
     # communities. Screen full medians, never medians of price-capped sales.

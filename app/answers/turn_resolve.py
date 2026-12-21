@@ -214,6 +214,7 @@ def normalize_buyer_route(question, decision):
 
 def _context_schema() -> dict:
     from app.answers.conversation_recall import FIELDS
+    from app.answers.finance_calc import _RENTAL_RETURN_METRICS
     from app.answers.requirement_coverage import KINDS
     from app.answers.semantic_contract import CALCULATIONS, SUBJECT_TYPES
     from app.answers.plan_scope import PROJECT_RECORD_METRICS, SALE_ORDERS
@@ -230,7 +231,8 @@ def _context_schema() -> dict:
         "information_source": {"type": ["string", "null"], "enum": ["conversation", "market", "both", "none", None]},
         "requested_action": {"type": ["string", "null"], "enum": [*sorted(_SEMANTIC_ACTIONS), None]},
         "secondary_actions": {"type": "array", "items": {"type": "string", "enum": sorted(_SEMANTIC_ACTIONS)}},
-        "requested_metrics": {"type": "array", "items": {"type": "string", "enum": list(PROJECT_RECORD_METRICS)}},
+        "requested_metrics": {"type": "array", "items": {"type": "string",
+                              "enum": sorted(set(PROJECT_RECORD_METRICS) | (_RENTAL_RETURN_METRICS - {None}))}},
         "sales_group_by": {"type": ["string", "null"], "enum": ["month", "quarter", "year", None]},
         "result_positions": {"type": "array", "items": {"type": "integer"}},
         "evidence_sources": {"type": "array", "items": {"type": "string", "enum": list(_SEMANTIC_SOURCES)}},
@@ -261,7 +263,7 @@ def _context_schema() -> dict:
         "definition": ("gross_yield", "net_yield"), "metric": tuple(REQUIREMENTS),
         "share_kind": ("occupied", "vacant"),
         "calculation": ("equal_exit_cost", "cash_vs_financed", "service_charge_cap",
-                        "portfolio_split", "purchase_cash_scenario", "handover_break_even", *CALCULATIONS),
+                        "portfolio_split", "purchase_cash_scenario", "handover_break_even", "rental_return_scenario", *CALCULATIONS),
         "purpose": ("family_home", "owner_occupation", "investment", "holiday_home", "rental_home"),
         "result_mode": ("start", "advance", "reuse"),
         "subject": SUBJECT_TYPES, "sale_order": SALE_ORDERS,
@@ -325,6 +327,9 @@ async def resolve_contextual_turn(question, memory, llm_generate, *, review=None
         context["active_financial_scenario"] = scenario
     if state.get("action") == "recommend" and (state.get("last_result") or {}).get("communities"):
         context["recommended_communities"] = state["last_result"]["communities"]
+    if state.get("action") == "area_rank" and (ranking := state.get("last_result")):
+        context["ranked_communities"] = {key: ranking[key] for key in
+            ("communities", "metric", "home_type", "selected", "preferred", "operator") if key in ranking}
     focused_project = (getattr(memory, "active_entities", None) or {}).get("project")
     if focused_project and ((last and focused_project.casefold() in last.casefold()) or state.get("sale_project_key")):
         context["focused_project"] = focused_project
@@ -385,7 +390,7 @@ async def resolve_contextual_turn(question, memory, llm_generate, *, review=None
             "place": ranked_area["place"], "from_date": scope.get("date_from"),
             "to_date_exclusive": scope.get("date_to"), "filters": scope.get("filters") or [],
         }
-    if shown := [{k: p[k] for k in ("id", "key", "name") if p.get(k)} for p in _shown_projects(memory)[:8]]:
+    if state.get("action") != "area_rank" and (shown := [{k: p[k] for k in ("id", "key", "name") if p.get(k)} for p in _shown_projects(memory)[:8]]):
         context["shown_projects"] = shown
     if recent and recent[-1].get("displayed_sale_projects"):
         context["latest_sales_page_projects"] = [row["name"] for row in recent[-1]["displayed_sale_projects"]["projects"]]
@@ -592,6 +597,11 @@ Dubai-wide options. Distinguish this from projects within a community and from a
 A change of purpose with the same budget keeps the confirmed purchase budget, not a hypothetical calculation price.
 Resolve ordinal community references from recommended_communities in display order. Use subject=area,
 result_positions with the one-based selection, and place for the selected name. Keep the buyer's cap.
+For ranked_communities use that display order for area positions. A filter-only change continues area_rank
+with the same metric, count and unedited filters. A project search within a chosen area uses search,
+task_relation=switch. Use the preferred community for an implicit recommendation reference and retain its filters.
+For a referenced purchase budget use the buyer's stated purchase amount, never a scenario or a market price.
+For a project list with sales and registered rents include catalog, sales and leases in evidence_sources.
 On follow-ups about selected projects retain their bedroom, completion and type filters unless expressly changed.
 Use last_project_cohort.yield_leader for a reference to the project just recommended for gross yield.
 Use subject=named_project and project for a single project's transactions. A new named choice takes priority.
@@ -832,6 +842,16 @@ The area_sales and project_browse actions handle simple follow-ups on an active 
   For these single-property calculation families use the typed operation instead of matching the wording:
   typed_gross_yield: purchase_price and exactly one of annual_rent or monthly_rent.
   typed_noi: purchase_price, annual_collected_rent, annual_operating_costs (explicit total), optional acquisition_fees.
+  For a buyer-supplied rental scenario combining vacancy, costs and returns, use rental_return_scenario.
+  Quote purchase_price, annual_rent (or monthly_rent), annual_operating_costs and vacancy_months.
+  Annual rent quoted before vacancy is annual_rent, even when the buyer uses a verb such as receive or earn.
+  Use annual_collected_rent only when the amount already reflects vacancy. Never calculate an operand yourself.
+  For a follow-up adjustment keep rental_return_scenario and task_relation=continue. Quote only the changed inputs.
+  Use signed rent_change_pct and cost_change_pct for relative changes, with verbatim quotes naming the role,
+  direction and percent. For a new absolute amount use the original field. Keep earlier vacancy and price unless edited.
+  Calculating NOI and gross and net yield for one set of inputs is one action using requested_metric=rental_returns.
+  For rental_returns leave requested_metrics empty unless the buyer separately requests a supported financial measure.
+  A stated rent is not a request for registered rents or rental contract counts.
   typed_unit_price: purchase_price and exactly one of area_sqft or area_sqm.
   typed_compound_growth: purchase_price, growth_rate_pct (annual percentage points), years (whole years).
   For these typed calculation families the requested_metric MUST be compatible with calculation:
@@ -886,6 +906,34 @@ request using the existing conversation pathway.
 Conversation input:
 """
     schema = _context_schema()
+    # The page number is local to a search. Offer a separate reference only
+    # when a single answer actually displayed independent catalog searches.
+    searches = (browse or {}).get("searches")
+    if searches:
+        context["independent_searches"] = [
+            {"search_ref": i, "filters": {k: entry["scope"].get(k) for k in (
+                "place", "beds", "budget_aed", "search_budget_operator", "search_property_type",
+                "ready_only", "offplan_only", "search_developers", "source_question")},
+             "latest_page": len(entry["pages"]),
+             "latest_projects": [p["name"] for p in entry["pages"][-1]]}
+            for i, entry in enumerate(searches, 1)
+        ]
+        context["last_selected_search"] = browse.get("search_ref")
+        schema["properties"]["search_ref"] = {
+            "type": ["integer", "null"], "enum": [None, *range(len(searches) + 1)],
+            "description": (
+                "Select the independent_searches reference the customer is resuming, editing or referring to. "
+                "Use the original question to distinguish the groups. A change to one group keeps its other "
+                "filters. Use continue for edits and pagination. For another batch, use page_next and preserve "
+                "the requested record_limit. For positions within a group count from 1 on its latest page, "
+                "leaving result_page null unless a particular page was requested. For the name and price on a "
+                "saved card use requested_action=attribute, attribute=price, subject=shown_projects and "
+                "result_mode=reuse. A full project overview or a new transaction lookup is a different operation. "
+                "Use 0 for ambiguous group "
+                "references. Use null for a new search, unrelated task or reference to a different result set."
+            ),
+        }
+        schema["required"].append("search_ref")
     prompt = instructions + json.dumps(context, ensure_ascii=False)
     try:
         structured = getattr(getattr(llm_generate, "__self__", None), "generate_structured", None)
@@ -1282,6 +1330,12 @@ def single_action_decision(decision, actions, *, question=None):
     item = dict(actions[0])
     item.pop("quote", None)
     action = item.get("requested_action")
+    if (action == (decision or {}).get("requested_action") == "calculate"
+            and decision.get("calculation") in {"rental_return_scenario", "typed_noi"}
+            and any(op.get("field") == "vacancy_months" for op in decision.get("operands") or ())):
+        # Top-level inputs are grounded in the entire message. Revalidate them
+        # against the buyer text instead of letting a sole output clause drop them.
+        return {**decision, "actions": [], "secondary_actions": []}
     if (question and (decision or {}).get("requested_action") == "calculate"
             and action in {"guidance", "market_evidence"}
             and item.get("requested_metric") in {None, "source_verification"}

@@ -16,6 +16,7 @@ ACTIONS = frozenset({
     "sales_stat",
     "sales_list",
     "area_comparison",
+    "area_rank",
     "developer_inventory",
     "availability",
     "affordability",

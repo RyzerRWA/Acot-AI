@@ -99,6 +99,7 @@ _SCENARIO_FIELDS = {
     "portfolio_split": {"total_budget", "unit_count"},
     "purchase_cash_scenario": {"available_cash"},
     "handover_break_even": {"ready_price", "alternative_price"},
+    "rental_return_scenario": {"purchase_price", "annual_rent", "annual_operating_costs", "vacancy_months"},
 }
 
 
@@ -136,6 +137,240 @@ def _duration_matches(basis, field, value):
         return False
     raw = quantities[0]
     return Decimal(_DURATION_WORDS.index(raw) if raw in _DURATION_WORDS else raw) == Decimal(str(value))
+
+
+_RENTAL_RETURN_KIND = "rental_return_scenario"
+_RENTAL_RETURN_METRICS = {
+    None, "gross_yield", "gross_rental_yield", "net_yield", "net_rental_yield",
+    "noi", "net_operating_income", "rental_returns", "collected_rent", "annual_collected_rent",
+}
+_RENTAL_COST_ROLE = r"\b(?:maintenance|service charges?|operating (?:costs|expenses)|running (?:costs|expenses)|annual (?:costs|expenses))\b"
+_VACANCY_ROLE = r"\b(?:vacancy|vacant|unoccupied|empty|without (?:a )?tenant)\b"
+_COLLECTED_ROLE = r"\b(?:collected|effective|actual|after vacancy|net rent)\b"
+
+
+def rental_return_scope(plan, previous):
+    """Adapt legacy calculator labels only within a buyer-supplied rental scenario."""
+    if not plan or plan.get("requested_action") != "calculate":
+        return plan
+    kind = plan.get("calculation")
+    if kind == _RENTAL_RETURN_KIND:
+        return plan
+    if kind not in (None, "typed_noi", "typed_gross_yield"):
+        return plan
+    fields = {item.get("field") for item in plan.get("operands") or ()}
+    if (("vacancy_months" in fields and fields & {"annual_rent", "monthly_rent", "annual_collected_rent"}) or
+            (plan.get("task_relation") == "continue" and (previous or {}).get("kind") == _RENTAL_RETURN_KIND)):
+        return {**plan, "calculation": _RENTAL_RETURN_KIND, "route": "buyer_calculation"}
+    return plan
+
+
+def _rental_operand(field, span):
+    from app.answers.semantic_contract import _ANNUAL, _MONTHLY, _parse, _role_text
+
+    text = _role_text(span)
+    if field == "vacancy_months":
+        if not re.search(_VACANCY_ROLE, text):
+            return None
+        duration = re.sub(r"\b(?:vacant|unoccupied|empty)\s+(?=months?\b)", "", text)
+        match = re.search(_WAIT_SPAN, duration)
+        if not match or not re.fullmatch(_WAIT_UNITS["wait_months"], match["unit"]):
+            return None
+        token = match[1]
+        value = Decimal(_DURATION_WORDS.index(token) if token in _DURATION_WORDS else token)
+        return value if 0 <= value <= 12 and _duration_matches(duration, "wait_months", value) else None
+    if field in {"rent_change_pct", "cost_change_pct"}:
+        rent = bool(re.search(r"\b(?:rent|rental income|kiraya|kiraye)\b", text))
+        costs = bool(re.search(_RENTAL_COST_ROLE, text))
+        if rent == costs or (field == "rent_change_pct") != rent:
+            return None
+        # A percentage change needs an explicit direction and a relative basis.
+        rate = re.search(r"\bby\s+(\d+(?:\.\d+)?)\s*(?:%|percent\b)", text)
+        up = bool(re.search(r"\b(?:increas\w*|ris(?:e|es|ing)|rais\w*|goes up|higher)\b", text))
+        down = bool(re.search(r"\b(?:decreas\w*|reduc\w*|fall\w*|cut|drop\w*|goes down|lower)\b", text))
+        if not rate or up == down:
+            return None
+        magnitude = Decimal(rate[1])
+        return magnitude if up else -magnitude
+    if field in {"annual_rent", "monthly_rent"} and re.search(_COLLECTED_ROLE, text):
+        return None
+    # In a rental scenario an owner's quoted charge can express rent without
+    # the noun. Require the whole clause to be a single price and frequency.
+    # A service charge, management fee or payment by the owner cannot match.
+    if field in {"annual_rent", "monthly_rent"} and re.fullmatch(
+        rf"(?:(?:i|we|the owner|the landlord) (?:would |will |can )?)?"
+        rf"(?:charge|charging|ask for)\s+{_MONEY}\s+(?:{_MONTHLY.pattern}|{_ANNUAL.pattern})", text, re.I
+    ):
+        return _parse(field, "rent " + text)
+    if field == "annual_operating_costs":
+        if not re.search(_RENTAL_COST_ROLE, text) or not _ANNUAL.search(text) or _MONTHLY.search(text):
+            return None
+        # Bind a single stated cost. The renderer makes the scope of costs explicit.
+        return _parse(field, "total operating costs " + text)
+    return _parse(field, text)
+
+
+def _rental_input_clauses(text):
+    return [clause.strip() for clause in re.split(r"[,.;?!।](?!\d)|\b(?:and|but|with|और)\b", text)
+            if clause.strip()]
+
+
+def unqualified_rental_amount(question):
+    """Find an explicitly stated rent whose payment period is missing."""
+    from app.answers.semantic_contract import _ANNUAL, _MONTHLY, _role_text
+
+    clauses = _rental_input_clauses(_role_text(question))
+    values = []
+    for clause in clauses:
+        if not (_ANNUAL.search(clause) or _MONTHLY.search(clause)) and (
+                amount := _rental_operand("annual_rent", "annual " + clause)) is not None:
+            values.append(amount)
+    return values[0] if len(values) == 1 else None
+
+
+def _rental_return_inputs(question, plan, previous):
+    """Ground the latest inputs in buyer text, independently of prior answer prose."""
+    from app.answers.intent_route import _BED_NAMED
+    from app.answers.semantic_contract import _grounded_span, _norm
+
+    editing = plan.get("task_relation") == "continue"
+    if (plan.get("task_relation") not in {None, "new", "continue"}
+            or editing and (previous or {}).get("kind") != _RENTAL_RETURN_KIND
+            or plan.get("requested_metric") not in _RENTAL_RETURN_METRICS
+            or set(plan.get("requested_metrics") or ()) - _RENTAL_RETURN_METRICS
+            or set(plan.get("evidence_sources") or ()) - {"user_inputs", "conversation"}
+            or plan.get("information_source") not in {None, "none", "conversation", "user_inputs"}
+            or any(plan.get(field) for field in ("actions", "secondary_actions", "qualifiers", "project", "developer"))):
+        return None
+    text = _norm(question)
+    text = re.sub(r"^\d{1,2}[.)]\s+(?=\D)", "", text)
+    text = _BED_NAMED.sub(" ", text)
+    if re.search(r"\b(?:usd|eur|gbp|inr|rupees?|not|never|mortgage|financing|debt service)\b|[$€£₹]|(?<!\w)[-−]\s*\d", text):
+        return None
+    parts = _rental_input_clauses(text)
+    allowed = _SCENARIO_FIELDS[_RENTAL_RETURN_KIND] | {"monthly_rent", "acquisition_fees"}
+    if editing:
+        allowed = allowed | {"rent_change_pct", "cost_change_pct"}
+
+    bound, used = {}, set()
+    for op in plan.get("operands") or ():
+        field, value = op.get("field"), op.get("value")
+        span = _norm(op.get("basis") or "")
+        if field == "annual_collected_rent":
+            # Older plans sometimes use this label for a quoted annual rent.
+            # The role checker still requires rent before vacancy in the buyer text.
+            field = "annual_rent"
+        elif field in ("signed_rent_change_pct", "signed_cost_change_pct"):
+            # The planner may include the sign qualifier in the role name.
+            # Validate the signed value against the same verbatim clause below.
+            field = field.removeprefix("signed_")
+        if field not in allowed or field in bound:
+            return None
+        if type(value) not in (int, float) or not math.isfinite(value) or not span:
+            return None
+        number = Decimal(str(value))
+        matches = [i for i, part in enumerate(parts) if _rental_operand(field, part) == number]
+        if _grounded_span(text, span):
+            matches = [i for i in matches if _grounded_span(parts[i], span)]
+        if len(matches) != 1 or matches[0] in used:
+            return None
+        used.add(matches[0])
+        bound[field] = number
+
+    # Recover an omitted role only from an independently unambiguous clause.
+    # Scope has already been selected, so this does not classify the question.
+    for i, part in enumerate(parts):
+        if i in used:
+            continue
+        matches = [(field, value) for field in allowed if (value := _rental_operand(field, part)) is not None]
+        if len(matches) != 1 or matches[0][0] in bound:
+            continue
+        field, value = matches[0]
+        bound[field] = value
+        used.add(i)
+    # Do not silently ignore a second amount or an edit the model left out.
+    if any(re.search(r"\d", part) for i, part in enumerate(parts) if i not in used):
+        return None
+    if ({"annual_rent", "monthly_rent"} <= bound.keys()
+            or "rent_change_pct" in bound and {"annual_rent", "monthly_rent"} & bound.keys()
+            or {"annual_operating_costs", "cost_change_pct"} <= bound.keys()):
+        return None
+    current = {k: Decimal(v) for k, v in previous["strategy_inputs"].items()} if editing else {}
+    if "monthly_rent" in bound:
+        bound["annual_rent"] = bound.pop("monthly_rent") * 12
+    for change, field in (("rent_change_pct", "annual_rent"), ("cost_change_pct", "annual_operating_costs")):
+        if change in bound:
+            factor = 1 + bound.pop(change) / 100
+            if factor < 0 or field not in current:
+                return None
+            bound[field] = current[field] * factor
+    result = {**current, **bound}
+    if (not bound or not _SCENARIO_FIELDS[_RENTAL_RETURN_KIND] <= result.keys()
+            or min(result.values()) < 0 or max(result.values()) > Decimal("1e12")
+            or result["purchase_price"] <= 0 or result["vacancy_months"] > 12):
+        return None
+    return result
+
+
+def _rental_return_figures(inputs):
+    gross_rent = inputs["annual_rent"]
+    collected = gross_rent * (12 - inputs["vacancy_months"]) / 12
+    noi = collected - inputs["annual_operating_costs"]
+    price = inputs["purchase_price"]
+    return {
+        "annual_rent": gross_rent, "collected_rent": collected, "noi": noi,
+        "gross_yield": gross_rent / price, "net_yield": noi / price,
+        **({"net_yield_all_in": noi / (price + inputs["acquisition_fees"])}
+           if "acquisition_fees" in inputs else {}),
+    }
+
+
+def rental_return_scenario(question, plan, previous, *, update):
+    from app.answers.public_language import wants_one_sentence
+
+    inputs = _rental_return_inputs(question, plan, previous)
+    if not inputs:
+        return None
+    figures = _rental_return_figures(inputs)
+    old_inputs = ({key: Decimal(value) for key, value in previous["strategy_inputs"].items()}
+                  if plan.get("task_relation") == "continue" else None)
+    prior = _rental_return_figures(old_inputs) if old_inputs else None
+    update.update(kind=_RENTAL_RETURN_KIND, strategy_inputs={k: str(v) for k, v in inputs.items()},
+                  scenario_results={k: str(v) for k, v in figures.items()})
+    if prior:
+        update["previous_scenario_results"] = {k: str(v) for k, v in prior.items()}
+    gross, collected, noi = (figures[k] for k in ("annual_rent", "collected_rent", "noi"))
+    price, months, costs = (inputs[k] for k in ("purchase_price", "vacancy_months", "annual_operating_costs"))
+    gross_rate, net_rate = figures["gross_yield"], figures["net_yield"]
+    if prior and wants_one_sentence(question):
+        return VerifiedCalculation(
+            f"Annual NOI changes from {_aed(prior['noi'])} to **{_aed(noi)}**, gross yield from "
+            f"{prior['gross_yield']:.2%} to **{gross_rate:.2%}**, and net yield from "
+            f"{prior['net_yield']:.2%} to **{net_rate:.2%}** on the purchase price.")
+    lead = f"**Annual NOI is {_aed(noi)}, gross yield is {gross_rate:.2%}, and net yield is {net_rate:.2%}** on the {_aed(price)} purchase price."
+    if wants_one_sentence(question):
+        return VerifiedCalculation(lead)
+    lines = [lead]
+    if prior:
+        lines.extend(["", "| Annual measure | Previous scenario | Revised scenario |",
+                      "| --- | ---: | ---: |"])
+        for field, label in (("annual_rent", "Contractual rent"), ("collected_rent", "Rent after vacancy"),
+                             ("noi", "NOI"), ("gross_yield", "Gross yield"), ("net_yield", "Net yield")):
+            percent = field.endswith("yield")
+            before, after = prior[field], figures[field]
+            lines.append(f"| {label} | {f'{before:.2%}' if percent else _aed(before)} | "
+                         f"{f'{after:.2%}' if percent else _aed(after)} |")
+    vacancy_unit = "month" if months == 1 else "months"
+    lines.extend(["", f"- **Rent after vacancy:** {_aed(gross)} × {12 - months:g} ÷ 12 = **{_aed(collected)}**, "
+                  f"using {months:g} vacant {vacancy_unit}.",
+                  f"- **NOI:** {_aed(collected)} collected rent − {_aed(costs)} stated annual costs.",
+                  f"- **Gross yield:** {_aed(gross)} annual rent before vacancy ÷ {_aed(price)}.",
+                  f"- **Net yield:** {_aed(noi)} NOI ÷ {_aed(price)}."])
+    if "net_yield_all_in" in figures:
+        lines.append(f"- **Net yield including stated acquisition fees:** {figures['net_yield_all_in']:.2%}.")
+    lines.extend(["", "Use NOI to compare income after vacancy and the costs supplied. "
+                  "Other operating costs and loan payments may reduce what you keep."])
+    return VerifiedCalculation("\n".join(lines))
 
 
 _PORTFOLIO_COUNTS = ("unit_count", "alternative_count")

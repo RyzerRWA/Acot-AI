@@ -69,6 +69,37 @@ def ground_project_row(record: dict | None) -> dict:
     return row
 
 
+def align_registered_rents(prepared):
+    """Bind card fields to the dated cohort. Never rescore the catalog rows."""
+    summary = prepared.get("structured_summary") or {}
+    projects = summary.get("projects") or []
+    receipt = prepared.get("project_search_leases") or {}
+    comparison = prepared.get("project_market_comparison") or {}
+    if receipt:
+        rows = receipt.get("rows") or []
+        if not projects or [p.get("key") for p in projects] != [r.get("key") for r in rows]:
+            return
+        values = [(r.get("median_annual_rent"), r.get("contracts")) for r in rows]
+    elif (comparison.get("leases") and not comparison.get("bedroom_groups")
+          and not comparison.get("addresses_income") and comparison.get("figures")
+          and not set(comparison.get("metrics") or ()) & {"gross_yield", "gross_rental_yield"}):
+        rows = comparison.get("projects") or []
+        if (len(projects) != len(comparison["figures"]) or len(rows) != len(projects)
+                or not all(r.get("verified_sale_key") and r.get("name") == p.get("name")
+                           and r.get("key") == p.get("key") for r, p in zip(rows, projects))):
+            return
+        values = [(r.get("median"), r.get("count")) for r in comparison["figures"]]
+    else:
+        return
+    cards = [{**p, "median_rent_aed": rent, "rent_contracts": count,
+              # The default yield was computed with a different rent window.
+              "gross_yield_pct": None} for p, (rent, count) in zip(projects, values)]
+    summary["projects"] = cards
+    data = (prepared.get("retrieval_result") or {}).get("structured_data") or {}
+    if data.get("projects") == projects:
+        data["projects"] = cards
+
+
 def ground_project_rows(records) -> list[dict]:
     return [
         ground_project_row(record)
