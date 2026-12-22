@@ -251,7 +251,11 @@ def features(row: dict) -> dict[str, Any]:
         "last_sale": _handover_stamp(row.get("last_sold_on") or row.get("last_sale")),
         "status_rank": _status_rank(row.get("project_status") or row.get("status")),
         "sales_count": _num(row.get("sales_count"), row.get("recent_sales_count")),
-        "rent_count": _num(row.get("rent_count"), row.get("rental_count")),
+        "rent_count": (
+            _num(row.get("rent_contracts"))
+            if row.get("sale_evidence_scoped") and row.get("rent_contracts") is not None
+            else _num(row.get("rent_count"), row.get("rental_count"), row.get("rent_contracts"))
+        ),
         "median_rent": _num(row.get("median_rent"), row.get("median_annual_rent_aed")),
         "price_kind": row.get("price_kind"),
         "row": row,
@@ -268,6 +272,11 @@ def attach_market_activity(projects: list[dict]) -> None:
         if len(name) >= 3:
             names.append(name.upper())
     names = list(dict.fromkeys(names))
+    # Recommendation receipts use the scoped lease-row count. Keep ranking on
+    # that same figure even when a displayed card still carries a project-wide rent_count.
+    for project in projects:
+        if project.get("sale_evidence_scoped") and project.get("rent_contracts") is not None:
+            project["rent_count"] = int(project["rent_contracts"])
     if not names:
         return
     try:
@@ -286,6 +295,7 @@ def attach_market_activity(projects: list[dict]) -> None:
     need_sold = any(project.get("last_sold_on") is None and project.get("last_sale") is None for project in projects)
     need_rent = any(
         project.get("rent_count") is None and project.get("rental_count") is None
+        and project.get("rent_contracts") is None
         for project in projects
     )
 
@@ -358,17 +368,22 @@ def attach_market_activity(projects: list[dict]) -> None:
                 if row.get("median_size"):
                     project["size_sqft"] = int(round(float(row["median_size"])))
 
-    if not rents:
-        return
-    by_rent = {str(row["name"]): row for row in rents if row.get("name")}
+    if rents:
+        by_rent = {str(row["name"]): row for row in rents if row.get("name")}
+        for project in projects:
+            key = str(project.get("name") or "").strip().upper()
+            row = by_rent.get(key)
+            if not row:
+                continue
+            if project.get("sale_evidence_scoped") and project.get("rent_contracts") is not None:
+                continue
+            project["rent_count"] = int(row["n"] or 0)
+            if row.get("median_rent") is not None:
+                project["median_rent"] = int(row["median_rent"])
+
     for project in projects:
-        key = str(project.get("name") or "").strip().upper()
-        row = by_rent.get(key)
-        if not row:
-            continue
-        project["rent_count"] = int(row["n"] or 0)
-        if row.get("median_rent") is not None:
-            project["median_rent"] = int(row["median_rent"])
+        if project.get("sale_evidence_scoped") and project.get("rent_contracts") is not None:
+            project["rent_count"] = int(project["rent_contracts"])
 
 
 def attach_sale_counts(projects: list[dict]) -> None:
@@ -751,6 +766,11 @@ def _has_transaction_evidence(item: dict[str, Any] | None) -> bool:
             return True
     except (TypeError, ValueError):
         pass
+    try:
+        if item.get("rent_contracts") is not None and int(item["rent_contracts"]) > 0:
+            return True
+    except (TypeError, ValueError):
+        pass
     if item.get("last_sale") or item.get("last_sold_on"):
         return True
     # Sale-backed price from propai_sales (never catalog starting price alone).
@@ -1098,11 +1118,17 @@ def _detail_why(
         return [], []
     candidates = [alt for alt in alternatives or [] if isinstance(alt, dict) and alt.get("name")]
     reasons, tradeoffs = [], []
+    scoped_leases = bool((item.get("row") or {}).get("sale_evidence_scoped"))
+    rent_metric = (
+        ("rent_count", "Registered leases", "More qualifying registered lease rows", "{:,} lease rows", False)
+        if scoped_leases else
+        ("rent_count", "Rental contracts", "More recorded rental contracts", "{:,} contracts", False)
+    )
     metrics = {
         "lower price": ("price", "Price", "Lower price", "AED {:,}", True),
         "more space": ("size", "Size", "Larger recorded size", "{:,} sqft", False),
         "more recent sales activity": ("sales_count", "Recorded sales", "Higher recorded sales activity", "{:,} sales", False),
-        "active rental market": ("rent_count", "Rental contracts", "More recorded rental contracts", "{:,} contracts", False),
+        "active rental market": rent_metric,
         "earlier handover": ("handover", "Handover", "Earlier scheduled handover", "{:%d %b %Y}", True),
         "latest recorded sale": ("last_sale", "Latest sale", "More recent recorded sale", "{:%d %b %Y}", False),
     }
@@ -1338,7 +1364,8 @@ def format_shortlist(result: dict, *, question: str | None = None, assumptions: 
             bits.append(f"{int(sales)} recent sales")
         rents = item.get("rent_count")
         if rents:
-            bits.append(f"{int(rents)} rental contracts")
+            scoped = bool((item.get("row") or {}).get("sale_evidence_scoped"))
+            bits.append(f"{int(rents)} {'qualifying lease rows' if scoped else 'rental contracts'}")
         if goal == "invest" and not (
             price or sales or rents or item.get("last_sale")
         ):
@@ -1639,7 +1666,11 @@ def _project_points(
     sold = _handover_label({"handover_time": row.get("last_sold_on") or row.get("last_sale")})
     if sold:
         points.append(f"latest recorded sale {sold}")
-    rents = _num(row.get("rent_count"), row.get("rental_count"))
+    rents = (
+        _num(row.get("rent_contracts"))
+        if row.get("sale_evidence_scoped") and row.get("rent_contracts") is not None
+        else _num(row.get("rent_count"), row.get("rental_count"), row.get("rent_contracts"))
+    )
     median_rent = _aed_text(
         _num(row.get("median_rent"), row.get("median_annual_rent_aed"))
     )

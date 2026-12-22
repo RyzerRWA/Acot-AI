@@ -1830,6 +1830,28 @@ Rules:
                 if place and place.casefold() != "dubai":
                     self._set_entity("community", place)
 
+        # A named sale lookup can switch buildings without returning a project
+        # card. Commit its verified identity before taking the turn snapshot.
+        sale_scope = (retrieval_result or {}).get("_sales_search_scope") or {}
+        sale_key, sale_name = sale_scope.get("sale_project_key"), sale_scope.get("place")
+        identity = (retrieval_result or {}).get("_project_identity")
+        if identity:
+            sale_key, sale_name = None, None
+            if not (retrieval_result.get("structured_data") or {}).get("projects"):
+                sale_key, sale_name = identity.get("verified_sale_key"), identity.get("name")
+        if sale_key and sale_name:
+            self.active_entities["project"] = sale_name
+            if len(self.active_candidates) == 1:
+                previous = self.active_candidates[0]
+                previous_key = previous.get("verified_sale_key")
+                changed = (previous_key != sale_key if previous_key else
+                           str(previous.get("name") or "").casefold() != sale_name.casefold())
+                if previous.get("entity_type", "project") == "project" and changed:
+                    self.active_candidates = [{"entity_type": "project", "name": sale_name,
+                                               "verified_sale_key": sale_key}]
+                    for field in ("community", "sub_community", "developer"):
+                        self.active_entities[field] = None
+
         # ---------------------------------------------------------
         # Store conversation turn.
         # ---------------------------------------------------------

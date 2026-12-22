@@ -426,8 +426,14 @@ def normalize_scope_slots(decision, *, project_comparison=False):
     result=dict(decision)
     if not project_comparison and result.get('requested_action') not in _SALES | {'search'}:
         return result
-    for item in decision.get('constraints') or []:
+    for index, item in enumerate(decision.get('constraints') or []):
         field, op, value=item.get('field'),item.get('operation'),item.get('value')
+        if (field == "bedrooms" and op == "set" and str(value).strip().casefold() == "any"
+                and result.get("beds") is None):
+            # An unrestricted category clears the inherited count, including studio.
+            op = "clear"
+            result["constraints"] = list(result["constraints"])
+            result["constraints"][index] = {**item, "operation": op, "value": None}
         slot={'bedrooms':'beds','budget_aed':'budget_aed','months':'months','month':'month','year':'year','ready':'ready','property_type':'home_type','area':'place'}.get(field)
         if not slot: continue
         if op=='clear': result[slot]=None if slot!='ready' else False

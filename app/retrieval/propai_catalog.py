@@ -1067,6 +1067,20 @@ def agent_projects(
     if filters.get("offplan_only") and not filters.get("ready_only"):
         parts.append("upper(coalesce(development_status, '')) = any(%s)")
         params.append(list(_OFF_PLAN_STATUSES))
+        parts.append("coalesce(offplan_status,'') not ilike '%%ready%%' and coalesce(status_group,'') <> 'Completed'")
+    prefer_waterfront = filters.get("waterfront") == "preferred"
+    if filters.get("waterfront"):
+        # Require evidence on the actual residential project. A developer's
+        # portfolio or a matching community name does not establish the feature.
+        waterfront_keys = """select p.key from public.propai_projects p join rag.chunks c using (location_key)
+            where p.usage = 'Residential' and c.chunk_type in ('description','highlights')
+            and c.tsv @@ plainto_tsquery('english','waterfront')
+            and c.text ~* '\\mwaterfront[ -]+(living|residen|villa|home|apartment|development|project|location|property|tower|community)'
+        """
+        if not prefer_waterfront:
+            parts.append(f"key in ({waterfront_keys})")
+        if filters.get("offplan_only") and not prefer_waterfront:
+            parts.append("end_date >= current_date")
     for key, op in (("handover_year_min", ">="), ("handover_year_max", "<=")):
         if filters.get(key) is not None:  # end_date 0001-01-01 is a placeholder, not a handover
             parts.append(f"end_date >= date '1990-01-01' and extract(year from end_date) {op} %s")
@@ -1157,7 +1171,8 @@ def agent_projects(
     # catalog browse, keep the bounded fetch but make room for prior pages.
     filter_after_fetch = bool(communities or area_targets or verify_scope or filters.get("ready_only")
                               or filters.get("bedrooms") is not None or lo is not None or hi is not None)
-    fetch_limit = None if filter_after_fetch else max(200, limit + len(skip_names or ()))
+    sort_features = filters.get("metro") or filters.get("near_area") or prefer_waterfront
+    fetch_limit = None if filter_after_fetch or sort_features else max(200, limit + len(skip_names or ()))
     limit_sql = "" if fetch_limit is None else "limit %s"
     if fetch_limit is not None:
         query_params.append(fetch_limit)
@@ -1166,7 +1181,8 @@ def agent_projects(
     # Sale availability and construction completion are different catalogue fields.
     # Carry the existing readiness proof to review without altering public card data.
     completion_fields = ("status_group, development_status,"
-                         if not verify_scope and filters.get("ready_only") and filters.get("strict_budget") else "")
+                         if filters.get("offplan_only") or (
+                             filters.get("ready_only") and (verify_scope or filters.get("strict_budget"))) else "")
     rows = fetch(
         f"""
         select key, location_key, name, developer, area, master_project, offplan_status, end_date, description,
@@ -1296,6 +1312,18 @@ def agent_projects(
         ]
         if with_sales:
             projects = with_sales
+    if filters.get("metro"):
+        from app.retrieval.metro import nearest
+
+        pins = fetch("""select key, latitude, longitude from public.propai_projects
+                        where key = any(%s) and latitude between 24.6 and 25.5
+                        and longitude between 54.8 and 55.8""", ([p["id"] for p in projects],))
+        stations = {p["key"]: nearest(float(p["latitude"]), float(p["longitude"]), 1)[0] for p in pins}
+        if filters["metro"] != "preferred":
+            projects = [p for p in projects if p["id"] in stations]
+        for project in projects:
+            if project["id"] in stations:
+                project["metro_station"] = stations[project["id"]]
     # Count after eligibility, before excluding previously displayed projects.
     total = len(projects)
     if fetch_limit is not None and len(rows) == fetch_limit:
@@ -1309,14 +1337,38 @@ def agent_projects(
             if project.get(key) is not None:
                 project[key] = int(float(project[key]))
 
+    near_area = (filters.get("near_area") or "").casefold()
     projects = _order_projects(
         projects,
         sort,
-        limit,
+        len(projects) if sort_features else limit,
         skip_names=skip_names,
         prefer_bedrooms=filters.get("bedrooms"),
         skip_field="location_key" if area_targets else "name",
     )
+    if near_area:
+        projects.sort(key=lambda p: (p.get("community") or "").casefold() != near_area)
+    if prefer_waterfront:
+        waterfront = {r["key"] for r in fetch(waterfront_keys)}
+        projects.sort(key=lambda p: p["id"] not in waterfront)
+    if filters.get("metro"):
+        projects.sort(key=lambda p: p.get("metro_station", {}).get("km", float("inf")))
+    if sort_features:
+        projects = projects[:limit]
+    if filters.get("waterfront") or filters.get("metro") or filters.get("offplan_only"):
+        from app.retrieval.evidence_capture import record_evidence
+
+        record_evidence("catalog_project_features", {
+            "off_plan": bool(filters.get("offplan_only")),
+            "waterfront": "Residential project description or highlights describe a waterfront development"
+                          if filters.get("waterfront") and not prefer_waterfront else None,
+            "handover_basis": "Estimated project dates, not guaranteed delivery",
+            "distance_basis": "Approximate straight-line km from project pin to nearest mapped station, not walking distance"
+                              if filters.get("metro") else None,
+            "projects": [{"key": p["id"], "name": p["name"], "community": p["community"],
+                          "status": p["project_status"], "station": p.get("metro_station"),
+                          "estimated_handover": p["handover_time"]} for p in projects[:15]],
+        })
     # Rental facts are display evidence, never a catalog sort or filter input.
     if verify_scope and filters.get("match_rental_type"):
         _add_rent_yield(projects, bedrooms=bedrooms, property_type=filters["property_type"])

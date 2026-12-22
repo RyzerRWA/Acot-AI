@@ -178,6 +178,13 @@ def test_recommendation_reports_rental_counts_in_the_correct_direction():
     result.update(winner=alternative)
     assert "More recorded rental contracts (28 contracts) than Courtyard (25 contracts)" in format_footer(result)
 
+    scoped_winner = features({"name": "Courtyard", "rent_contracts": 25, "sale_evidence_scoped": True})
+    scoped_alt = features({"name": "Park View", "rent_contracts": 28, "sale_evidence_scoped": True})
+    scoped = {"winner": scoped_winner, "ranked": [scoped_winner, scoped_alt], "why": factors}
+    scoped_text = format_footer(scoped)
+    assert "qualifying registered lease rows" in scoped_text
+    assert "rental contracts" not in scoped_text.lower()
+
 
 def test_single_eligible_recommendation_explains_the_comparison_limit():
     ranking = rank_projects([{"name": "Courtyard", "sales_count": 25}], attach_sales=False)
@@ -324,6 +331,13 @@ def test_ranked_recommendation_explains_only_verified_bedroom_budget_fit():
     assert "matching studio sales was **AED 750,000**" in answer
     assert "at **Studio A**, within your budget of **AED 800,000**" in answer
     assert "typical registered rent **AED 45,000/year** (52 lease records in the last 24 months)" in answer
+
+    mixed = rank_projects(
+        [{**project, "rent_count": 5872}], wanted_beds=0, attach_sales=False, goal="invest",
+    )
+    assert mixed["winner"]["rent_count"] == 52
+    assert "5,872" not in format_ranked_picks(mixed, **options)
+    assert "52 lease records" in format_ranked_picks(mixed, **options)
     assert "vacancy" in answer and "net returns" in answer
     assert ranking["winner"]["row"]["price"] == 750_000
 
@@ -1011,3 +1025,24 @@ def test_displayed_recommendation_rechecks_exact_ids_without_substituting(monkey
              "search_property_type": "apartment", "search_budget_operator": "lt"}
     selected = intent_turns.eligible_shown_projects("Which of these should I buy?", projects, state)
     assert [row["id"] for row in selected] == ["shown-b", "shown-a"]
+
+
+def test_attach_market_activity_keeps_scoped_lease_counts(monkeypatch):
+    from app.answers.recommend import attach_market_activity
+
+    projects = [{
+        "name": "Ontario Tower",
+        "sale_evidence_scoped": True,
+        "sales_count": 12,
+        "rent_count": 5872,
+        "rent_contracts": 50,
+        "last_sold_on": "2026-11-27",
+        "size_sqft": 982,
+    }]
+    monkeypatch.setattr(
+        "app.database.postgres.fetch",
+        lambda sql, params: [{"name": "ONTARIO TOWER", "n": 5872, "median_rent": 90000}],
+    )
+    attach_market_activity(projects)
+    assert projects[0]["rent_count"] == 50
+    assert projects[0]["rent_contracts"] == 50

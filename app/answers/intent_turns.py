@@ -250,6 +250,8 @@ def _remember_recommend_state(
         "month": None,
         "year": None,
         "ready_only": bool(route.get("ready_only")),
+        "offplan_only": bool(route.get("offplan_only")),
+        "search_preferences": route.get("search_preferences") or {},
         "search_property_type": route.get("property_type"),
         "search_budget_operator": route.get("search_budget_operator"),
         "prefer_cheaper": bool(route.get("prefer_cheaper")),
@@ -317,7 +319,7 @@ def recommend_data_turn(question: str, conversation_memory=None, route: dict | N
     if turn is not None:
         projects = (turn.get("structured_summary") or {}).get("projects") or []
         _remember_recommend_state(conversation_memory, route, projects)
-        if (kind in {"community_shortlist", "family_areas"} and turn["structured_summary"].get("community")
+        if ((kind in {"community_shortlist", "family_areas"} or route.get("community_examples")) and turn["structured_summary"].get("community")
                 and hasattr(conversation_memory, "patch_dialogue_state")):
             names = [row["name"] for row in turn["structured_summary"]["community"]]
             conversation_memory.patch_dialogue_state({"last_result": {"communities": names}})
@@ -354,7 +356,7 @@ def record_project_recommendation_evidence(projects, scope, *, ranking=None):
         return False
     record_evidence("recommendation_project_cohorts", {
         "scope": {key: scope[key] for key in (
-            "subject", "bedrooms", "property_type", "budget_aed", "ready_only", "search_budget_operator",
+            "subject", "bedrooms", "property_type", "budget_aed", "ready_only", "offplan_only", "search_budget_operator",
         ) if scope.get(key) is not None},
         "projects": rows,
         **({"ranking": ranking} if ranking and len(rows) == len(projects) else {}),
@@ -1093,6 +1095,47 @@ def _num_price(row: dict) -> float | None:
     return number if number > 0 else None
 
 
+def catalog_preferences(decision, prior=None):
+    """Project evidence requested by the planner. Never inherit from a fresh task."""
+    from app.retrieval.metro import ASK
+
+    prior = prior if (prior and prior.get("action") in {"recommend", "search"}
+                      and decision.get("task_relation") == "continue" and decision.get("scope") != "fresh") else {}
+    prefs = dict(prior.get("search_preferences") or {})
+    offplan = bool((prior or {}).get("offplan_only"))
+    if decision.get("ready") is True:
+        offplan = False
+    if decision.get("metro_walk") is True:
+        prefs["metro"] = "required"
+    elif decision.get("metro_walk") is False:
+        prefs.pop("metro", None)
+    qualifiers = {str(value).strip().casefold() for value in decision.get("qualifiers") or ()}
+    if any(ASK.search(value) for value in qualifiers):
+        prefs["metro"] = "required"
+    if "waterfront" in qualifiers:
+        prefs["waterfront"] = "required"
+    for edit in decision.get("constraints") or ():
+        field, op = edit.get("field"), edit.get("operation")
+        value = str(edit.get("value", "")).strip().casefold() if edit.get("value") is not None else ""
+        if field == "ready" and op != "keep":
+            # A false ready_only flag alone can also mean either status is allowed.
+            offplan = op == "set" and value in {"false", "off-plan", "off_plan", "offplan"}
+        if field not in {"feature", "transport"} or op == "keep":
+            continue
+        if field == "feature" and op == "clear" and not value:
+            prefs.pop("waterfront", None)
+            prefs.pop("metro", None)
+        facet = "metro" if ASK.search(value) else "waterfront" if value == "waterfront" else None
+        if not facet:
+            continue
+        if op in {"clear", "remove"}:
+            prefs.pop(facet, None)
+        elif op in {"set", "add", "prefer"}:
+            if op != "prefer" or facet not in prefs:
+                prefs[facet] = "preferred" if op == "prefer" else "required"
+    return offplan, prefs
+
+
 def recommendation_requirements(question, route):
     """Use the current recommendation's supplied requirements, not its score."""
     place = route.get("subject")
@@ -1118,6 +1161,11 @@ def recommendation_requirements(question, route):
         filters.update(property_type=home_type, property_types=[home_type])
     if ready:
         filters["ready_only"] = True
+    elif route.get("offplan_only"):
+        filters["offplan_only"] = True
+    for key in ("metro", "waterfront", "near_area"):
+        if value := (route.get("search_preferences") or {}).get(key):
+            filters[key] = value
     return filters
 
 
@@ -1396,9 +1444,13 @@ def _filtered_turn(question: str, route: dict, conversation_memory=None) -> dict
     bits = []
     if filters.get("ready_only"):
         bits.append("completed")
+    elif filters.get("offplan_only"):
+        bits.append("off-plan")
     if filters.get("bedrooms") is not None:
         bits.append(_bed_request_label(filters["bedrooms"]))
     bits.append(f"{ptype}s" if ptype else "properties")
+    if filters.get("waterfront") == "required":
+        bits.append("with waterfront evidence")
     if place:
         bits.append(f"in {place}")
     if filters.get("max_price"):
@@ -1531,6 +1583,31 @@ def _filtered_turn(question: str, route: dict, conversation_memory=None) -> dict
                 question_type="search",
                 standalone_question=route.get("source_question") or question,
             )
+    if filters.get("metro") and route.get("community_examples"):
+        # The catalogue already ordered the eligible pins by distance.
+        # A project is evidence for its community, not a community-wide walk time.
+        examples = {}
+        for row in rows:
+            if row.get("community") and row.get("metro_station"):
+                examples.setdefault(row["community"], row)
+            if len(examples) == (route.get("record_limit") or 3):
+                break
+        if not examples:
+            return _turn(question, "A mapped project and station are needed to check metro access within these filters.", [])
+        lines = [f"For metro access, consider these communities. The examples are {need} "
+                 "based on recorded sales over the last 12 months.", ""]
+        for name, row in examples.items():
+            station = row["metro_station"]
+            lines.append(f"- **{name}** — {row['name']}, about **{station['km']:.1f} km** from "
+                         f"{station['station']} station. Median recorded sale: **AED {row['price']:,}**.")
+        lines.extend(["", "Distances are straight-line estimates from each project, not walking routes. "
+                      "Check the pedestrian route to the station entrance before choosing a home. "
+                      "Past sale prices do not confirm current availability."])
+        turn = _turn(question, "\n".join(lines), list(examples.values()))
+        communities = [{"name": name, "entity_type": "community"} for name in examples]
+        turn["structured_summary"]["community"] = communities
+        turn["retrieval_result"]["structured_data"]["community"] = communities
+        return turn
     ranked = rank_projects(
         rows,
         wanted_beds=route.get("bedrooms"),
@@ -1574,6 +1651,8 @@ def _filtered_turn(question: str, route: dict, conversation_memory=None) -> dict
             description = []
             if filters.get("ready_only"):
                 description.append("completed")
+            elif filters.get("offplan_only"):
+                description.append("off-plan")
             beds = filters.get("bedrooms")
             if beds is not None:
                 description.append("studio" if beds == 0 else f"{beds}-bedroom")
@@ -1629,6 +1708,10 @@ def _filtered_turn(question: str, route: dict, conversation_memory=None) -> dict
         goal=goal_for_route(route) or route.get("goal"),
         opening=opening,
     )
+    if filters.get("offplan_only"):
+        answer += ("\n\n**Delivery risk:** Recorded sales support the price comparison. "
+                   "They do not establish a developer’s delivery record. Check construction progress "
+                   "and the contractual handover terms before relying on an estimated date.")
     if over_budget and relaxed:
         # Nothing matched the budget: say that first, not after a page of picks.
         answer = f"**{relaxed}**\n\n{answer}"
@@ -1646,6 +1729,26 @@ def _filtered_turn(question: str, route: dict, conversation_memory=None) -> dict
         standalone_question=route.get("source_question") or question,
     )
     shown = (turn.get("structured_summary") or {}).get("projects") or []
+    if filters.get("offplan_only"):
+        from app.answers.turn_resolve import market_today
+
+        today = market_today().isoformat()
+        dates = []
+        for project in shown:
+            estimate = str(project.get("handover_time") or "")
+            if not estimate:
+                continue
+            if re.match(r"^\d{4}-\d{2}-\d{2}", estimate):
+                estimate = estimate[:10]
+                if estimate < today:
+                    estimate += " (estimate has passed, confirm the revised date)"
+            dates.append(f"- {project['name']}: {estimate}")
+        if dates:
+            turn["fast_answer"] += "\n\n**Estimated handovers**\n" + "\n".join(dates)
+    if filters.get("metro"):
+        turn["fast_answer"] += "\n\n**Metro access** (straight-line estimates, not walking routes)\n" + "\n".join(
+            f"- {p['name']}: {p['metro_station']['km']:.1f} km to {p['metro_station']['station']}"
+            for p in shown if p.get("metro_station"))
     items = (ranked.get("ranked") or [])[:len(shown)]
     if (ranked.get("goal") == "invest" and ranked.get("can_rank") and ranked.get("winner")
             and len(shown) == len(items) > 1 and all(i.get("row") == row for i, row in zip(items, shown))):

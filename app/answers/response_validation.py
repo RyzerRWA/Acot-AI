@@ -255,12 +255,15 @@ def evaluation_payload(question, prior, prepared, answer, language):
                 receipts, key=lambda r: r.get("source") not in _ANSWER_EVIDENCE_SOURCES)
     official = any(doc.get("document_type") == "official_document" and doc.get("document_url")
                    for doc in documents)
-    if official:
+    has_fact_sheet = any(row.get("source") == "project_fact_sheets"
+                         for row in handler_evidence.get("retrieval_receipts") or ())
+    if official or has_fact_sheet:
         # Companion downloads also travel with project-detail answers. Keep the
         # project-specific evidence ahead of incidental lookups in the review copy.
         priority = {"public_web_search": 0, "project_fact_sheets": 1, "project_documents": 2}
         handler_evidence = {
-            "file_delivery": "Official document cards deliver the signed downloads. Never require inline links.",
+            **({"file_delivery": "Official document cards deliver the signed downloads. Never require inline links."}
+               if official else {}),
             **handler_evidence,
             "retrieval_receipts": sorted(handler_evidence.get("retrieval_receipts") or (),
                                          key=lambda r: priority.get(r.get("source"), 3)),
@@ -270,7 +273,7 @@ def evaluation_payload(question, prior, prepared, answer, language):
         "database": _section(database, 5000, items=10),
         "documents": _section(documents, 5000),
         # Bedroom rows inside a named fact sheet are one level deeper than other receipts.
-        "verified_handler_evidence": _section(handler_evidence, 9200, depth=8 if official else 7,
+        "verified_handler_evidence": _section(handler_evidence, 9200, depth=8 if official or has_fact_sheet else 7,
                                               length=2600, items=12),
     }
     checks = {"requirements": requirements}
@@ -309,6 +312,22 @@ def evaluation_payload(question, prior, prepared, answer, language):
                         gaps.append({"project": project["project"], "budget_minus_median_aed": str(cap - price)})
                 if gaps:
                     checks["recorded_price_gaps"] = _bounded(gaps)
+    router = prepared.get("response_judge_router") or {}
+    state = (prior or {}).get("state") or {}
+    shown_followup = (
+        router.get("subject") == "shown_projects"
+        or bool(prepared.get("shown_comparison"))
+        or (router.get("requested_action") == "recommend" and router.get("result_mode") == "reuse")
+    )
+    explicit_exclusion = bool(re.search(
+        r"\b(?:exclude|excluding|except|without|don't include|do not include)\b", question or "", re.I))
+    if (shown_followup and not explicit_exclusion and state.get("action") in {"search", "recommend"}
+            and state.get("exclude_names")):
+        # Search and recommend cursors store the current page for "show more".
+        # A follow-up that shortlists those displayed homes is not a buyer exclusion.
+        state = dict(state)
+        state["previous_page_names"] = state.pop("exclude_names")
+        prior = {**prior, "state": state}
     checks["conflicts"] = deterministic_conflicts(
         {**prepared, "question": question}, answer, requirements=requirements, checks=checks)
     router = prepared.get("response_judge_router") or {}
