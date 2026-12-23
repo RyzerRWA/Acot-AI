@@ -17,7 +17,7 @@ spec:
   tls:
     - hosts:
         - backend.askacot.ai
-        - admin.askacot.ai
+        - backoffice.askacot.ai
         - app.askacot.ai
         - aiserver.askacot.ai
       secretName: acot-prod-tls
@@ -32,7 +32,7 @@ spec:
                 name: acot-backend-service
                 port:
                   number: 80
-    - host: admin.askacot.ai
+    - host: backoffice.askacot.ai
       http:
         paths:
           - path: /
