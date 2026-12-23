@@ -1,0 +1,240 @@
+name: acot Production GKE — ai
+
+on:
+  push:
+    branches: [production]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: production-acot-ai
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: acot-ai
+  GKE_NAMESPACE: acot-prod
+
+jobs:
+  build-and-deploy:
+    name: Build image and deploy to GKE
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout ai repo
+        uses: actions/checkout@v4
+
+      - name: Validate production deploy config
+        env:
+          GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          GCP_SERVICE_ACCOUNT_PRO: ${{ secrets.GCP_SERVICE_ACCOUNT_PRO }}
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          GCP_REGION: ${{ secrets.GCP_REGION }}
+          GKE_CLUSTER_NAME: ${{ vars.GKE_CLUSTER_NAME }}
+          GKE_CLUSTER_LOCATION: ${{ vars.GKE_CLUSTER_LOCATION }}
+          ARTIFACT_REGISTRY_REPOSITORY_PRODUCTION: ${{ vars.ARTIFACT_REGISTRY_REPOSITORY_PRODUCTION }}
+          GKE_USE_CONNECT_GATEWAY: ${{ vars.GKE_USE_CONNECT_GATEWAY }}
+          PRODUCTION_AI_DOTENV: ${{ secrets.PRODUCTION_AI_DOTENV || vars.PRODUCTION_AI_DOTENV }}
+          PRODUCTION_AI_DOTENV_FROM_SECRET: ${{ secrets.PRODUCTION_AI_DOTENV != '' }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in \
+            GCP_WORKLOAD_IDENTITY_PROVIDER \
+            GCP_SERVICE_ACCOUNT_PRO \
+            GCP_PROJECT_ID \
+            GCP_REGION \
+            GKE_CLUSTER_NAME \
+            GKE_CLUSTER_LOCATION \
+            ARTIFACT_REGISTRY_REPOSITORY_PRODUCTION \
+            PRODUCTION_AI_DOTENV
+          do
+            value="${!name}"
+            if [ -z "$value" ]; then
+              echo "$name is required."
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+          if [ "${PRODUCTION_AI_DOTENV_FROM_SECRET}" != "true" ]; then
+            echo "PRODUCTION_AI_DOTENV is currently read from a repository variable. Move it to Actions secrets."
+          fi
+          echo "GCP_REGION=${GCP_REGION}"
+          echo "GKE_CLUSTER_NAME=${GKE_CLUSTER_NAME}"
+          echo "GKE_CLUSTER_LOCATION=${GKE_CLUSTER_LOCATION}"
+          echo "GKE_USE_CONNECT_GATEWAY=${GKE_USE_CONNECT_GATEWAY}"
+          echo "This cluster is zonal. GKE_CLUSTER_LOCATION must be the zone, for example asia-south1-a."
+
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT_PRO }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - id: meta
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          GCP_REGION: ${{ secrets.GCP_REGION }}
+          ARTIFACT_REGISTRY_REPOSITORY_PRODUCTION: ${{ vars.ARTIFACT_REGISTRY_REPOSITORY_PRODUCTION }}
+        run: |
+          set -euo pipefail
+          AR="${ARTIFACT_REGISTRY_REPOSITORY_PRODUCTION}"
+          if [[ "$AR" == *"-docker.pkg.dev/"* ]]; then
+            REGISTRY_HOST="${AR%%/*}"
+            REGISTRY="${AR%/}"
+          else
+            REGISTRY_HOST="${GCP_REGION}-docker.pkg.dev"
+            REGISTRY="${REGISTRY_HOST}/${GCP_PROJECT_ID}/${AR}"
+          fi
+          TAG="prod-${GITHUB_SHA}"
+          IMAGE_URI="${REGISTRY}/${IMAGE_NAME}:${TAG}"
+          echo "registry_host=${REGISTRY_HOST}" >> "$GITHUB_OUTPUT"
+          echo "image_uri=${IMAGE_URI}" >> "$GITHUB_OUTPUT"
+          echo "image_tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "image_repository=${REGISTRY}/${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Artifact Registry host: ${REGISTRY_HOST}"
+          echo "Image repository: ${REGISTRY}/${IMAGE_NAME}"
+
+      - name: Configure Docker for Artifact Registry
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+        run: |
+          set -euo pipefail
+          gcloud config set project "${GCP_PROJECT_ID}"
+          gcloud auth configure-docker "${{ steps.meta.outputs.registry_host }}" --quiet
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Docker/Dockerfile
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image_uri }}
+            ${{ steps.meta.outputs.image_repository }}:prod-latest
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.repositoryUrl }}
+            acot.environment=production
+            acot.component=ai
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Confirm Kubernetes manifests are present
+        run: |
+          set -euo pipefail
+          ls -la Kubernetes/
+          for file in \
+            namespace.yaml \
+            service-account.yaml \
+            configmap.yaml \
+            services.yaml \
+            pdb.yaml \
+            deployment.yaml
+          do
+            test -f "Kubernetes/${file}" || { echo "Missing Kubernetes/${file}"; exit 1; }
+          done
+
+      # Direct control-plane access. Enable Connect Gateway only if
+      # the API is private: set repo variable GKE_USE_CONNECT_GATEWAY=true (+ GKE Hub APIs).
+      - name: Get GKE credentials
+        uses: google-github-actions/get-gke-credentials@v2
+        with:
+          cluster_name: ${{ vars.GKE_CLUSTER_NAME }}
+          location: ${{ vars.GKE_CLUSTER_LOCATION }}
+          project_id: ${{ secrets.GCP_PROJECT_ID }}
+          use_connect_gateway: ${{ vars.GKE_USE_CONNECT_GATEWAY == 'true' }}
+
+      - name: Create production namespace
+        run: |
+          kubectl apply -f Kubernetes/namespace.yaml
+
+      - name: Create or update AI secrets in Kubernetes
+        env:
+          PRODUCTION_AI_DOTENV: ${{ secrets.PRODUCTION_AI_DOTENV || vars.PRODUCTION_AI_DOTENV }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s\n' "${PRODUCTION_AI_DOTENV}" | tr -d '\r' > .env.production.raw
+          nonempty_lines="$(grep -cve '^[[:space:]]*$' .env.production.raw || true)"
+          if [ "${nonempty_lines}" -le 1 ]; then
+            tr ' ' '\n' < .env.production.raw > .env.production
+          else
+            cp .env.production.raw .env.production
+          fi
+
+          # Process .env file cleanly:
+          #  1. Remove comment lines and blank lines
+          #  2. Normalize 'KEY = VALUE' → 'KEY=VALUE' (handles spaces around =)
+          #  3. Keep only lines with a valid env-var key name before '='
+          #  4. Deduplicate (first occurrence wins)
+          #  5. Strip keys already provided by the AI configmap
+          grep -v '^[[:space:]]*#' .env.production \
+            | grep -v '^[[:space:]]*$' \
+            | sed 's/^\([^=]*\)[[:space:]]*=[[:space:]]*/\1=/' \
+            | grep -E '^[-._a-zA-Z][-._a-zA-Z0-9]*=' \
+            | awk -F= '!seen[$1]++' \
+            | grep -v -E '^(PORT|NODE_ENV)=' \
+            > .env.secrets
+
+          if ! grep -q -E '^DATABASE_URL=' .env.secrets; then
+            echo "DATABASE_URL is required in PRODUCTION_AI_DOTENV."
+            exit 1
+          fi
+          if ! grep -q -E '^OPENAI_API_KEY=' .env.secrets; then
+            echo "OPENAI_API_KEY is required in PRODUCTION_AI_DOTENV."
+            exit 1
+          fi
+
+          kubectl create secret generic acot-ai-secrets \
+            --namespace="${GKE_NAMESPACE}" \
+            --from-env-file=.env.secrets \
+            --dry-run=client -o yaml | kubectl apply -f -
+          rm -f .env.production .env.production.raw .env.secrets
+
+      - name: Apply AI ServiceAccount, configmap, services, and PDB
+        run: |
+          kubectl apply -f Kubernetes/service-account.yaml
+          kubectl apply -f Kubernetes/configmap.yaml
+          kubectl apply -f Kubernetes/services.yaml
+          kubectl apply -f Kubernetes/pdb.yaml
+
+      - name: Prepare deployment manifest with new image tag
+        run: |
+          sed -i "s|{{IMAGE_URI}}|${{ steps.meta.outputs.image_uri }}|g" Kubernetes/deployment.yaml
+
+      - name: Apply deployment and wait for rollout
+        run: |
+          kubectl apply -f Kubernetes/deployment.yaml
+          kubectl rollout status deployment/acot-ai --namespace="${GKE_NAMESPACE}" --timeout=600s
+
+      - name: Verify deployment
+        run: |
+          echo "=== Deployment Status ==="
+          kubectl get deployment acot-ai -n "${GKE_NAMESPACE}" -o wide
+          echo ""
+          echo "=== Pod Status ==="
+          kubectl get pods -n "${GKE_NAMESPACE}" -l app=acot-ai -o wide
+          echo ""
+          echo "=== Recent Logs ==="
+          kubectl logs -n "${GKE_NAMESPACE}" -l app=acot-ai --tail=50 --all-containers=true
+          echo ""
+          echo "=== Service Endpoints ==="
+          kubectl get svc acot-ai-service acot-aiserver-service -n "${GKE_NAMESPACE}"
+
+      - name: Deployment summary
+        run: |
+          echo "ai production image pushed to: ${{ steps.meta.outputs.image_uri }}"
+          echo "Deployed to cluster: ${{ vars.GKE_CLUSTER_NAME }}"
+          echo "Cluster location: ${{ vars.GKE_CLUSTER_LOCATION }}"
+          echo "Namespace: ${{ env.GKE_NAMESPACE }}"
+          echo "In-cluster service: acot-ai-service / acot-aiserver-service"
+          echo "Ingress host: aiserver.askacot.ai"

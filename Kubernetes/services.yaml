@@ -1,0 +1,35 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: acot-ai-service
+  namespace: acot-prod
+  labels:
+    app: acot-ai
+spec:
+  type: ClusterIP
+  selector:
+    app: acot-ai
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+    - name: http-container
+      port: 8080
+      targetPort: 8080
+---
+# Alias used by the existing shared Ingress rule for aiserver.askacot.ai.
+apiVersion: v1
+kind: Service
+metadata:
+  name: acot-aiserver-service
+  namespace: acot-prod
+  labels:
+    app: acot-ai
+spec:
+  type: ClusterIP
+  selector:
+    app: acot-ai
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080

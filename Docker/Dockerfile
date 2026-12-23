@@ -2,10 +2,13 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-ENV PYTHONDONTWRITEBYTECODE=1
-ENV PYTHONUNBUFFERED=1
-# Embeddings run on CPU in this service; keep CUDA out of the image.
-ENV CUDA_VISIBLE_DEVICES=""
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    CUDA_VISIBLE_DEVICES="" \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    HOME=/home/acot \
+    PORT=8080 \
+    HF_HOME=/app/.hf-cache
 
 COPY requirements.txt .
 
@@ -28,19 +31,28 @@ RUN pip install --no-cache-dir --upgrade pip \
         cuda-toolkit cuda-bindings cuda-pathfinder triton \
         2>/dev/null || true \
     && python -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available())"
+
 # Headless browser for "Import from link" (reads a listing page and its network JSON).
+# Install browsers into a world-readable path so the non-root runtime user can launch Chromium.
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libatomic1 \
     && python -m playwright install --with-deps --only-shell chromium \
+    && chmod -R a+rX /ms-playwright \
     && rm -rf /var/lib/apt/lists/*
 
 # Bake the embedding model into the image so cold starts don't hit HuggingFace.
-ENV HF_HOME=/app/.hf-cache
 RUN python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('all-MiniLM-L6-v2')"
 ENV HF_HUB_OFFLINE=1
 
 COPY . .
 
-ENV PORT=8080
+RUN groupadd --gid 1000 acot \
+    && useradd --uid 1000 --gid 1000 --home-dir /home/acot --create-home --shell /usr/sbin/nologin acot \
+    && chown -R acot:acot /app /home/acot \
+    && chmod -R a+rX /ms-playwright
+
+USER 1000:1000
+
+EXPOSE 8080
 
 CMD ["sh", "-c", "uvicorn api:app --host 0.0.0.0 --port ${PORT}"]

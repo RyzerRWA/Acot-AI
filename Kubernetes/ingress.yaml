@@ -1,0 +1,65 @@
+# AI-only Ingress. Do not apply the shared acot-ingress from this repo.
+# The shared Ingress already routes aiserver.askacot.ai to acot-aiserver-service:8080.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: acot-ai-ingress
+  namespace: acot-prod
+  annotations:
+    kubernetes.io/ingress.class: nginx
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: "12m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "120"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "120"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - backend.askacot.ai
+        - admin.askacot.ai
+        - app.askacot.ai
+        - aiserver.askacot.ai
+      secretName: acot-prod-tls
+  rules:
+    - host: backend.askacot.ai
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: acot-backend-service
+                port:
+                  number: 80
+    - host: admin.askacot.ai
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: acot-admin-service
+                port:
+                  number: 80
+    - host: app.askacot.ai
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: acot-app-service
+                port:
+                  number: 80
+
+    - host: aiserver.askacot.ai
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: acot-ai-service
+                port:
+                  number: 80

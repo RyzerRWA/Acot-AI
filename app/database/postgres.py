@@ -51,6 +51,11 @@ def _retry(work):
         return work()
 
 
+def ping() -> None:
+    """Raise if PostgreSQL cannot accept a simple read. Used by the readiness probe."""
+    fetch("select 1 as ok")
+
+
 def fetch(sql: str, params: tuple = ()) -> list[dict]:
     """Run a SELECT; each row comes back as a plain JSON-style dict (numbers, ISO-string
     timestamps), the same shapes the previous REST client returned. Embeddings are dropped."""

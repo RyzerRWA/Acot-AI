@@ -479,6 +479,7 @@ def root():
 # ============================================================
 
 @app.get("/health")
+@app.get("/health/live")
 @app.get("/api/healths")
 def health_check():
 
@@ -486,6 +487,21 @@ def health_check():
         "status": "ok",
         "service": "ACOT",
         "message": "ACOT FastAPI backend is running. in open ai creditinale new api key pradeep configure"
+    }
+
+
+@app.get("/health/ready")
+def health_ready():
+    from app.database.postgres import ping
+
+    try:
+        ping()
+    except Exception:
+        raise HTTPException(status_code=503, detail="database unavailable")
+
+    return {
+        "status": "ok",
+        "service": "ACOT",
     }
 
 
