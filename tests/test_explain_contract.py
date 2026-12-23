@@ -33,7 +33,7 @@ def test_agents_and_browse_narratives_are_fact_rich():
     agents = build_agents_narrative(place="Dubai Hills Estate", count=5)
     assert "Understood:" in agents
     assert "Dubai Hills Estate" in agents
-    assert "Here are licensed agents for Dubai Hills Estate." in agents
+    assert "ask each about their Dubai Hills Estate experience" in agents
     assert "licence" in agents.lower() or "licensed" in agents.lower()
     assert "5" in agents
     assert len(agents.split()) > 40

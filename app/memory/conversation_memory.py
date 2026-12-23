@@ -1884,6 +1884,9 @@ Rules:
                 turn["sales_search_scope"] = sales_scope
             if sale_projects := retrieval_result.get("_displayed_sale_projects"):
                 turn["displayed_sale_projects"] = sale_projects
+            if shown_agents := retrieval_result.get("_displayed_agents"):
+                # The agent cards shown this turn, so "their BRN" or "the second agent" can be answered next.
+                turn["displayed_agents"] = [dict(row) for row in shown_agents]
             if ranked_area := retrieval_result.get("_dld_ranked_area"):
                 turn["dld_ranked_area"] = ranked_area
             if comparison := retrieval_result.get("_project_market_comparison"):

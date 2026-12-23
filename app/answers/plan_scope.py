@@ -211,9 +211,17 @@ def carry_task_scope(decision, state):
 def shown_comparison_keeps_scope(decision, state):
     """A displayed set already embodies the filters used to produce it."""
     metric = decision.get("requested_metric")
-    if (metric and metric not in CARD_SALES_METRICS) or any(decision.get(key) for key in ("metric", "attribute")):
+    if (metric and metric not in CARD_SALES_METRICS) or decision.get("metric"):
+        return False
+    # The planner may copy the buyer's words into "attribute" ("cheapest projects"). Only a different card field
+    # (developer, handover, size...) is a different measure; a restated sale-price label keeps the comparison.
+    attribute = str(decision.get("attribute") or "").strip().casefold()
+    if attribute and not (metric in CARD_SALES_METRICS and attribute not in _NON_SALE_CARD_FIELDS):
         return False
     return requested_scope_is_unchanged(decision, state)
+
+
+_NON_SALE_CARD_FIELDS = frozenset({"developer", "handover", "bedrooms", "amenities", "status", "size"})
 
 
 CARD_SALES_METRICS = {"sale_statistics", "sales_statistics", "recorded_sales", "recorded_sale_price",
@@ -228,6 +236,18 @@ _SALE_METRIC_ALIASES = {"recorded_sale_median": "median_sale_price", "count": "s
                         "sale_price": "recorded_sale_price"}
 
 
+_PRICE_WORDS = re.compile(r"(?:^|[_\s])(?:prices?|priced|cheap\w*|expensive\w*|costl?\w*|afford\w*|lowest|highest)(?:$|[_\s])")
+_NOT_SALE_PRICE = re.compile(r"sq\s*ft|sqft|per[_\s]|rent|lease|service|yield|fee|charge|psf")
+
+
+def _card_price_label(name):
+    """The planner words the card's price measure freely ("price", "cheapest_project"); on saved cards that is
+    the median recorded sale price. Rent, fees, yields and per-sq-ft measures stay their own measures."""
+    if name in _SALE_METRIC_ALIASES or name in CARD_SALES_METRICS:
+        return name
+    return "median_sale_price" if _PRICE_WORDS.search(name) and not _NOT_SALE_PRICE.search(name) else name
+
+
 def normalize_card_sales_metric(metric, metrics=()):
     if metrics:
         parts = set(metrics)
@@ -237,10 +257,13 @@ def normalize_card_sales_metric(metric, metrics=()):
     if not isinstance(metric, str):
         return metric
     names = re.split(r"(?:_and_|\s+and\s+|\s*[+,]\s*)", metric.casefold().strip())
+    names = [_card_price_label(name) for name in names]
     parts = {_SALE_METRIC_ALIASES.get(name, name) for name in names}
     if parts in ({"sale_count", "median_sale_price"}, {"sale_count", "recorded_sale_price"}):
         return "sale_statistics"
-    return _SALE_METRIC_ALIASES.get(names[0], metric) if len(names) == 1 else metric
+    if len(names) == 1:
+        return _SALE_METRIC_ALIASES.get(names[0], names[0] if names[0] == "median_sale_price" else metric)
+    return metric
 
 
 def normalize_sale_operation(decision):

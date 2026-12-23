@@ -19,9 +19,17 @@ _LISTING_ASK = re.compile(
 )
 _AGENT_ASK = re.compile(
     r"\b(?:find|show|connect|introduce|recommend|suggest|give|list)\s+(?:me\s+|us\s+)?(?:with\s+)?(?:an?\s+|the\s+|some\s+|\d+\s+)?"
-    r"(?:\w+\s+){0,2}?(?:agents?|brokers?)\b|"
-    r"\b(?:top|best|good)\s+(?:\w+\s+)?(?:agents?|brokers?)\b|"
-    r"\b(?:need|want)\s+(?:an?\s+|to\s+(?:speak|talk)\s+(?:to|with)\s+an?\s+)(?:agent|broker)\b",
+    r"(?:\w+\s+){0,2}?(?:agents?|brokers?|realtors?)\b|"
+    r"\b(?:top|best|good|trusted|reliable|reputable|licensed|rera|five[\s-]?star|5[\s-]?star)\s+(?:\w+\s+)?"
+    r"(?:agents?|brokers?|realtors?)\b|"
+    r"\b(?:need|want)\s+(?:an?\s+|to\s+(?:speak|talk)\s+(?:to|with)\s+an?\s+)(?:agent|broker|realtor)\b",
+    re.I,
+)
+# The agent is a party in the buyer's own question (an offer, a quote, a claim, a fee), not someone to recommend.
+_AGENT_AS_PARTY = re.compile(
+    r"\b(?:price[ds]?|pricing|value|worth|fair|overpriced|cheap|expensive|yields?|returns?|roi|commissions?|fees?|"
+    r"charges?|quot(?:e|es|ed|ing)|offer(?:s|ed|ing)?|says?|said|claims?|claimed|told|promis(?:e|es|ed))\b|"
+    r"\baed\s*\d|\b\d+(?:\.\d+)?\s*%",
     re.I,
 )
 
@@ -101,6 +109,14 @@ def _money_count(text: str) -> int:
 
 def asks_agent_due_diligence(text: str) -> bool:
     return bool(_AGENT_REFERENCE.search(text) and _AGENT_DUE_DILIGENCE.search(text) and not _AGENT_ASK.search(text))
+
+
+def mentions_agent_without_asking_for_one(text: str) -> bool:
+    """"An agent is offering me X for AED 3.3M, fair price?" or "agent commission in Dubai": the question is about
+    the price, yield or fee, so it is answered normally instead of with a broker list. Asking for a broker
+    ("recommend a broker", "best agents in JVC", "I need a realtor") is never caught here."""
+    text = text or ""
+    return bool(_AGENT_REFERENCE.search(text) and _AGENT_AS_PARTY.search(text) and not _AGENT_ASK.search(text))
 
 
 # A number sample the buyer made up ("grew from 100 to 130 in a hypothetical sample"): arithmetic, not a market lookup.
@@ -696,6 +712,10 @@ def scope_note(question: str | None, answer: str | None) -> str | None:
         return None
     missing = []
     period = _PERIOD.search(text)
+    # "Handing over in 2027" names a handover or completion year, not a sales period.
+    if period and re.search(r"\b(?:hand(?:ing|s|ed)?\s*over|handovers?|complet\w*|deliver\w*|ready)\b[^.?!\d]{0,25}$",
+                            text[:period.start()], re.I):
+        period = None
     if period and period.group(0).lower() not in said.lower():
         missing.append(f"the period you named ({period.group(0).strip()})")
     if _RENT_ASK.search(text) and "sale" in said.lower() and not re.search(r"\brent", said, re.I):

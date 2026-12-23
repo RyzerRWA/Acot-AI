@@ -151,12 +151,16 @@ def buyer_search_scope(question, decision):
     return result
 
 
+_AREA_MARKET_ACTIONS = frozenset({'area_market', 'area_comparison', 'area_rank', 'rent_stat', 'market_evidence'})
+
+
 def _invalid_metric_ids(decision):
     from app.answers.plan_scope import PROJECT_RECORD_METRICS
 
     values = decision.get('requested_metrics')
     metrics = set(PROJECT_RECORD_METRICS)
-    if decision.get('requested_action') == 'calculate':
+    if decision.get('requested_action') in {'calculate', *_AREA_MARKET_ACTIONS}:
+        # The planner schema offers these ids for every action; area market questions (yield, rent) use them too.
         from app.answers.finance_calc import _RENTAL_RETURN_METRICS
 
         metrics.update(_RENTAL_RETURN_METRICS - {None})
@@ -299,6 +303,52 @@ _ROLES = {
 
 def _decimal(value):
     return Decimal(str(value).replace(',', ''))
+
+
+_AREA_FIELDS = frozenset({"area_sqft", "size_sqft", "area", "unit_area", "area_sqm", "size_sqm"})
+
+
+def _merge_rate_and_area(question, operands, family):
+    """A per-area charge and the area given as two operands ("AED 15 per sq ft" + "750 sq ft") become the one
+    cost the buyer stated, quoted verbatim from rate to area. Anything else is left exactly as planned."""
+    if family != 'typed_noi':
+        return operands
+    rates = [op for op in operands if isinstance(op, dict) and re.search(r"rate|per_sq|psf", str(op.get('field') or ''))]
+    areas = [op for op in operands if isinstance(op, dict) and op.get('field') in _AREA_FIELDS]
+    if len(rates) != 1 or len(areas) != 1:
+        return operands
+    text = ' '.join(unicodedata.normalize('NFKC', str(question or '')).split())
+    folded = text.casefold()
+    start = folded.find(_norm(rates[0].get('basis')))
+    end = folded.find(_norm(areas[0].get('basis')), max(start, 0))
+    if start < 0 or end < 0 or end - start > 90:
+        return operands
+    span = text[start:end + len(_norm(areas[0].get('basis')))]
+    product = _per_area_product(span)
+    if product is None:
+        return operands
+    merged = {'field': 'annual_operating_costs', 'basis': span, 'value': float(product)}
+    return [op for op in operands if op is not rates[0] and op is not areas[0]] + [merged]
+
+
+_PER_AREA_COST_FIELDS = frozenset({"annual_operating_costs", "service_charge", "annual_service_charge"})
+_AREA_UNIT = r"(?:sq\.?\s*ft|sqft|square\s+f(?:ee|oo)t|sq\.?\s*m|sqm|square\s+met(?:re|er)s?)"
+
+
+def _per_area_product(text):
+    """Rate × area when one clause states both: "AED 15 per sq ft ... 750 sq ft" (same unit), else None."""
+    text = str(text or "")
+    rate = re.search(r"(?:aed\s*)?(\d[\d,]*(?:\.\d+)?)\s*(?:aed\s*)?(?:per|/|a)\s*(" + _AREA_UNIT + r")", text, re.I)
+    if not rate:
+        return None
+    rest = text[:rate.start()] + " " + text[rate.end():]
+    areas = re.findall(r"(\d[\d,]*(?:\.\d+)?)\s*(" + _AREA_UNIT + r")", rest, re.I)
+    if len(areas) != 1:
+        return None
+    unit = lambda u: "m" if re.search(r"m(?:et|$)|sqm|sq\.?\s*m", u, re.I) else "ft"
+    if unit(areas[0][1]) != unit(rate.group(2)):
+        return None
+    return _decimal(rate.group(1)) * _decimal(areas[0][0])
 
 
 def _grounded_span(question, span):
@@ -447,7 +497,7 @@ def typed_calculation(question, decision):
         return CalculationResult(None, 'metric_mismatch')
     if re.search(r'\d(?:[\d,.]*)(?:\s*(?:m|k|million|thousand))?\s+(?:or|to)\s+(?:AED\s*)?\d', question or '', re.I):
         return CalculationResult(None, 'ambiguous_amount_range')
-    operands = decision.get('operands') or []
+    operands = _merge_rate_and_area(question, decision.get('operands') or [], family)
     allowed = {
         'typed_gross_yield': {'purchase_price','annual_rent','monthly_rent'},
         'typed_noi': {'purchase_price','annual_collected_rent','annual_operating_costs','acquisition_fees'},
@@ -490,15 +540,18 @@ def typed_calculation(question, decision):
     try:
         for op in operands:
             field, basis, value = op.get('field'), op.get('basis'), op.get('value')
+            parse_field = field
+            if field == 'annual_rent' and field not in allowed and 'annual_collected_rent' in allowed:
+                field = 'annual_collected_rent'  # the same stated yearly rent; it is read as the buyer's rent
             span = _norm(basis)
             if (field not in allowed or field in observed or not span or type(value) not in {int,float}):
                 return CalculationResult(None, 'unverified_or_conflicting_operand')
             anchored = _grounded_span(normalized, span)
-            parsed = bind(field, basis) if anchored else None
+            parsed = bind(parse_field, basis) if anchored else None
             # Reconstruct a source receipt from the original text when the model
             # quoted only a number or translated the operand. Never trust the
             # translated role or a model-generated numeric value by itself.
-            candidates = [(c, n) for c in clauses if (n := bind(field, c)) is not None]
+            candidates = [(c, n) for c in clauses if (n := bind(parse_field, c)) is not None]
             if len({n for _, n in candidates}) > 1:
                 return CalculationResult(None, 'conflicting_source_operands')
             if parsed is None:
@@ -511,13 +564,26 @@ def typed_calculation(question, decision):
                 if (not candidates and not (_ANNUAL.search(role_basis) or _MONTHLY.search(role_basis))
                         and _parse('annual_rent', 'annual ' + role_basis) == _decimal(value)):
                     continue  # The amount is grounded. Its period still needs confirmation.
+            if parsed is None and anchored and (at := normalized.find(span)) >= 0:
+                # The quote may stop short of its role word ("rent it for | AED 85,000 a year"): read the few words
+                # just before the same span in the buyer's own text. The amount itself must still match exactly.
+                lead = normalized[max(0, at - 24):at]
+                lead = re.split(r"\d[\d,.]*\s*(?:m|k|million|thousand)?\b", lead)[-1]  # no other amount
+                if (near := bind(parse_field, lead + span)) is not None and near == _decimal(value):
+                    parsed = near
+            if parsed is None and anchored and field in _PER_AREA_COST_FIELDS:
+                # "AED 15 per sq ft ... on 750 sq ft": the cost is rate × area, both written by the buyer.
+                product = _per_area_product(basis)
+                if product is not None and product == _decimal(value):
+                    parsed = product
+                    candidates = [(c, n) for c, n in candidates if not (span in _norm(c) or _norm(c) in span)]
             if (parsed is None or not parsed.is_finite() or not _decimal(value).is_finite() or parsed != _decimal(value)
                     or abs(parsed) > Decimal('1e12') or any(span in t or t in span for t in spans)
                     or any(n != parsed for _, n in candidates)):
                 return CalculationResult(None, 'unverified_or_conflicting_operand')
             observed[field] = parsed
             spans.append(span)
-            if _parse(field, span) is None:
+            if _parse(parse_field, span) is None:
                 conditional_income.add(field)
     except (InvalidOperation, TypeError, AttributeError, ValueError, OverflowError):
         return CalculationResult(None, 'unverified_or_conflicting_operand')

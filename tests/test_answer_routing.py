@@ -2353,7 +2353,7 @@ def test_broker_followup_uses_the_community_on_screen(monkeypatch):
     assert turn is not None
     assert "Jumeirah Village Circle" in turn["fast_answer"]
     assert "broker" not in turn["fast_answer"].lower()
-    assert "Here are licensed agents for Jumeirah Village Circle." in turn["fast_answer"]
+    assert "ask each about their Jumeirah Village Circle experience" in turn["fast_answer"]
     assert captured.get("place") == "Jumeirah Village Circle"
     # An explicit "top brokers" ask gets the top (Five Star) band.
     assert captured.get("band") == "top"
@@ -2392,7 +2392,7 @@ def test_broker_followup_after_yield_areas_uses_first_area(monkeypatch):
     turn = _broker_turn(question, _Memory())
     assert turn is not None
     assert "I can only show licensed agents in Dubai" not in turn["fast_answer"]
-    assert "Here are licensed agents for Dubai Marina." in turn["fast_answer"]
+    assert "ask each about their Dubai Marina experience" in turn["fast_answer"]
     assert captured.get("place") == "Dubai Marina"
 
     chips = _followup_questions({
@@ -3318,7 +3318,7 @@ def test_broker_question_with_a_place_is_not_read_as_a_name(monkeypatch):
     turn = _broker_turn("can you find me a broker for the jvc", None)
     assert seen[0].get("name") is None
     assert seen[0].get("place") == "Jumeirah Village Circle"
-    assert "Here are licensed agents for Jumeirah Village Circle." in turn["fast_answer"]
+    assert "ask each about their Jumeirah Village Circle experience" in turn["fast_answer"]
     assert "Understood:" in turn["fast_answer"]
     assert "licence" in turn["fast_answer"].lower() or "licensed" in turn["fast_answer"].lower()
 

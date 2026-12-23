@@ -1483,7 +1483,7 @@ _SEARCH_SIGNAL = re.compile(
     r"\b(?:projects?|propert(?:y|ies)|apartments?|villas?|townhouses?|flats?)\b",
     re.I,
 )
-_AGENTS_SIGNAL = re.compile(r"\b(?:agents?|brokers?)\b", re.I)
+_AGENTS_SIGNAL = re.compile(r"\b(?:agents?|brokers?|realtors?)\b", re.I)
 _RENT_WORD = re.compile(r"\b(?:rent|rents|rental\s+(?:price|cost|rate)s?|to\s+rent|lease|yearly\s+rent)\b", re.I)
 _HANDOVER_WORD = re.compile(r"\b(?:handovers?|handed\s+over|hand(?:ing)?\s+over|delivered|completed|completions?)\b", re.I)
 _RECENT_WORD = re.compile(r"\b(?:recent(?:ly)?|latest|lately|newly|just|last)\b", re.I)
@@ -1592,6 +1592,10 @@ def _apply_agents_override(resolution: dict[str, Any], question: str) -> dict[st
     if not _AGENTS_SIGNAL.search(text):
         return resolution
     if _SALES_SIGNAL.search(text):
+        return resolution
+    from app.answers.advice_turn import mentions_agent_without_asking_for_one
+
+    if mentions_agent_without_asking_for_one(text):  # a price, yield or fee question that names an agent
         return resolution
     # Projects/properties wording without agents already returned above.
     out = dict(resolution or {})

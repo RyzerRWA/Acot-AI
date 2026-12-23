@@ -268,6 +268,14 @@ def evaluation_payload(question, prior, prepared, answer, language):
             "retrieval_receipts": sorted(handler_evidence.get("retrieval_receipts") or (),
                                          key=lambda r: priority.get(r.get("source"), 3)),
         }
+    if displayed.get("brokers"):
+        # Same as document cards: the app shows each agent's card (name, BRN, agency, card rank) beside the text.
+        handler_evidence = {
+            "card_delivery": "Agent cards display every listed agent's name, BRN, agency and card rank beside this "
+                             "text. Never require the names inline. Every listed agent holds a BRN with an "
+                             "unexpired DLD agent card, which is the agent's Dubai licence.",
+            **handler_evidence,
+        }
     evidence_sections = {
         "displayed_and_structured": _section(displayed, 9200, items=20),
         "database": _section(database, 5000, items=10),
@@ -1038,6 +1046,7 @@ async def regenerate(payload, verdict, generate):
 
 # A caveat can qualify wording or missing detail, but cannot make a disputed claim safe.
 _UNDERSTANDING_STAGES = frozenset({"question_understanding", "intent_routing", "conversation_context"})
+_CAVEAT_OK_CHECKS = frozenset({"completeness", "repetition"})
 KEEP_CAVEAT = ("\n\n_Note: this answer is drawn from the records on file, but part of its wording or scope could not be "
                "fully confirmed. Ask me to narrow it down if you need a confirmed figure._")
 
@@ -1066,7 +1075,9 @@ def keep_with_caveat(review, prepared, answer, question) -> bool:
     if any(checks.get(key) != "pass" for key in ("facts", "faithfulness", "hallucinations")):
         return False
     for key in CHECKS:
-        if key == "completeness" and review.get("verdict") == "PARTIAL":
+        # A missing part or a repeated line does not make supported facts wrong, whichever verdict label the
+        # judge chose: every factual, entity and number check above and below still has to pass.
+        if key in _CAVEAT_OK_CHECKS:
             continue
         if checks.get(key) not in ("pass", "not_applicable"):
             return False

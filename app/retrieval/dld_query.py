@@ -154,6 +154,13 @@ def _community_values(raw: str, masters: list[str], table: dict) -> list[str] | 
         if _norm(label) in keys or (sep and suffix.strip().lower() in short
                                     and (_norm(base) in keys or _norm(catalog.known_dubai_label(base)) in keys)):
             values.append(value)
+    if not values:
+        # A community named without a phase covers its numbered phases ("INTERNATIONAL CITY PHASE 1/2/3").
+        # The reverse never widens: a named phase or a roman-numeral community stays its own place.
+        phased = re.compile("(?:" + "|".join(re.escape(k) for k in sorted(keys) if len(k) >= 5) + r")(?:phase|ph)\d+$") \
+            if any(len(k) >= 5 for k in keys) else None
+        if phased and not re.search(r"(?:phase|ph)\s*\d+\s*$|\s\d+\s*$", raw.strip(), re.I):
+            values = [value for value in masters if phased.match(_norm(re.sub(r"\s*\([^)]*\)", "", value)))]
     if values or raw.casefold() in aliases:
         return values
     return None
@@ -545,8 +552,8 @@ def _render_report(spec: dict, sections: dict, today: date) -> str:
     if sales:
         table("Off-plan vs ready", sections["by_status"], "DLD status",
               lambda r: {"Off-Plan": "Off-plan", "Existing": "Ready (existing)"}.get(r.get("status"), title(r.get("status"))))
-        table("Cash vs mortgage", sections["by_mortgage"], "Financing",
-              lambda r: {"Yes": "Mortgage", "No": "Cash"}.get(r.get("mortgage"), "Not recorded"))
+        table("Mortgage recorded", sections["by_mortgage"], "Financing",
+              lambda r: {"Yes": "Mortgage recorded", "No": "No mortgage recorded"}.get(r.get("mortgage"), "Not recorded"))
     else:
         table("New vs renewed contracts", sections["by_contract_type"], "Contract", lambda r: title(r.get("contract_type")))
     beds = sorted(sections["by_bedrooms"], key=lambda r: (r.get("bedrooms") is None, r.get("bedrooms") or 0))

@@ -1856,7 +1856,7 @@ def _relax_offer(payload, beds, place):
 
 _HANDOVER_BOUND = re.compile(
     r"\b(?:hand(?:ing|s|ed)?\s*over|handovers?|complet(?:es|ing|ion)|deliver(?:y|s|ed|ing))\b[^.?!\d]{0,25}?"
-    r"\b(no later than|on or before|in or before|later than|earlier than|after|beyond|before|by|until|from)\s+(20\d\d)\b", re.I)
+    r"\b(no later than|on or before|in or before|later than|earlier than|after|beyond|before|by|until|from|in|during)\s+(20\d\d)\b", re.I)
 _REMOVE_ASK = re.compile(r"\b(?:remove|exclude|drop|hide|without|filter out|take out|skip|get rid of)\b", re.I)
 
 
@@ -1869,6 +1869,8 @@ def _handover_bound(text: str) -> dict | None:
     later = word in {"after", "later than", "beyond"}
     from_year = word == "from"
     before = word in {"before", "earlier than"}
+    if word in {"in", "during"}:  # "handing over in 2027": that year only
+        return None if _REMOVE_ASK.search(text[:match.start()]) else {"min": year, "max": year}
     if _REMOVE_ASK.search(text[:match.start()]):  # removing a range keeps its complement
         return {"max": year} if later else {"max": year - 1} if from_year else {"min": year} if before else {"min": year + 1}
     return {"min": year + 1} if later else {"min": year} if from_year else {"max": year - 1} if before else {"max": year}
@@ -1975,7 +1977,9 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
         )
         if state.get("search_budget_operator") in {"lt", "lte"}:
             exclusive_cap = state["search_budget_operator"] == "lt"
-        if exclusive_cap or state.get("strict_budget") or state.get("prefer_cheaper") or not re.search(
+        if state.get("search_budget_operator") in {"gt", "gte"}:
+            payload["min_price"] = budget
+        elif exclusive_cap or state.get("strict_budget") or state.get("prefer_cheaper") or not re.search(
             r"\b(?:above|over|starting)\b", str(state.get("source_question") or ""), re.I
         ):
             payload["max_price"] = budget
@@ -2699,6 +2703,123 @@ async def _knowledge_turn(question, conversation_memory, components=None):
     return turn
 
 
+_THERE_REF = re.compile(r"\b(?:there|over there|in (?:them|those|these)|(?:those|these|the same|that|this) "
+                        r"(?:areas?|communit(?:y|ies)|places?|locations?|neighbou?rhoods?))\b", re.I)
+
+
+def _areas_from_previous_answer(question, conversation_memory):
+    """Catalog areas named in the last answer, when the buyer points back at them ("there", "those areas")."""
+    if not _THERE_REF.search(question or ""):
+        return []
+    try:
+        turns = (conversation_memory.context() or {}).get("recent_turns") or []
+    except Exception:
+        return []
+    if not turns:
+        return []
+    from app.answers.area_comparison import areas_in
+    from app.retrieval.propai_catalog import exact_catalog_area
+
+    found = []
+    for name in areas_in(str(turns[-1].get("answer") or ""))[:5]:
+        area = exact_catalog_area(name)
+        if area and area[0].casefold() not in {a[0].casefold() for a in found}:
+            found.append(area)
+    return found
+
+
+_COMMUNITY_HANDOVER_ASK = re.compile(r"\b(?:hand\s*over|handovers?|handing\s+over|complet\w*|deliver\w*|ready\s+(?:date|by|when))\b", re.I)
+_COMMUNITY_PLAN_ASK = re.compile(r"\b(?:payment\s+plans?|instal(?:l)?ments?|down\s*payment|post[-\s]handover)\b", re.I)
+
+
+def _plan_share(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f"{number * 100:.0f}%" if 0 <= number <= 1 else None
+
+
+def _shown_payment_plans_turn(question, rows):
+    """Recorded payment plans for the projects on screen, each from its own project record (or said to be missing)."""
+    from app.retrieval.propai_catalog import project_payment_plans
+
+    found, lines = [], []
+    for row in rows[:10]:
+        key = row.get("key") or row.get("location_key")
+        name = row.get("name") or key
+        if not key and not name:
+            continue
+        record = project_payment_plans(project_key=key, name=None if key else name) or {}
+        plans = [plan for plan in record.get("payment_plans") or [] if isinstance(plan, dict)]
+        found.append({"project": name, "key": key, "payment_plans": plans})
+        if not plans:
+            lines.append(f"- **{name}**: no payment plan on record.")
+            continue
+        parts = []
+        for plan in plans[:2]:
+            bits = [f"**{plan['payment_plan']}**" if plan.get("payment_plan") else None]
+            for field, label in (("down_payment", "down payment"), ("pre_handover", "before handover"),
+                                 ("on_handover", "on handover"), ("post_handover", "after handover")):
+                if (pct := _plan_share(plan.get(field))) is not None and not (field == "post_handover" and pct == "0%"):
+                    bits.append(f"{pct} {label}")
+            parts.append(", ".join(bit for bit in bits if bit))
+        lines.append(f"- **{name}**: " + "; ".join(dict.fromkeys(parts)) + ".")  # identical records once
+    if not found:
+        return None
+    record_evidence("project_payment_plans", {"projects": found})
+    with_plan = sum(1 for item in found if item["payment_plans"])
+    lead = (f"Recorded payment plans for the {len(found)} projects shown ({with_plan} with a plan on record):"
+            if with_plan else "None of the projects shown has a payment plan on record.")
+    answer = "\n".join([lead, "", *lines, "",
+                        "Payment plans come from developer records and can change; confirm the current plan with the developer before you pay."])
+    turn = _fast_answer(question, answer)
+    turn["action_status"] = "verified"
+    return turn
+
+
+def _named_in_recent_turns(conversation_memory, name):
+    """True when an earlier turn of this conversation named it (the planner's follow-up target is grounded)."""
+    try:
+        turns = (conversation_memory.context() or {}).get("recent_turns") or []
+    except Exception:
+        return False
+    needle = re.sub(r"\s+", " ", str(name or "")).strip().casefold()
+    return bool(needle) and any(needle in json.dumps(turn, ensure_ascii=False, default=str).casefold() for turn in turns)
+
+
+def _community_project_detail_turn(question, conversation_memory, area, text):
+    """Handover or payment plan asked of a community: answer per project inside it, never as one project."""
+    label, level = area
+    if _COMMUNITY_HANDOVER_ASK.search(text or ""):
+        from app.answers.turn_resolve import state_updates_from_resolution
+
+        state = state_updates_from_resolution({"action": "search", "place": label})
+        state.update(action="search", place=label, catalog_place_level=level, source_question=question,
+                     exclude_names=[], offset=0, last_result=None)
+        _set_dialogue_state(conversation_memory, state, replace=True)
+        return _execute_search_from_state(
+            question, conversation_memory,
+            constraint_note=f"**{label}** is a community, so each project inside it has its own handover date. "
+                            "The dates below are per project; handover dates are developer estimates.")
+    if _COMMUNITY_PLAN_ASK.search(text or ""):
+        from app.retrieval.propai_catalog import fetch
+
+        try:
+            rows = fetch("select name from public.propai_projects where master_project ilike %s or area ilike %s "
+                         "order by name limit 6", (label, label))
+        except Exception:
+            rows = []
+        names = [row["name"] for row in rows if row.get("name")]
+        examples = f" Projects on record there include {', '.join('**' + n + '**' for n in names[:5])}." if names else ""
+        turn = _fast_answer(question, f"**{label}** is a community, and payment plans are set separately for each project in it, "
+                                      f"so there is no single payment plan for {label}.{examples} "
+                                      "Tell me which project and I will show its recorded payment plan.")
+        turn["action_status"] = "clarification"
+        return turn
+    return None
+
+
 async def _named_project_turn(question, conversation_memory, components=None, *, decision=None):
     """A question that names one project, or asks amenities of the projects on screen.
 
@@ -2727,7 +2848,9 @@ async def _named_project_turn(question, conversation_memory, components=None, *,
     planned_name = decision.get("project") if (decision.get("subject") == "named_project"
                                                 or decision.get("requested_action") == "search") else None
     focus = _focused_project_reference(conversation_memory, decision, text)
-    use_plan = planned_name and (planned_name.casefold() in text.casefold() or focus)
+    use_plan = planned_name and (planned_name.casefold() in text.casefold() or focus
+                                 or (decision.get("task_relation") == "continue"
+                                     and _named_in_recent_turns(conversation_memory, planned_name)))
     asked_name = planned_name if use_plan else explicit_fact_subject(text)
     if _PROJECT_TURN_SKIP.search(text) or (not asked_name and comparison_pair(text)):
         return None
@@ -2771,8 +2894,11 @@ async def _named_project_turn(question, conversation_memory, components=None, *,
             return await asyncio.to_thread(_verified_project_sales, text, project, conversation_memory)
         targets = [(project["name"], project["key"])]
     elif asked_name:
-        if asked_name.casefold() == "dubai" or await asyncio.to_thread(exact_catalog_area, asked_name):
+        if asked_name.casefold() == "dubai":
             return None
+        if area := await asyncio.to_thread(exact_catalog_area, asked_name):
+            # A community, not one project: per-project details are answered for the projects inside it.
+            return await asyncio.to_thread(_community_project_detail_turn, question, conversation_memory, area, text)
         if not asks_for_project_sales(text):
             catalog_turn = await asyncio.to_thread(_catalog_only_project_turn, text, bare_name)
             if catalog_turn is not None:
@@ -3054,6 +3180,10 @@ async def _understood_turn(question, conversation_memory, components=None, *, se
         turn["timing_ms"] = timing
         return turn
 
+    if resolution.get("action") == "small_talk" and _classify_small_talk(question) is None:
+        # Small talk without a known greeting/thanks/identity reply ("tell me a joke") is an off-topic message:
+        # the general writer answers it, never a project-name lookup.
+        resolution = {**resolution, "action": "general"}
     if components is not None:
         # Later fallbacks read this: a guidance/general question must reach the agent, not a project list.
         components["_resolved_action"] = resolution.get("action")
@@ -3188,6 +3318,31 @@ async def _understood_turn(question, conversation_memory, components=None, *, se
         )
         if shown_early is not None:
             return _stamp_resolve(shown_early)
+
+    if resolution.get("action") == "search" and not resolution.get("place"):
+        # "Show me villas there": "there" is the community or communities named in the previous answer.
+        there = await asyncio.to_thread(_areas_from_previous_answer, question, conversation_memory)
+        if len(there) == 1:
+            resolution = {**resolution, "place": there[0][0]}
+        elif len(there) > 1:
+            from app.answers.buyer_context import property_type_value
+
+            prior = conversation_memory.get_dialogue_state() if hasattr(conversation_memory, "get_dialogue_state") else {}
+            state = state_updates_from_resolution({**resolution, "place": there[0][0]})
+            state.update(action="search", place=" or ".join(name for name, _ in there), catalog_areas=tuple(there),
+                         catalog_place_level=None, exclude_names=[], offset=0, last_result=None,
+                         source_question=question)
+            home = resolution.get("property_type") or resolution.get("home_type")
+            if home and home != "any":
+                state["search_property_type"] = property_type_value(home) if callable(property_type_value) else home
+            if prior.get("budget_aed") and state.get("budget_aed") is None:
+                state.update(budget_aed=prior["budget_aed"], strict_budget=prior.get("strict_budget", False),
+                             search_budget_operator=prior.get("search_budget_operator"))
+            _set_dialogue_state(conversation_memory, state, replace=True)
+            return _stamp_resolve(await asyncio.to_thread(
+                _execute_search_from_state, question, conversation_memory,
+                constraint_note="I searched the communities from my previous answer: "
+                                + ", ".join(name for name, _ in there) + "."))
 
     # Phase 7: ask before guessing when slots/confidence are weak.
     if should_clarify(resolution, question):
@@ -3815,7 +3970,7 @@ def _transaction_turn(question, conversation_memory, *, projects=None):
 
 
 _BROKER = re.compile(
-    r"\b(?:brokers?|agents?|agenc(?:y|ies)|licensed agents?|rera agents?|real[\s-]?estate agents?|top agents?)\b",
+    r"\b(?:brokers?|agents?|realtors?|agenc(?:y|ies)|licensed agents?|rera agents?|real[\s-]?estate agents?|top agents?)\b",
     re.I,
 )
 _BROKER_NATIONALITIES = (
@@ -3852,7 +4007,8 @@ _BROKER_BUDGET_TOKENS = re.compile(
 _BROKER_FILLER = re.compile(
     r"\b(?:show|me|tell|find|list|the|top|best|licensed|rera|dubai|please|who|are|is|"
     r"can|help|with|this|these|those|property|properties|project|projects|community|"
-    r"brokers?|agents?|agenc(?:y|ies)|real[\s-]?estate|for|in|at|of|only|just|from|"
+    r"brokers?|agents?|realtors?|agenc(?:y|ies)|real[\s-]?estate|for|in|at|of|only|just|from|"
+    r"brn|five|stars?|trusted|reliable|reputable|"
     r"you|your|a|an|i|need|want|get|looking|someone|some|good|any|give|recommend|suggest|could|would|"
     r"details?|info|information|about|"
     r"sri lankan|pakistani|pakistan|filipino|emirati|egyptian|iranian|lebanese|"
@@ -3926,10 +4082,10 @@ def _last_asked_about_agents(conversation_memory) -> bool:
 
 
 def _is_broker_question(question, conversation_memory=None) -> bool:
-    from app.answers.advice_turn import asks_agent_due_diligence
+    from app.answers.advice_turn import asks_agent_due_diligence, mentions_agent_without_asking_for_one
 
     text = question or ""
-    if _TRANSACTION.search(text) or asks_agent_due_diligence(text):
+    if _TRANSACTION.search(text) or asks_agent_due_diligence(text) or mentions_agent_without_asking_for_one(text):
         return False
     if _BROKER.search(text):
         return True
@@ -4462,6 +4618,9 @@ def _broker_place(question, conversation_memory):
 
 def _broker_lookup(question, conversation_memory):
     """Name or BRN to search, or None for the ranked list."""
+    # An explicit BRN is read first: the budget clean-up below removes every number.
+    if stated := re.search(r"\bbrn\b\D{0,12}?(\d{3,12})\b", question or "", re.I):
+        return None, stated.group(1)
     leftover = _BROKER_FILLER.sub(" ", question or "")
     leftover = re.sub(r"[^a-zA-Z0-9\s]", " ", leftover)
     leftover = " ".join(leftover.split())
@@ -4533,10 +4692,8 @@ def _shown_projects_for_place(conversation_memory, place=None):
 
 
 def _broker_band(conversation_memory, place=None) -> str:
-    projects = _shown_projects_for_place(conversation_memory, place)
-    if any(_project_is_full(project) for project in projects):
-        return "top"
-    return "mid"
+    """A broker recommendation always uses the Five Star band (every record carries a BRN), whatever is on screen."""
+    return "top"
 
 
 def _broker_reply(question, answer, brokers=None):
@@ -4554,12 +4711,69 @@ def _broker_reply(question, answer, brokers=None):
             "question_type": "general",
             "structured_data": {"community": [], "projects": [], "sub_communities": []},
             "documents": [],
+            "_displayed_agents": [
+                {key: row.get(key) for key in ("name", "brn", "agency_name", "card_rank", "card_expiry_date")
+                 if row.get(key) not in (None, "")}
+                for row in (brokers or []) if isinstance(row, dict) and (row.get("name") or row.get("brn"))
+            ],
         },
         "use_fast": True,
         "fast_answer": answer,
         "context": None,
         "small_talk": None,
     }
+
+
+_SHOWN_AGENT_ASK = re.compile(
+    r"\b(?:their|them|they|these|those|each|both|all|the\s+(?:first|second|third|fourth|fifth|last)|"
+    r"(?:first|second|third|fourth|fifth|last)\s+(?:one|agent)|above|listed|shown)\b", re.I)
+_SHOWN_AGENT_FIELD = re.compile(
+    r"\b(?:brn|licen[cs]e|registration|agenc(?:y|ies)|compan(?:y|ies)|firm|card|rank|rating|stars?|expir\w*|valid|names?)\b",
+    re.I)
+_ORDINALS = {"first": 0, "second": 1, "third": 2, "fourth": 3, "fifth": 4}
+
+
+def _last_displayed_agents(conversation_memory):
+    """The agent cards from the most recent turn that showed agents, or []."""
+    try:
+        turns = (conversation_memory.context() or {}).get("recent_turns") or []
+    except Exception:
+        return []
+    for turn in reversed(turns):
+        if turn.get("displayed_agents"):
+            return list(turn["displayed_agents"])
+    return []
+
+
+def _shown_agents_followup(question, conversation_memory):
+    """ "What is their BRN?" / "Which agency is the second one with?" answered from the cards already shown."""
+    text = question or ""
+    if not (_SHOWN_AGENT_ASK.search(text) and _SHOWN_AGENT_FIELD.search(text)):
+        return None
+    if re.search(r"\b(?:in|for|near|around)\s+[A-Z][a-z]", text) or re.search(r"\b(?:more|other|new|different)\s+agents?\b", text, re.I):
+        return None  # a new place or a fresh list is a new search
+    agents = _last_displayed_agents(conversation_memory)
+    if not agents:
+        return None
+    picked = agents
+    if ordinal := re.search(r"\b(first|second|third|fourth|fifth|last)\b", text, re.I):
+        word = ordinal[1].lower()
+        index = len(agents) - 1 if word == "last" else _ORDINALS[word]
+        if index >= len(agents):
+            return _broker_reply(question, f"Only {len(agents)} agents were shown, so there is no {word} one.")
+        picked = [agents[index]]
+    lines = ["Here are the details for the agent" + ("s" if len(picked) > 1 else "") + " shown above, from DLD licence records:", ""]
+    for row in picked:
+        bits = [f"BRN **{row['brn']}**" if row.get("brn") else "BRN not on record"]
+        if row.get("agency_name"):
+            bits.append(f"agency {row['agency_name']}")
+        if row.get("card_rank"):
+            bits.append(f"card rank {row['card_rank']}")
+        if expiry := _broker_expiry(row.get("card_expiry_date")):
+            bits.append(f"card valid until {expiry}")
+        lines.append(f"- **{row.get('name') or 'Agent'}**: " + "; ".join(bits) + ".")
+    lines += ["", "The BRN is the agent's DLD registration number. You can check it on the DLD or Dubai REST app before you deal with the agent."]
+    return _broker_reply(question, "\n".join(lines), picked)
 
 
 def _format_brokers(rows, label=None) -> str:
@@ -4576,7 +4790,8 @@ def _format_brokers(rows, label=None) -> str:
             "Understood: you asked for licensed agents in Dubai.\n\n"
             "I could not find matching licensed agents in our DLD-linked data right now."
         )
-    lines = [build_agents_narrative(place=label, count=len(rows)), ""]
+    five_star = all("five" in str(row.get("card_rank") or "").lower() for row in rows)
+    lines = [build_agents_narrative(place=label, count=len(rows), five_star=five_star), ""]
     for index, row in enumerate(rows, start=1):
         name = row.get("name") or row.get("name_en") or "Agent"
         bits = []
@@ -6338,6 +6553,8 @@ def _community_list_turn(question):
 def _broker_turn(question, conversation_memory):
     identity_question = question
     question = repair_typed_question(question)
+    if (shown := _shown_agents_followup(identity_question, conversation_memory)) is not None:
+        return shown
     if not (_is_broker_question(identity_question, conversation_memory) or _is_broker_question(question, conversation_memory)):
         return None
     from app.retrieval.propai_catalog import is_outside_dubai, known_dubai_label, list_brokers, resolve_dubai_place
@@ -6400,7 +6617,9 @@ def _broker_turn(question, conversation_memory):
     limit = 5 if follow_up else 8
     band = _broker_band(conversation_memory, place) if follow_up and not name and not brn else None
     # "top / best agents" → Five Star Prop-AI ranks even for citywide Dubai.
-    if not name and not brn and re.search(r"\b(?:top|best|five[\s-]?star)\b", question or "", re.I):
+    if not name and not brn and re.search(
+            r"\b(?:top|best|five[\s-]?star|5[\s-]?star|recommend\w*|suggest\w*|good|trusted|reliable|reputable|"
+            r"need|want|looking\s+for)\b", question or "", re.I):
         band = "top"
     rows = list_brokers(name=name, brn=brn, limit=limit, place=place, band=band)
     if name and not rows:
@@ -9391,6 +9610,8 @@ async def _contextual_analysis_turn(question, components, decision):
     from app.retrieval import propai_catalog as _catalog
     aliases = getattr(_catalog, "_REGISTERED_SALE_MASTERS", {})
     named = comparison_names(question, decision, await asyncio.to_thread(areas_in, question), aliases)
+    if not saved_edit:
+        named = _with_conversation_targets(named, memory, decision, lambda name: known_dubai_label(name) or name)
     if saved_edit:
         scopes = [(row["name"], row["level"]) for row in prior["areas"]]
         def canonical_area(name):
@@ -9478,6 +9699,37 @@ async def _contextual_analysis_turn(question, components, decision):
     return turn
 
 
+_SHOWN_CARD_ATTRIBUTES = frozenset({"developer", "price", "handover", "bedrooms", "amenities", "status", "size"})
+
+
+def _planner_targets_in_conversation(memory, decision, kind):
+    """Planner target names of one kind that this conversation's recent turns actually contain."""
+    try:
+        recent = json.dumps((memory.context() or {}).get("recent_turns") or [], default=str).casefold()
+    except Exception:
+        return []
+    recent = " ".join(recent.split())
+    return [item["name"] for item in decision.get("entities") or ()
+            if item.get("kind") == kind and item.get("role") in {"target", "replace"}
+            and isinstance(item.get("name"), str) and item["name"].strip()
+            and re.search(r"(?<!\w)" + re.escape(" ".join(item["name"].casefold().split())) + r"(?!\w)", recent)]
+
+
+def _with_conversation_targets(names, memory, decision, canonical):
+    """A comparison follow-up ("which one is cheaper?") names nothing: add the planner's resolved area targets
+    that this conversation named, so the user is not asked again for names already given."""
+    names = list(names or [])
+    if len(names) >= 2 or decision.get("task_relation") not in {"continue", "switch"}:
+        return names
+    seen = {str(canonical(name)).casefold() for name in names}
+    for name in _planner_targets_in_conversation(memory, decision, "area"):
+        label = canonical(name)
+        if str(label).casefold() not in seen:
+            names.append(label)
+            seen.add(str(label).casefold())
+    return names
+
+
 async def _community_market_comparison(question, memory, decision, prior, measures):
     """Use the existing analytical scope for matching sales and registered leases."""
     from app.answers.analytical_context import (
@@ -9495,6 +9747,7 @@ async def _community_market_comparison(question, memory, decision, prior, measur
     carry = bool(prior and decision.get("task_relation") in {"continue", "switch"})
     if carry and not names:
         names = [row["name"] for row in prior["areas"]]
+    names = _with_conversation_targets(names, memory, decision, catalog.canonical_area_name)
     if len(names) < 2:
         return _analytical_reply(question, "Which communities should I compare using the same market filters?")
     scopes = await asyncio.gather(*(asyncio.to_thread(resolve_sales_comparison_area, name, catalog.exact_catalog_area, aliases)
@@ -10908,6 +11161,16 @@ async def _execute_plan_action(question, components, decision, *, input_question
     memory = components["conversation_memory"]
     raw_request = input_question or question
     decision = normalize_subject(normalize_sale_operation(decision))
+    if decision.get("requested_action") == "agents" and decision.get("task_relation") != "new":
+        # "What is their BRN?" right after agent cards: answer from the cards the buyer saw.
+        if (shown_agents := await asyncio.to_thread(_shown_agents_followup, raw_request, memory)) is not None:
+            shown_agents["action_status"] = "verified"
+            return shown_agents
+    if (decision.get("subject") == "shown_projects" and decision.get("task_relation") != "new"
+            and _COMMUNITY_PLAN_ASK.search(f"{raw_request} {decision.get('attribute') or ''}")):
+        rows = _referenced_project_rows(memory, decision, raw_request)
+        if rows and (planned := await asyncio.to_thread(_shown_payment_plans_turn, question, rows)) is not None:
+            return planned
     if decision.get("_unresolved_cap"):
         turn = _fast_answer(question, "What purchase budget should I use for the yield ranking?")
         turn["action_status"] = "clarification"
@@ -11447,7 +11710,12 @@ async def _execute_plan_action(question, components, decision, *, input_question
             turn["advice_kind"] = "recall"
             return turn
 
-    if action in {"project_comparison", "attribute"} and decision.get("subject") == "shown_projects":
+    # The planner already resolved what a follow-up points at ("the second one", "there"). A detail the saved
+    # cards cannot answer goes to the normal answer path for that target instead of asking the user again.
+    resolved_other_detail = (action == "attribute" and decision.get("attribute") not in _SHOWN_CARD_ATTRIBUTES
+                             and bool(decision.get("entities") or decision.get("result_positions")))
+    if (action in {"project_comparison", "attribute"} and decision.get("subject") == "shown_projects"
+            and not resolved_other_detail):
         from app.answers.plan_scope import (CARD_SALES_METRICS, normalize_card_sales_metric, project_page_reference,
                                             requested_scope_is_unchanged, select_displayed_candidates, shown_comparison_keeps_scope)
 
@@ -11476,7 +11744,7 @@ async def _execute_plan_action(question, components, decision, *, input_question
         if action == "attribute":
             attribute = decision.get("attribute")
             available = options
-            if attribute not in {"developer", "price", "handover", "bedrooms", "amenities", "status", "size"} or not available:
+            if attribute not in _SHOWN_CARD_ATTRIBUTES or not available:
                 return _fast_answer(question, "Which displayed projects and which project detail should I use?")
             if not requested_scope_is_unchanged(decision, saved_scope):
                 return _fast_answer(question, "I couldn’t verify that project detail with the additional filters for the displayed results.")
@@ -11495,6 +11763,19 @@ async def _execute_plan_action(question, components, decision, *, input_question
             )
             if compared is not None:
                 return compared
+            if len(options or ()) < 2 and saved_scope.get("action") in {"search", "recommend"} and saved_scope.get("place"):
+                # "Which of these…?" after a project search that showed nothing (or one project): say so plainly.
+                place = saved_scope.get("place") or ""
+                kind = saved_scope.get("search_property_type") or saved_scope.get("home_type") or ""
+                what = " ".join(bit for bit in (f"{kind}s" if kind and kind != "any" else "projects",
+                                                 f"in {place}" if place else "") if bit)
+                shown = ("found no matching projects" if not options else
+                         f"showed only one project (**{options[0].get('name') or 'one project'}**)")
+                turn = _fast_answer(question, f"Your last search for {what} {shown}, so there is nothing to compare or rank. "
+                                              f"I can rank all projects{' in ' + place if place else ''} by recorded sales instead, "
+                                              "or search again with a different home type or area.")
+                turn["action_status"] = "clarification"
+                return turn
             return _fast_answer(
                 question,
                 "Which projects should I compare? I need at least two project names for a side-by-side comparison.",
@@ -11928,8 +12209,13 @@ async def _execute_plan_action(question, components, decision, *, input_question
     scope["place"], scope["catalog_place_level"] = area
     updates = state_updates_from_resolution(scope)
     cap_op = constraints.get("budget_aed", {}).get("operation")
-    if cap_op in {"gt", "gte", "increase", "decrease"}:
+    if cap_op in {"increase", "decrease"} or (cap_op in {"gt", "gte"} and action != "search"):
         return None
+    if cap_op in {"gt", "gte"} and updates.get("budget_aed") is None:
+        try:
+            updates["budget_aed"] = float(str(constraints["budget_aed"].get("value")).replace(",", ""))
+        except (TypeError, ValueError):
+            return None
     if scope.get("budget_aed") is not None:
         explicit_inclusive = _inclusive_cap_requested(raw_request)
         inferred_same_cap = (carry and scope["budget_aed"] == previous.get("budget_aed")
@@ -12053,9 +12339,16 @@ async def _execute_plan_action(question, components, decision, *, input_question
                 operator = previous.get("search_budget_operator")
             if not operator and property_type == "villa":
                 operator = "lte"
+        if cap_op in {"gt", "gte"}:  # "above 10 million": a price floor, never a cap
+            operator = cap_op
         updates["search_budget_operator"] = operator
-        if updates["search_budget_operator"]:
+        if operator in {"gt", "gte"}:
+            updates["strict_budget"] = False
+        elif updates["search_budget_operator"]:
             updates["strict_budget"] = True
+        bound = _handover_bound(raw_request) or _handover_bound(decision.get("canonical_question") or "")
+        if bound:
+            updates["handover_years"] = bound
     same_area = str(previous.get("place") or "").casefold() == area[0].casefold()
     if not same_area or action != previous.get("action"):
         # Recent transactions change the task, while the cards previously
@@ -14680,6 +14973,12 @@ def _finalize_acot_turn(prepared, answer, answer_started, *, defer_freshness=Fal
         structured = prepared["structured_summary"] or {}
         if prepared.get("shown_comparison") and structured.get("projects"):
             result = {**result, "_compared_projects": structured["projects"]}
+        if structured.get("brokers") and not result.get("_displayed_agents"):
+            # The agent cards the buyer saw, so "their BRN" / "the second agent" resolve next turn.
+            result = {**result, "_displayed_agents": [
+                {key: row.get(key) for key in ("name", "brn", "agency_name", "card_rank", "card_expiry_date")
+                 if row.get(key) not in (None, "")}
+                for row in structured["brokers"] if isinstance(row, dict) and (row.get("name") or row.get("brn"))]}
         if state.get("action") in {"sales_list", "sales_count", "sales_stat"} and (
                 structured.get("transactions") or prepared.get("action_status") == "verified"
                 and (prepared.get("semantic_execution") or {}).get("action") in {"sales_list", "sales_count", "sales_stat"}):

@@ -708,6 +708,10 @@ _PHASE_NUMBER_WORDS = {
 _SPOKEN_PHASE = re.compile(r"\bphase[ -]+(" + "|".join(_PHASE_NUMBER_WORDS) + r")$", re.I)
 
 
+_ROMAN = {1: "I", 2: "II", 3: "III", 4: "IV", 5: "V", 6: "VI", 7: "VII", 8: "VIII", 9: "IX", 10: "X"}
+_ROMAN_VALUES = {v.lower(): k for k, v in _ROMAN.items()}
+
+
 def exact_catalog_area(text: str) -> tuple[str, str] | None:
     """Resolve a complete area name against PropAI's area and master-project labels."""
     name = " ".join(text.split()).strip(" .?!")
@@ -727,6 +731,13 @@ def exact_catalog_area(text: str) -> tuple[str, str] | None:
         keys.append(numbered)
         if not numbered.startswith("DUBAI"):
             keys.append(f"DUBAI{numbered}")
+    if numeral := re.search(r"\s(\d{1,2}|i{1,3}|iv|vi{0,3}|ix|x)\s*$", canonical, re.I):
+        # "Sobha Hartland 2" and "Sobha Hartland II" name the same place; the registry may use either form.
+        token = numeral[1].lower()
+        other = _ROMAN.get(int(token)) if token.isdigit() else str(_ROMAN_VALUES.get(token) or "")
+        if other:
+            swapped = _compact_place(canonical[:numeral.start()] + " " + other).upper()
+            keys.extend(k for k in (swapped, f"DUBAI{swapped}") if k not in keys and not (k == f"DUBAI{swapped}" and swapped.startswith("DUBAI")))
     try:
         rows = fetch(
             "select label, level from public.propai_places "
@@ -741,7 +752,8 @@ def exact_catalog_area(text: str) -> tuple[str, str] | None:
         level = rows[0]["level"]
         if stored_label and level == stored_label[1] and label.casefold() == stored_label[0].casefold():
             return canonical, level
-        return aliases.get(label.lower(), label.title()), rows[0]["level"]
+        titled = re.sub(r"\s(i{1,3}|iv|vi{0,3}|ix)$", lambda m: " " + m[1].upper(), label.title(), flags=re.I)
+        return aliases.get(label.lower(), titled), rows[0]["level"]
     return None
 
 
