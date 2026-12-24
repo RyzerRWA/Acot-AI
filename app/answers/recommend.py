@@ -386,11 +386,6 @@ def attach_market_activity(projects: list[dict]) -> None:
             project["rent_count"] = int(project["rent_contracts"])
 
 
-def attach_sale_counts(projects: list[dict]) -> None:
-    """Back-compat wrapper."""
-    attach_market_activity(projects)
-
-
 def _rank_key(values: list[float | None], lower_is_better: bool) -> list[float | None]:
     known = [value for value in values if value is not None]
     if len(known) < 2 or len(set(known)) < 2:
@@ -544,16 +539,13 @@ def fetch_recommend_projects(
         "coalesce(project_name_prop_ai, '') <> ''",
         lock,
     ]
+    from app.retrieval.propai_catalog import VILLA_SALE_SQL, townhouse_sale_sql
+
     kind = (property_type or "").strip().lower()
     if kind == "villa":
-        where.append("property_type_en = 'Villa'")
+        where.append(VILLA_SALE_SQL)
     elif kind == "townhouse":
-        where.append(
-            "("
-            "property_type_en ilike 'townhouse%%'"
-            " or lower(coalesce(property_sub_type_en, '')) like '%%townhouse%%'"
-            ")"
-        )
+        where.append(townhouse_sale_sql("propai_sales"))
     elif kind == "apartment":
         where.append(
             "("
@@ -622,16 +614,10 @@ def fetch_villa_projects_under_budget(
     """Villa / townhouse projects from recorded sales (not catalog-only towers)."""
     from app.database.postgres import fetch
 
+    from app.retrieval.propai_catalog import VILLA_SALE_SQL, townhouse_sale_sql
+
     kind = (property_type or "villa").strip().lower()
-    if kind == "townhouse":
-        type_sql = (
-            "("
-            "property_type_en ilike 'townhouse%%'"
-            " or lower(coalesce(property_sub_type_en, '')) like '%%townhouse%%'"
-            ")"
-        )
-    else:
-        type_sql = "property_type_en = 'Villa'"
+    type_sql = townhouse_sale_sql("propai_sales") if kind == "townhouse" else VILLA_SALE_SQL
     bed_sql = ""
     params: list[Any] = []
     if bedrooms is not None:
@@ -2179,11 +2165,13 @@ def fetch_family_areas(limit: int | None = 5, focus: dict | None = None) -> list
     """Communities with ready villa / 3-bed sales, not land or tower volume."""
     from app.database.postgres import fetch
 
+    from app.retrieval.propai_catalog import master_group_sql
+
     try:
         rows = fetch(
             f"""
             with s as (
-              select coalesce(nullif(btrim(master_project_prop_ai), ''), area_name_prop_ai) as area,
+              select {master_group_sql()} as area,
                      bedrooms,
                      property_type_en,
                      development_status,

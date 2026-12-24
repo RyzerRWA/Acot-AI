@@ -192,420 +192,25 @@ def initialize_acot():
 # PRINT STRUCTURED POSTGRES DATA
 # =========================================================
 
-def print_structured_data(structured_data):
-
-    print("\n================================")
-    print("POSTGRES DATA")
-    print("================================")
-
-
-    if not structured_data:
-
-        print("No structured PostgreSQL data.")
-
-        return
-
-
-    communities = structured_data.get(
-        "community",
-        []
-    )
-
-    projects = structured_data.get(
-        "projects",
-        []
-    )
-
-    sub_communities = structured_data.get(
-        "sub_communities",
-        []
-    )
-
-
-    print(
-        f"\nCommunities found: "
-        f"{len(communities)}"
-    )
-
-    print(
-        f"Projects found: "
-        f"{len(projects)}"
-    )
-
-    print(
-        f"Sub-communities found: "
-        f"{len(sub_communities)}"
-    )
-
-
-    # -----------------------------------------------------
-    # COMMUNITIES
-    # -----------------------------------------------------
-
-    if communities:
-
-        print("\nCOMMUNITIES")
-
-        for index, record in enumerate(
-            communities,
-            start=1
-        ):
-
-            print("\n--------------------------------")
-            print(f"Community {index}")
-            print("--------------------------------")
-
-            print(
-                f"ID: "
-                f"{record.get('id')}"
-            )
-
-            print(
-                f"Name: "
-                f"{record.get('name')}"
-            )
-
-            print(
-                f"City: "
-                f"{record.get('city')}"
-            )
-
-            print(
-                f"Projects: "
-                f"{record.get('projects_count')}"
-            )
-
-            print(
-                f"Pool Projects: "
-                f"{record.get('pool_projects_count')}"
-            )
-
-            print(
-                f"Source: "
-                f"{record.get('source')}"
-            )
-
-
-    # -----------------------------------------------------
-    # PROJECTS
-    # -----------------------------------------------------
-
-    if projects:
-
-        print("\nPROJECTS")
-
-        for index, record in enumerate(
-            projects,
-            start=1
-        ):
-
-            print("\n--------------------------------")
-            print(f"Project {index}")
-            print("--------------------------------")
-
-            print(
-                f"ID: "
-                f"{record.get('id')}"
-            )
-
-            print(
-                f"Name: "
-                f"{record.get('name')}"
-            )
-
-            print(
-                f"Developer: "
-                f"{record.get('developer_name')}"
-            )
-
-            print(
-                f"City: "
-                f"{record.get('city')}"
-            )
-
-            print(
-                f"Community: "
-                f"{record.get('community')}"
-            )
-
-            print(
-                f"Sub-community: "
-                f"{record.get('sub_community')}"
-            )
-
-            print(
-                f"Price: "
-                f"{record.get('price')}"
-            )
-
-            print(
-                f"Bedrooms: "
-                f"{record.get('bedroom_min')} - "
-                f"{record.get('bedroom_max')}"
-            )
-
-            print(
-                f"Property Types: "
-                f"{record.get('property_types')}"
-            )
-
-            print(
-                f"Handover: "
-                f"{record.get('handover_time')}"
-            )
-
-            print(
-                f"Brochure URL: "
-                f"{record.get('brochure_url')}"
-            )
-
-            print(
-                f"Property Finder URL: "
-                f"{record.get('property_finder_url')}"
-            )
-
-            print(
-                f"Source: "
-                f"{record.get('source')}"
-            )
-
-            print(
-                f"Fetched At: "
-                f"{record.get('fetched_at')}"
-            )
-
-            print(
-                f"Updated At: "
-                f"{record.get('updated_at')}"
-            )
-
-
-    # -----------------------------------------------------
-    # SUB-COMMUNITIES
-    # -----------------------------------------------------
-
-    if sub_communities:
-
-        print("\nSUB-COMMUNITIES")
-
-        for index, record in enumerate(
-            sub_communities,
-            start=1
-        ):
-
-            print("\n--------------------------------")
-            print(f"Sub-community {index}")
-            print("--------------------------------")
-
-            print(
-                f"ID: "
-                f"{record.get('id')}"
-            )
-
-            print(
-                f"Name: "
-                f"{record.get('name')}"
-            )
-
-            print(
-                f"Community: "
-                f"{record.get('community')}"
-            )
-
-            print(
-                f"City: "
-                f"{record.get('city')}"
-            )
-
-            print(
-                f"Source: "
-                f"{record.get('source')}"
-            )
-
 
 # =========================================================
 # PRINT PGVECTOR DATA
 # =========================================================
-
-def print_pgvector_data(documents):
-
-    print("\n================================")
-    print("POSTGRES PGVECTOR DATA")
-    print("================================")
-
-
-    if not documents:
-
-        print("No PostgreSQL pgvector document results.")
-
-        return
-
-
-    print(
-        f"Documents found: "
-        f"{len(documents)}"
-    )
-
-
-    for index, document in enumerate(
-        documents,
-        start=1
-    ):
-
-        print("\n--------------------------------")
-        print(f"Document Chunk {index}")
-        print("--------------------------------")
-
-        print(
-            f"Database Row ID: "
-            f"{document.get('id')}"
-        )
-
-        print(
-            f"Document ID: "
-            f"{document.get('document_id')}"
-        )
-
-        print(
-            f"Document Title: "
-            f"{document.get('document_title')}"
-        )
-
-        print(
-            f"Document Type: "
-            f"{document.get('document_type')}"
-        )
-
-        print(
-            f"Publisher: "
-            f"{document.get('publisher')}"
-        )
-
-        print(
-            f"Chunk ID: "
-            f"{document.get('chunk_id')}"
-        )
-
-        print(
-            f"Similarity: "
-            f"{document.get('similarity')}"
-        )
-
-        print(
-            f"Source URL: "
-            f"{document.get('document_url')}"
-        )
-
-        print("\nCONTENT:")
-
-        print(
-            document.get(
-                "content",
-                ""
-            )
-        )
 
 
 # =========================================================
 # PRINT EXACT LLM CONTEXT
 # =========================================================
 
-def print_llm_context(context):
-
-    print("\n================================")
-    print("EXACT CONTEXT SENT TO LLM")
-    print("================================")
-
-    if not context:
-
-        print(
-            "No context was sent to the LLM."
-        )
-
-        return
-
-
-    print(context)
-
 
 # =========================================================
 # PRINT QUERY PLAN
 # =========================================================
 
-def print_query_plan(plan):
-
-    print("\n================================")
-    print("QUERY PLAN")
-    print("================================")
-
-
-    if not plan:
-
-        print("No query plan.")
-
-        return
-
-
-    if hasattr(
-        plan,
-        "to_dict"
-    ):
-
-        plan_data = plan.to_dict()
-
-    elif isinstance(
-        plan,
-        dict
-    ):
-
-        plan_data = plan
-
-    else:
-
-        plan_data = str(plan)
-
-
-    print(plan_data)
-
 
 # =========================================================
 # PRINT ENTITY RESOLUTION
 # =========================================================
-
-def print_entity_resolution(entity):
-
-    print("\n================================")
-    print("ENTITY RESOLUTION")
-    print("================================")
-
-
-    if not entity:
-
-        print("No entity resolved.")
-
-        return
-
-
-    if hasattr(
-        entity,
-        "to_dict"
-    ):
-
-        entity_data = entity.to_dict()
-
-    elif isinstance(
-        entity,
-        dict
-    ):
-
-        entity_data = entity
-
-    else:
-
-        entity_data = str(entity)
-
-
-    print(entity_data)
 
 
 # =========================================================
@@ -1918,6 +1523,16 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
     else:
         state = getattr(conversation_memory, "dialogue_state", None) or {}
     place = state.get("place")
+    if place and not state.get("catalog_areas") and os.getenv("ACOT_VECTOR_NAMES", "1").strip().lower() not in {"0", "false", "no"}:
+        try:  # "Arabian Ranch 3" saved from the question becomes its stored label (pgvector, checked by spelling)
+            from app.retrieval.name_resolver import resolve
+
+            if fixed := resolve(place):
+                place = fixed["name"]
+                if hasattr(conversation_memory, "dialogue_state") and isinstance(conversation_memory.dialogue_state, dict):
+                    conversation_memory.dialogue_state["place"] = place
+        except Exception:
+            logging.getLogger("acot.validation").warning("search place correction failed", exc_info=True)
     beds = state.get("beds")
     budget = state.get("budget_aed")
     payload: dict = {}
@@ -2183,6 +1798,10 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
         constraint_note = (constraint_note or "") + " Metro distances are straight-line estimates, not walking routes.\n" + "\n".join(
             f"- {p['name']}: {p['metro_station']['km']:.1f} km to {p['metro_station']['station']}"
             for p in rows if p.get("metro_station"))
+    if rows and any(str(t).strip().lower().rstrip("s") == "townhouse" for t in payload.get("property_types") or ()):
+        constraint_note = (constraint_note or "") + (
+            " Dubai Land Department registers townhouse sales as villas, so these are projects whose official"
+            " description calls them townhouses; the prices are their recorded villa sales.")
     if constraint_note or _CONSTRAINT_ASK.search(question or ""):
         summary["constraint_note"] = (constraint_note or "").strip() or (
             "**Filters for this search:** " + (", ".join(summary["applied_filters"]) or "none") + "."
@@ -2500,6 +2119,79 @@ def _show_prior_sales_turn(question, conversation_memory):
         )
     )
     return _execute_sales_from_state(question, conversation_memory, more=more)
+
+
+_ENGINE_ACTIONS = frozenset({"sales_count", "sales_stat", "sales_list", "rent_stat"})
+
+
+async def _engine_answer(dld_query, asked, client, memory):
+    """dld_query.answer with the shared search state (passed only to an engine that accepts it)."""
+    import inspect
+
+    from app.answers.turn_resolve import market_today
+    from app.memory.search_state import current as current_search
+
+    extra = {}
+    if memory is not None and "search" in inspect.signature(dld_query.answer).parameters:
+        extra["search"] = current_search(memory)
+    return await dld_query.answer(asked, client.generate_structured, client.generate, market_today(), **extra)
+
+
+async def _query_engine_turn(question, memory, decision):
+    """Records questions (counts, medians, lists, rents) through the one query engine (app/retrieval/dld_query.py):
+    the planner's standalone question plus the shared search state become one safe SQL query. None = the older
+    handler answers instead."""
+    from app.answers.turn_resolve import market_today
+    from app.memory.search_state import current as current_search
+    from app.retrieval import dld_query
+
+    client = getattr(memory, "llm_client", None)
+    if client is None or not hasattr(client, "generate_structured"):
+        return None
+    asked = decision.get("standalone_question") or question
+    from app.memory.search_state import remember_engine_search
+    from app.retrieval.evidence_capture import _capture
+
+    receipts = _capture.get()
+    seen = len(receipts) if receipts is not None else 0
+    try:
+        async with asyncio.timeout(45):
+            text = await _engine_answer(dld_query, asked, client, memory)
+    except Exception:
+        logging.getLogger("acot.validation").warning("query engine turn failed", exc_info=True)
+        return None
+    if not text:
+        return None
+    # What the engine searched becomes the shared search state, so the next follow-up starts from it.
+    spec = next((row["data"].get("spec") for row in reversed((receipts or [])[seen:])
+                 if row.get("source") == "dld_query" and isinstance(row.get("data"), dict)), None)
+    if spec:
+        remember_engine_search(memory, spec)
+    turn = _fast_answer(question, text)
+    turn["advice_kind"] = "dld_query"
+    turn["action_status"] = "verified"
+    return turn
+
+
+def _keep_search_scope(turn, memory, project_name):
+    """A detail answer about one of the shown projects keeps the user's search: its figures for that search
+    (e.g. 2-bedroom) lead, and the project-wide figures that follow are labelled as all unit sizes."""
+    from app.memory.search_state import scoped_figures, scoped_lead
+
+    if not turn or not turn.get("fast_answer") or not project_name:
+        return turn
+    figures = scoped_figures(memory, project_name)
+    if not figures:
+        return turn
+    record_evidence("search_scope_card", figures)
+    turn["fast_answer"] = scoped_lead(figures) + turn["fast_answer"]
+    return turn
+
+
+def _llm_client_from(conversation_memory, components=None):
+    """The LLM client behind _llm_generate_from, or None."""
+    generate = _llm_generate_from(conversation_memory, components)
+    return getattr(generate, "__self__", None)
 
 
 def _llm_generate_from(conversation_memory, components=None):
@@ -4670,27 +4362,6 @@ def _project_is_full(project) -> bool:
     return bool(has_price and has_beds and has_size and has_handover and (has_photo or has_sales))
 
 
-def _shown_projects_for_place(conversation_memory, place=None):
-    items = getattr(conversation_memory, "active_candidates", None) or []
-    projects = [
-        item
-        for item in items
-        if isinstance(item, dict)
-        and str(item.get("entity_type") or "project").lower() == "project"
-        and item.get("name")
-    ]
-    if not place:
-        return projects
-    needle = str(place).strip().lower()
-    matched = [
-        project
-        for project in projects
-        if needle in str(project.get("community") or "").lower()
-        or needle in str(project.get("name") or "").lower()
-    ]
-    return matched or projects
-
-
 def _broker_band(conversation_memory, place=None) -> str:
     """A broker recommendation always uses the Five Star band (every record carries a BRN), whatever is on screen."""
     return "top"
@@ -4712,7 +4383,7 @@ def _broker_reply(question, answer, brokers=None):
             "structured_data": {"community": [], "projects": [], "sub_communities": []},
             "documents": [],
             "_displayed_agents": [
-                {key: row.get(key) for key in ("name", "brn", "agency_name", "card_rank", "card_expiry_date")
+                {key: row.get(key) for key in ("name", "brn", "card_rank", "card_expiry_date")
                  if row.get(key) not in (None, "")}
                 for row in (brokers or []) if isinstance(row, dict) and (row.get("name") or row.get("brn"))
             ],
@@ -4765,8 +4436,6 @@ def _shown_agents_followup(question, conversation_memory):
     lines = ["Here are the details for the agent" + ("s" if len(picked) > 1 else "") + " shown above, from DLD licence records:", ""]
     for row in picked:
         bits = [f"BRN **{row['brn']}**" if row.get("brn") else "BRN not on record"]
-        if row.get("agency_name"):
-            bits.append(f"agency {row['agency_name']}")
         if row.get("card_rank"):
             bits.append(f"card rank {row['card_rank']}")
         if expiry := _broker_expiry(row.get("card_expiry_date")):
@@ -4795,8 +4464,6 @@ def _format_brokers(rows, label=None) -> str:
     for index, row in enumerate(rows, start=1):
         name = row.get("name") or row.get("name_en") or "Agent"
         bits = []
-        if row.get("agency_name"):
-            bits.append(f"agency {row['agency_name']}")
         if row.get("card_rank"):
             bits.append(f"card rank {row['card_rank']}")
         if row.get("brn"):
@@ -7723,7 +7390,10 @@ _SALE_RECORD_EVIDENCE_ASK = re.compile(r"\b(?:substantiat\w*|transaction (?:id|n
 
 
 def _area_clause(label):
-    return ("(upper(area_name_prop_ai) = upper(%s) or upper(master_project_prop_ai) = upper(%s))", [label, label])
+    from app.retrieval.propai_catalog import master_siblings
+
+    return ("(upper(area_name_prop_ai) = upper(%s) or upper(master_project_prop_ai) = any(%s::text[]))",
+            [label, [str(label).upper(), *master_siblings(label)]])
 
 
 def _latest_sale_turn(question):
@@ -8258,7 +7928,11 @@ def _unit_market_rows(scopes, beds, low, high, months, start=None, end=None):
     """Read both communities through one scoped sales and lease query."""
     from app.database.postgres import CLEAN_SALE, fetch
 
-    keys, levels = zip(*[(label.upper(), level) for label, level in scopes])
+    from app.retrieval.propai_catalog import master_siblings
+
+    # A master's other stored labels join in, separated by "|" (DUBAI HILLS ESTATE|DUBAI HILLS).
+    keys, levels = zip(*[("|".join([label.upper(), *master_siblings(label)]) if level == "master" else label.upper(), level)
+                         for label, level in scopes])
     return fetch(
         f"""
         with scope as (
@@ -8270,7 +7944,7 @@ def _unit_market_rows(scopes, beds, low, high, months, start=None, end=None):
         ), sales as materialized (
             select a.position, s.location_key_project, (s.last_sale_date < s.instance_date) as repeat_sale
             from propai_sales s
-            join scope a on ((a.level = 'master' and upper(s.master_project_prop_ai) = a.label)
+            join scope a on ((a.level = 'master' and upper(s.master_project_prop_ai) = any(string_to_array(a.label, '|')))
                              or (a.level = 'area' and upper(s.area_name_prop_ai) = a.label))
             cross join inputs i
             where {CLEAN_SALE} and s.bedrooms = i.beds and s.development_status = 'Existing'
@@ -8284,7 +7958,7 @@ def _unit_market_rows(scopes, beds, low, high, months, start=None, end=None):
         ), lease_records as (
             select distinct on (a.position, r.pai_contract_id) a.position, r.annual_amount
             from propai_rents r
-            join scope a on ((a.level = 'master' and upper(r.master_project_prop_ai) = a.label)
+            join scope a on ((a.level = 'master' and upper(r.master_project_prop_ai) = any(string_to_array(a.label, '|')))
                              or (a.level = 'area' and upper(r.area_name_prop_ai) = a.label))
             cross join inputs i
             where r.deleted_at is null and r.bedrooms = i.beds and r.property_type = 'Apartment'
@@ -11148,6 +10822,23 @@ def _fresh_purchase_location(decision, previous, question):
 
 
 async def _execute_plan_action(question, components, decision, *, input_question=None):
+    """Run the planner's action. A place or project name with no exact match is first matched to its stored label
+    (exact SQL, then pgvector checked by spelling: app/retrieval/name_resolver.py), and the answer says so."""
+    from app.retrieval.name_resolver import correct_plan, correction_note
+
+    if isinstance(decision, dict) and os.getenv("ACOT_VECTOR_NAMES", "1").strip().lower() not in {"0", "false", "no"}:
+        try:
+            decision = await asyncio.to_thread(correct_plan, decision)
+        except Exception:
+            logging.getLogger("acot.validation").warning("name resolver failed", exc_info=True)
+    result = await _execute_plan_action_inner(question, components, decision, input_question=input_question)
+    note = correction_note(decision, input_question or question) if isinstance(decision, dict) else ""
+    if note and isinstance(result, dict) and isinstance(result.get("fast_answer"), str) and result["fast_answer"]:
+        result["fast_answer"] = note + result["fast_answer"]
+    return result
+
+
+async def _execute_plan_action_inner(question, components, decision, *, input_question=None):
     """Run a validated action directly when its existing executor accepts the scope."""
     from app.answers.intent_route import _property_type_from_text
     from app.answers.turn_resolve import contextual_market_resolution, state_updates_from_resolution
@@ -11710,6 +11401,25 @@ async def _execute_plan_action(question, components, decision, *, input_question
             turn["advice_kind"] = "recall"
             return turn
 
+    if (action in _ENGINE_ACTIONS and decision.get("subject") != "shown_projects" and not decision.get("result_positions")
+            and os.getenv("ACOT_QUERY_ENGINE_FIRST", "1").strip().lower() not in {"0", "false", "no"}):
+        engine_turn = await _query_engine_turn(question, memory, decision)
+        if engine_turn is not None:
+            return engine_turn
+
+    # The planner decided this asks about the projects on screen: answer it from those cards, in any wording or
+    # language, before any phrase-matching handler. Code checks every figure and name; if the cards cannot answer
+    # it, the existing paths below still run.
+    if (decision.get("subject") == "shown_projects" and action not in {"page_next", "search", "recommend", "project_detail"}
+            and not decision.get("result_page")):
+        from app.answers.shown_results import answer as answer_from_shown
+
+        if (shown := await answer_from_shown(_llm_client_from(memory, components), input_question or question, memory)):
+            turn = _fast_answer(question, shown)
+            turn["advice_kind"] = "shown_results"
+            turn["action_status"] = "verified"
+            return turn
+
     # The planner already resolved what a follow-up points at ("the second one", "there"). A detail the saved
     # cards cannot answer goes to the normal answer path for that target instead of asking the user again.
     resolved_other_detail = (action == "attribute" and decision.get("attribute") not in _SHOWN_CARD_ATTRIBUTES
@@ -11832,7 +11542,7 @@ async def _execute_plan_action(question, components, decision, *, input_question
                     and (action in {"project_detail", "search"} or is_project_content_question(question))):
                 turn = await _named_project_turn(question, memory, components, decision=decision)
                 if turn is not None:
-                    return turn
+                    return _keep_search_scope(turn, memory, project)
                 if action == "project_detail":
                     from app.answers.project_facts import project_choice
                     from app.retrieval.propai_catalog import exact_project_candidates
@@ -11843,7 +11553,9 @@ async def _execute_plan_action(question, components, decision, *, input_question
                         return catalog_turn or _fast_answer(question, f"I couldn’t verify a project record for **{project}**.")
                     chosen, clarification, _ = await asyncio.to_thread(project_choice, question, candidates)
                     if chosen:
-                        return await asyncio.to_thread(_project_detail_turn, question, memory, chosen["name"], chosen.get("catalog_key"))
+                        return _keep_search_scope(
+                            await asyncio.to_thread(_project_detail_turn, question, memory, chosen["name"], chosen.get("catalog_key")),
+                            memory, chosen["name"])
                     return _fast_answer(question, clarification or f"Which community should I use to identify **{project}**?")
     if action == "calculate":
         from app.answers.finance_calc import (VerifiedCalculation, VerifiedYieldCheck, verified_finance_answer,
@@ -14976,7 +14688,7 @@ def _finalize_acot_turn(prepared, answer, answer_started, *, defer_freshness=Fal
         if structured.get("brokers") and not result.get("_displayed_agents"):
             # The agent cards the buyer saw, so "their BRN" / "the second agent" resolve next turn.
             result = {**result, "_displayed_agents": [
-                {key: row.get(key) for key in ("name", "brn", "agency_name", "card_rank", "card_expiry_date")
+                {key: row.get(key) for key in ("name", "brn", "card_rank", "card_expiry_date")
                  if row.get(key) not in (None, "")}
                 for row in structured["brokers"] if isinstance(row, dict) and (row.get("name") or row.get("brn"))]}
         if state.get("action") in {"sales_list", "sales_count", "sales_stat"} and (
@@ -15661,7 +15373,7 @@ async def _dld_query_rescue(question, memory, working, language, status, answer,
     try:
         async with asyncio.timeout(60):  # Per-call ceiling also covers direct reports.
             with capture_evidence() as receipts:
-                text = await dld_query.answer(asked, client.generate_structured, client.generate, market_today())
+                text = await _engine_answer(dld_query, asked, client, memory)
             if understood.get("requested_action") == "search":
                 # An individual transaction list cannot fulfil a property browse.
                 spec = next((r["data"].get("spec") or {} for r in reversed(receipts)
@@ -15937,6 +15649,9 @@ async def _grade_and_correct_once(question, components, original_context, prepar
     from app.answers import response_validation as validation
     from app.answers.turn_resolve import resolve_contextual_turn
 
+    if prepared.get("advice_kind") == "shown_results":
+        prepared.setdefault("timing_ms", {})["judge_review"] = 0
+        return prepared, answer, working, {"verdict": "PASS", "resolution": "shown_results"}
     if validation.is_verified_area_browse(question, prepared, answer, language):
         prepared.setdefault("timing_ms", {})["judge_review"] = 0
         return prepared, answer, working, {"verdict": "PASS", "resolution": "verified_catalog_page"}
@@ -16189,6 +15904,34 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
             status.get("initial"), status.get("stage"), status["verdict"], bool(status.get("repair_attempted")),
             _elapsed_ms(answer_started),
         )
+        before_hooks, shown_reply = answer, None
+        meant = (prepared.get("standalone_question") or "").strip()
+        asked = question if not meant or meant.casefold() == question.strip().casefold() else f"{question}\n(Meaning: {meant})"
+        contract = prepared.get("_turn_contract")
+        about_shown = contract is not None and (getattr(contract, "subject", None) in {"shown_projects", "shown_agents", "shown_listings"}
+                                                or bool(getattr(contract, "positions", None)))
+        if (about_shown and status.get("verdict") != "PASS" and memory is not None
+                and getattr(memory, "turns", None)):
+            # A follow-up about the list on screen that no handler could verify: answer it from the shown rows.
+            from app.answers.shown_results import answer as answer_from_shown
+
+            chain = prepared.get("rag_chain") or components.get("rag_chain")
+            if (shown := await answer_from_shown(getattr(chain, "llm", None), asked, memory)):
+                status = {**status, "resolution": "shown_results"}
+                if answer:  # an accepted "can't verify" reply: the user sees the answer from the shown rows instead
+                    answer = shown
+                else:  # a rejected reply: recorded like any limitation, so the rejected turn's state is never kept
+                    shown_reply = shown
+        if answer:
+            # The judge accepted these facts; the LLM only rewords them for this question (ACOT_LLM_WRITER).
+            from app.answers.answer_writer import finish as write_answer
+
+            answer = await write_answer(components, prepared, status, asked, answer, language)
+        if answer and answer != before_hooks:
+            # Memory keeps what the user actually saw, so the next turn's conversation is the real one.
+            for turn in reversed((getattr(working.get("conversation_memory"), "turns", None) or [])[-1:]):
+                if turn.get("answer") == before_hooks or not turn.get("answer"):
+                    turn["answer"] = answer
         if answer:
             if memory is not None:
                 vars(memory).update(vars(working["conversation_memory"]))
@@ -16205,7 +15948,7 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
         else:
             from app.answers.response_validation import limitation
 
-            answer = limitation(prepared, status.get("stage"), language)
+            answer = shown_reply or limitation(prepared, status.get("stage"), language)
             timings = prepared.get("timing_ms") or {}
             # A rejected edit must neither overwrite nor erase the last accepted scenario.
             plan = prepared.get("response_judge_router") or {}
@@ -16233,7 +15976,7 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
                     and prior.get("strategy_inputs") and plan.get("calculation") == prior.get("kind")):
                 prepared["_keep_strategy"] = True
             prepared["timing_ms"] = timings
-            prepared["advice_kind"] = "validation_limitation"
+            prepared["advice_kind"] = "shown_results" if shown_reply else "validation_limitation"
         prepared.update(question=question, conversation_memory=memory, fast_answer=answer, use_fast=True)
         prepared["response_judge_status"] = status
         return prepared, _finalize_acot_turn(prepared, answer, answer_started, defer_freshness=streaming)

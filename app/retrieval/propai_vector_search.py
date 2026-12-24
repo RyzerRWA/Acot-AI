@@ -4,8 +4,16 @@ Uses the same MiniLM model that filled the columns. Sales and rents are not sear
 """
 from __future__ import annotations
 
+from functools import lru_cache
+
 from app.database.postgres import fetch
 from app.rag.embeddings.embedding_model import EmbeddingModel
+
+
+@lru_cache(maxsize=1)
+def _model() -> EmbeddingModel:
+    """One loaded embedding model per process (loading it takes several seconds)."""
+    return EmbeddingModel()
 
 _SQL = {
     "places": """
@@ -63,7 +71,7 @@ def search_places(query: str, limit: int = 5) -> list[dict]:
     text = (query or "").strip()
     if not text:
         return []
-    embedded = EmbeddingModel().embed_query(text)
+    embedded = _model().embed_query(text)
     vector = _vector(embedded)
     rows = fetch(
         """
@@ -87,7 +95,7 @@ def search_propai(query: str, table: str = "places", limit: int = 5) -> list[dic
     text = (query or "").strip()
     if not text or table not in _SQL:
         return []
-    embedded = EmbeddingModel().embed_query(text)
+    embedded = _model().embed_query(text)
     vector = _vector(embedded)
     rows = fetch(_SQL[table], (vector, vector, max(1, min(int(limit), 20))))
     for row in rows:

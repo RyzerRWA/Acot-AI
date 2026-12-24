@@ -342,89 +342,6 @@ def _handover(value):
     return parsed
 
 
-def _projects_for(place: dict, limit: int = 8) -> list[dict]:
-    # A master place must not use its parent area, or Marina rows appear under JBR.
-    level = str(place.get("level") or "").lower()
-    if level == "master":
-        names = [place.get("label"), place.get("master")]
-    elif level == "area":
-        names = [place.get("label"), place.get("area")]
-    else:
-        names = [place.get("label"), place.get("master"), place.get("area")]
-    names = [name for name in names if name]
-    if not names:
-        return []
-    keys = list(dict.fromkeys(n.upper() for n in names))
-    norms = list(dict.fromkeys(re.sub(r"[^A-Z0-9]+", "", key) for key in keys if re.sub(r"[^A-Z0-9]+", "", key)))
-    if level == "area":
-        clause = (
-            "upper(payload->>'area_name_prop-ai') = any(%s) "
-            "or upper(payload->>'area_name_label') = any(%s)"
-        )
-        clause_args = (keys, keys)
-    else:
-        # JBR is stored as both "JUMEIRAH BEACH RESIDENCE - JBR" and "Jumeirah Beach Residence (JBR)".
-        clause = (
-            "upper(payload->>'master_project_en') = any(%s) "
-            "or upper(payload->>'master_project_prop-ai') = any(%s) "
-            "or upper(payload->>'development_name_prop-ai') = any(%s) "
-            "or regexp_replace(upper(coalesce(payload->>'master_project_en', '')), '[^A-Z0-9]+', '', 'g') = any(%s) "
-            "or regexp_replace(upper(coalesce(payload->>'master_project_prop-ai', '')), '[^A-Z0-9]+', '', 'g') = any(%s)"
-        )
-        clause_args = (keys, keys, keys, norms, norms)
-    rows = fetch(
-        f"""
-        select row_key, name, developer_name, master, area_label, status, handover, description, image_urls
-        from (
-            select distinct on (upper(payload->>'project_name_en'))
-                   row_key,
-                   payload->>'project_name_en' as name,
-                   payload->>'developer_name' as developer_name,
-                   payload->>'master_project_en' as master,
-                   payload->>'area_name_label' as area_label,
-                   payload->>'offplan_status' as status,
-                   payload->>'project_end_date' as handover,
-                   left(payload->>'project_description_en', 400) as description,
-                   payload->'image_urls' as image_urls
-            from propai_raw
-            where dataset = 'projects'
-              and coalesce(payload->>'project_name_en', '') <> ''
-              and ({clause})
-            order by upper(payload->>'project_name_en'),
-                     (payload->>'developer_name') is not null desc,
-                     payload->>'project_name_en'
-        ) unique_projects
-        order by handover desc nulls last, name
-        limit %s
-        """,
-        (*clause_args, limit),
-    )
-    projects = []
-    for row in rows:
-        projects.append({
-            "id": row.get("row_key"),
-            "name": row.get("name"),
-            "developer_name": row.get("developer_name"),
-            "community": place.get("label") or row.get("area_label"),
-            "sub_community": row.get("master"),
-            "city": "Dubai",
-            "price": None,
-            "price_kind": None,
-            "bedroom_min": None,
-            "bedroom_max": None,
-            "status": row.get("status"),
-            "project_status": row.get("status"),
-            "handover_time": _handover(row.get("handover")),
-            "description": row.get("description"),
-            "photos": _photos(row.get("image_urls")),
-            "source": "propai",
-        })
-    _add_sale_facts(projects)
-    _attach_photos(projects)
-    _attach_brochures(projects)
-    return projects
-
-
 _SALE_FACTS: dict[str, dict] = {}
 # Bi-daily DB loads: do not keep sale medians/last_sale forever in-process.
 _SALE_FACTS_LOADED_AT: float | None = None
@@ -609,6 +526,55 @@ _AREA_ALIASES = {
 # This historic registration label covers a sales cohort. It must not widen the current project catalog.
 _REGISTERED_SALE_MASTERS = {"dubai production city": "INTERNATIONAL MEDIA PRODUCTION ZONE"}
 
+# DLD files one community under two master labels that differ only by a generic last word, in the same
+# area ("DUBAI HILLS" and "DUBAI HILLS ESTATE": Maple and Sidra sit under the first). Both are the place.
+_GENERIC_MASTER_WORDS = frozenset({"estate", "estates", "district", "community"})
+_MASTER_SIBLINGS: dict[str, list[str]] | None = None
+
+
+def master_siblings(name) -> list[str]:
+    """The other stored labels of the same master community (same area, only a generic last word apart)."""
+    global _MASTER_SIBLINGS
+    if _MASTER_SIBLINGS is None:
+        try:
+            rows = fetch("select distinct upper(btrim(area)) as area, upper(btrim(label)) as label "
+                         "from propai_places where level = 'master'")
+        except Exception:
+            return []  # no database: no widening
+        groups: dict[tuple[str, str], set[str]] = {}
+        for row in rows or ():
+            area, label = (row.get("area") if isinstance(row, dict) else None), (row.get("label") if isinstance(row, dict) else None)
+            if not area or not label:
+                continue
+            words = label.split()
+            core = " ".join(words[:-1]) if len(words) > 1 and words[-1].casefold() in _GENERIC_MASTER_WORDS else label
+            groups.setdefault((area, core), set()).add(label)
+        _MASTER_SIBLINGS = {label.casefold(): sorted(labels - {label})
+                            for labels in groups.values() if len(labels) > 1 for label in labels}
+    return list(_MASTER_SIBLINGS.get(str(name or "").strip().casefold(), ()))
+
+
+_PLACE_EXPR = "coalesce(nullif(btrim(master_project_prop_ai), ''), area_name_prop_ai)"
+
+
+def master_group_sql(expr: str = _PLACE_EXPR) -> str:
+    """A grouping key that counts one community once: sibling master labels map to the longest one."""
+    master_siblings("")  # loads the map
+    pairs = sorted({(label.upper(), max([label.upper(), *others], key=len))
+                    for label, others in (_MASTER_SIBLINGS or {}).items()})
+    pairs = [(label, canon) for label, canon in pairs if label != canon]
+    if not pairs:
+        return expr
+
+    def quoted(text: str) -> str:
+        return "'" + text.replace("'", "''").replace("%", "%%") + "'"
+
+    whens = " ".join(f"when {quoted(label)} then {quoted(canon)}" for label, canon in pairs)
+    return f"(case upper(btrim({expr})) {whens} else {expr} end)"
+
+
+_NUMBERED_LABELS: dict[str, tuple[str, str] | None] = {}
+
 
 def _expanded(values) -> list[str]:
     names = []
@@ -629,6 +595,23 @@ def _expanded(values) -> list[str]:
             plural = re.sub(r"(?i)\blake towers\b", "Lakes Towers", name)
             if plural not in names:
                 names.append(plural)
+    for name in list(names):
+        # "Arabian Ranches 3" is stored as "ARABIAN RANCHES III": add the stored label of a numbered place.
+        last = name.split()[-1].casefold() if name.split() else ""
+        if (last.isdigit() and int(last) in _ROMAN) or last in _ROMAN_VALUES:
+            key = name.casefold()
+            if key not in _NUMBERED_LABELS:
+                try:
+                    _NUMBERED_LABELS[key] = exact_catalog_area(name)
+                except Exception:
+                    pass  # not cached: try again when the database is back
+            stored = _NUMBERED_LABELS.get(key)
+            if stored and stored[0].casefold() not in {n.casefold() for n in names}:
+                names.append(stored[0])
+    for name in list(names):
+        for sibling in master_siblings(name):
+            if sibling.casefold() not in {n.casefold() for n in names}:
+                names.append(sibling)
     return names
 
 
@@ -922,14 +905,9 @@ def _browse_sale_filters(filters: dict) -> list[str]:
     if filters.get("verify_apartment_type") and kinds & {"apartment", "flat"}:
         clauses.append("property_sub_type_en = 'Flat'")
     if "villa" in kinds:
-        clauses.append("(property_sub_type_en = 'Villa' or "
-                       "(property_type_en = 'Villa' and nullif(btrim(property_sub_type_en), '') is null))")
+        clauses.append(VILLA_SALE_SQL)
     if "townhouse" in kinds:
-        townhouse = "property_sub_type_en ilike '%%townhouse%%'"
-        if filters.get("verify_recommendation_scope"):
-            townhouse = (f"({townhouse} or lower(btrim(property_type)) = 'townhouse'"
-                         f" or (lower(btrim(property_type)) = 'villa' and {_named_townhouse_development('propai_sales')}))")
-        clauses.append(townhouse)
+        clauses.append(townhouse_sale_sql("propai_sales"))
     if not clauses:
         return ["development_status = 'Existing'"] if filters.get("verify_recommendation_scope") and filters.get("ready_only") else []
     scope = ["(" + " or ".join(clauses) + ")"]
@@ -1508,12 +1486,6 @@ def _exact_project_row(place: str | None) -> dict | None:
     return None
 
 
-def _exact_project_label(place: str | None) -> str | None:
-    """Canonical project name when `place` is exactly one Prop-AI project (e.g. AC3)."""
-    row = _exact_project_row(place)
-    return row["name"] if row else None
-
-
 def _short_project_sale_alias(name: str | None) -> str | None:
     """'The Woods at Sobha Sanctuary' → 'The Woods' (sale-table short title)."""
     text = str(name or "").strip()
@@ -1580,8 +1552,8 @@ def _cohort_sales_scope(scope: dict, place, *, catalog_place_level=None) -> tupl
         parts.append("upper(btrim(area_name_prop_ai)) = any(%s::text[])")
         params.append(asked_keys(_expanded([place])))
     elif place and str(place).casefold() != "dubai":
-        parts.append("(upper(area_name_prop_ai) = upper(%s) or upper(master_project_prop_ai) = upper(%s))")
-        params.extend([place, place])
+        parts.append("(upper(area_name_prop_ai) = upper(%s) or upper(master_project_prop_ai) = any(%s::text[]))")
+        params.extend([place, [str(place).upper(), *master_siblings(place)]])
     if scope.get("date_from"):
         parts.append("instance_date >= %s")
         params.append(scope["date_from"])
@@ -1601,12 +1573,25 @@ def _cohort_sales_scope(scope: dict, place, *, catalog_place_level=None) -> tupl
 
 
 def _named_townhouse_development(table: str) -> str:
-    """Link generic Villa records only to catalog projects explicitly designated as townhouses."""
+    """Link generic Villa records only to catalog projects designated as townhouses: by name, or by the
+    official DLD project description ("492 Townhouses (G+1)"). DLD registers townhouse sales as Villa."""
     return f"""exists (
         select 1 from propai_projects townhouse
         where townhouse.location_key = {table}.location_key_project
-          and not townhouse.is_plot and townhouse.name ~* '\\mtownhouses?\\M'
+          and not townhouse.is_plot
+          and (townhouse.name ~* '\\mtownhouses?\\M' or townhouse.description ~* '\\mtownhouses?\\M')
     )"""
+
+
+# One definition of each home type over recorded sales, shared by search, statistics and recommendations.
+VILLA_SALE_SQL = ("(property_sub_type_en = 'Villa' or "
+                  "(property_type_en = 'Villa' and nullif(btrim(property_sub_type_en), '') is null))")
+
+
+def townhouse_sale_sql(table: str = "propai_sales") -> str:
+    """Townhouse sales: explicitly typed, or villa records of a development designated as townhouses."""
+    return (f"(property_sub_type_en ilike '%%townhouse%%' or lower(btrim(property_type)) = 'townhouse'"
+            f" or ({VILLA_SALE_SQL} and {_named_townhouse_development(table)}))")
 
 
 def latest_sales(
@@ -1706,9 +1691,7 @@ def latest_sales(
         parts.append("sale_price < %s" if exclusive_max_price else "sale_price <= %s")
         params.append(max_price)
     if property_type == "townhouse" and (sales_scope or {}).get("townhouse_catalog_scope"):
-        parts.append(f"""(property_sub_type_en ilike '%%townhouse%%'
-            or lower(btrim(property_type)) = 'townhouse'
-            or (lower(btrim(property_type)) = 'villa' and {_named_townhouse_development("propai_sales")}))""")
+        parts.append(townhouse_sale_sql("propai_sales"))
     elif property_type in {"villa", "townhouse"}:
         parts.extend(_browse_sale_filters({"property_types": [property_type]}))
     elif property_type == "apartment":
@@ -2369,7 +2352,7 @@ def area_ranking(metric: str, beds: int | None = None, limit: int = 8, *,
     best_yield: match ready apartment sales and leases by project and bedrooms for the citywide ranking.
     Areas need at least 200 rents / 100 sales so one odd building cannot top the list.
     """
-    place = "coalesce(nullif(btrim(master_project_prop_ai), ''), area_name_prop_ai)"
+    place = master_group_sql()  # one row per community, even when DLD files it under two master labels
     bed_sql, bed_params = ("and bedrooms = %s", [int(beds)]) if beds is not None else ("", [])
     if ready_cap is not None and (metric != "best_yield" or purchase_scope is not None):
         raise ValueError("Ready price caps require matched apartment yields")

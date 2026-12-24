@@ -78,6 +78,10 @@ def contains_place_sql(columns: list[str], names: list[str]) -> tuple[str, list]
 def sales_place_sql(asked: list[str], areas: list[str] | None = None) -> tuple[str, list]:
     """Sales for this place only, even when a sibling shares a DLD area name."""
     master_keys = asked_keys(asked)
+    if master_keys:
+        from app.retrieval.propai_catalog import master_siblings  # lazy: the catalog imports this module
+
+        master_keys = asked_keys(list(asked or []) + [s for name in asked or [] for s in master_siblings(name)])
     area_keys = asked_keys(list(asked or []) + list(areas or []))
     if not master_keys:
         return "false", []
