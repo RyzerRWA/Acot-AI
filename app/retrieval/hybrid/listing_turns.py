@@ -125,26 +125,6 @@ def _prepare_listing_rows(rows: list, limit: int = BROWSE_LISTING_LIMIT) -> list
     return prepared
 
 
-def _row_from_rental_card(card: dict) -> dict:
-    return {
-        "listing_id": card.get("listing_id"),
-        "title": card.get("title"),
-        "property_type": card.get("property_type"),
-        "beds": card.get("beds"),
-        "baths": card.get("baths"),
-        "size_sqft": _int_sqft(card.get("size_sqft")),
-        "furnishing": card.get("furnishing"),
-        "community": card.get("community"),
-        "sub_community": card.get("sub_community"),
-        "price_aed": card.get("annual_rent_aed") or card.get("price_aed"),
-        "rent_frequency": "yearly",
-        "cover_photo": card.get("cover_photo"),
-        "url": card.get("path") or card.get("url"),
-        "agency_name": card.get("agency_name"),
-        "entity_type": "listing",
-    }
-
-
 def retrieve_listings(db, question: str, filters: Dict[str, Any]) -> Dict[str, Any]:
     """Browse registered rents from propai_rents (main Prop-AI rent data)."""
 

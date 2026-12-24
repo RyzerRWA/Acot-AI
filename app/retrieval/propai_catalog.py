@@ -111,6 +111,16 @@ def _attach_brochures(projects: list[dict]) -> None:
     return
 
 
+def attach_photos_by_key(projects: list[dict]) -> None:
+    """Photos for rows agent_projects returned with photos=False (their catalog key is in "key")."""
+    pending = [p for p in projects if p.get("key") and not p.get("photos")]
+    copies = [{**p, "id": p["key"], "photos": []} for p in pending]
+    _attach_photos(copies)
+    for row, copy in zip(pending, copies):
+        if copy.get("photos"):
+            row["photos"] = copy["photos"]
+
+
 def _attach_photos(projects: list[dict]) -> None:
     """Use the copied JPEGs. The links stored on the project row expire after one hour."""
     agent_ids = [
@@ -995,8 +1005,10 @@ def agent_projects(
     limit: int = 8,
     sort: str = DEFAULT_PROJECT_SORT,
     skip_names=None,
+    photos: bool = True,
 ) -> tuple[list[dict], int]:
-    """New-data projects in the old project-row shape. Empty when a filter the new rows cannot answer is set."""
+    """New-data projects in the old project-row shape. Empty when a filter the new rows cannot answer is set.
+    photos=False leaves photos to the caller (attach_photos_by_key), for a caller that keeps only a few rows."""
     if _propai_rejects_filters(filters):
         return [], 0
     parts, params = ["coalesce(name, '') <> ''"], []
@@ -1364,7 +1376,8 @@ def agent_projects(
         _add_rent_yield(projects, bedrooms=bedrooms, property_type=filters["property_type"])
     elif not scoped or verify_scope:
         _add_rent_yield(projects, bedrooms=bedrooms)
-    _attach_photos(projects)
+    if photos:
+        _attach_photos(projects)
     _attach_brochures(projects)
     if completion_fields and projects:
         from app.retrieval.evidence_capture import record_evidence

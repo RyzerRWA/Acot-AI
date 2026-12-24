@@ -1323,6 +1323,9 @@ def build_frontend_response(
             "transactions": _json_safe(structured_summary.get("transactions") or []),
             # A bar chart the user asked for ("show me in a bar chart"): drawn by the app from these bars.
             "chart": _json_safe(structured_summary.get("chart")),
+            # The chat's key facts (app/memory/chat_digest.py), saved with the answer so a reload restores them.
+            **({"chat_memory": _json_safe(structured_summary["chat_memory"])}
+               if structured_summary.get("chat_memory") else {}),
         },
         "meta": {
             "counts": {

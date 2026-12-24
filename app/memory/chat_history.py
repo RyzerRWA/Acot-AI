@@ -22,7 +22,8 @@ _SQL = """
            a.response_json ->> 'answer' as answer,
            a.response_json ->> 'standalone_question' as standalone_question,
            a.response_json -> 'data' -> 'projects' as projects,
-           a.response_json -> 'data' -> 'brokers' as agents
+           a.response_json -> 'data' -> 'brokers' as agents,
+           a.response_json -> 'data' -> 'chat_memory' as chat_memory
     from acot.conversations c
     join acot.messages u on u.conversation_id = c.id and u.role = 'user' and u.status = 'ready'
     join acot.messages a on a.conversation_id = c.id and a.turn_id = u.turn_id
@@ -58,20 +59,34 @@ def load_turns(session_id: str, limit: int = 8) -> list[dict]:
                   for a in row.get("agents") or () if isinstance(a, dict) and (a.get("name") or a.get("brn"))]
         if agents:
             turn["displayed_agents"] = agents  # name, BRN and rating only: the agency is never named
+        if isinstance(row.get("chat_memory"), dict):
+            turn["chat_memory"] = row["chat_memory"]
         turns.append(turn)
     return turns
 
 
-def seed(memory, session_id: str, limit: int = 8) -> int:
-    """Fill an empty session memory with the saved chat. Returns how many turns were reloaded."""
+def seed(memory, session_id: str, limit: int | None = None) -> int:
+    """Fill an empty session memory with the saved chat: the recent turns word for word, older ones as one
+    line each, and the latest saved key facts (app/memory/chat_digest.py). Returns how many turns were reloaded."""
+    from app.memory.chat_digest import MAX_TOTAL_TURNS, fold_dropped
+
     if getattr(memory, "turns", None):
         return 0
-    turns = load_turns(session_id, limit)
+    turns = load_turns(session_id, limit or MAX_TOTAL_TURNS)
+    reloaded = len(turns)
     if turns:
+        recent = getattr(memory, "MAX_TURNS", 8)
+        older, turns = turns[:-recent], turns[-recent:]
+        memory.older_turns = []
+        if older:
+            fold_dropped(memory, older)
+        saved = next((t["chat_memory"] for t in reversed(older + turns) if isinstance(t.get("chat_memory"), dict)), {})
+        memory.key_facts = dict(saved.get("key_facts") or {})
+        memory.turn_total = max(int(saved.get("turn_total") or 0), len(older) + len(turns))
         memory.turns = turns
         memory.last_user_question = turns[-1]["user_question"]
         # The cards of the latest list shown, so "the second one" still points at the same project.
         if (shown := next((t["shown_projects"] for t in reversed(turns) if t.get("shown_projects")), None)):
             memory.active_candidates = [dict(row) for row in shown]
         log.info("chat history reloaded turns=%s", len(turns))
-    return len(turns)
+    return reloaded

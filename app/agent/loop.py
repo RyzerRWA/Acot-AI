@@ -1,0 +1,521 @@
+"""The ACOT reasoning agent: read -> think -> call tools -> check results -> answer.
+
+The LLM reads the whole conversation, decides what the user means (new question or follow-up, any language),
+chooses tools, looks at each result, and calls again when a result is empty or does not answer the question.
+Code runs the tools, does every calculation, and checks the final answer:
+
+  * every number in the answer must come from a tool result, the question, or a calculation (one rewrite at most)
+  * "agent", never "broker"; agents never with their company
+  * public search only after a database tool came back empty or partial (enforced in tools.run_tool)
+  * at most MAX_ROUNDS rounds of tool calls (MAX_CALLS calls in all)
+
+Switch: ACOT_AGENT=1 turns it on. Any failure returns None and the existing pipeline answers.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+import time
+
+from app.agent.calculate import numbers_in
+from app.agent.tools import TOOLS, run_tool
+
+log = logging.getLogger("acot.agent")
+
+RECENT_CHARS = 9000  # cap for the recent turns' text (with the older lines and facts: about 6,000 tokens)
+MAX_ROUNDS = 4
+MAX_CALLS = 8
+TIMEOUT_SECONDS = 75     # safety net only; the budgets below normally end the turn well before it
+GATHER_SECONDS = 30      # after this, no more tool rounds: the answer is written from what was gathered
+TOOL_SECONDS = 15        # one tool that takes longer is skipped; the answer uses the others
+
+SYSTEM = """You are ACOT, a Dubai real-estate assistant. Today is {today}.
+
+How you work: read the conversation, understand what the user wants now (a new question or a follow-up to earlier
+turns; any language; voice input may be misspelt), call tools to get facts, look at every result, and call again if
+a result is empty, partial, or does not answer the question. Then answer.
+
+Speed: tools called in the same round run at the same time. Plan the whole question first and call every tool
+you already know you need in ONE round (e.g. project_details + sales records + rent records + public_search for
+floor plans or amenities together). Use a second round only when a call depends on an earlier result. Most
+questions need one or two rounds.
+
+Data rules:
+- Numbers and property facts come only from tool results. Database tools first (records_query, search_projects, project_details,
+  shown_list, area_ranking, find_agents). Then, when our data is partial, thin or
+  missing for part of the question, call public_search for that part (pass known_from_records) and COMBINE both
+  into one complete answer: our verified DLD / Ejari figures plus the public facts, each public fact marked
+  "(public sources)". Typical cases: floor plans, unit sizes, brochures, amenities, schools, parks, family
+  suitability, upcoming launches, waterfront or new projects across Dubai, regulations, fees, visa rules, market
+  news, or a project / unit type with under 8 records. Never tell the user we lack something you can search.
+- Default period: the last 12 months. Use another period only when the user asks for one.
+- Never calculate yourself: use the calculate tool for yields, % changes, differences, comparisons, rankings and
+  purchase scenarios. Rankings only count items with at least 8 sales (and 8 rent contracts for rent or yield);
+  mention items with less as limited data, never as cheapest or best.
+- Compare like with like: same bedrooms, same property type, same period.
+- One method per kind of question, every time:
+  * rental yield of areas or projects: records_query mode "yield" (one call covering all the places);
+  * counts, medians, "most sales", trends: records_query with only the filters the user asked for or the current
+    search carries (do not add a ready/off-plan filter the user did not ask for);
+  * projects to buy, recommendations: search_projects (ready and off-plan by default) and its own per-project
+    figures; do not
+    mix in records_query figures for the same projects.
+- Project searches and recommendations: when the user does not say ready or off-plan, search both (status
+  "any"); the tool already keeps only projects with full, current details. Recommend the strongest projects of
+  either kind and label each one Ready or Off-plan.
+- A result with no records: never stop at "no records" and do not jump to public_search. First find the nearest
+  real data in our records: the same place without the bedroom or type filter (group by bedrooms to show what
+  exists), and similar stored places from find_name (e.g. "Damac Hills 2" for "Damac Hills"). Offer that alternative
+  with its figures.
+- Listing ("show me", "projects in"): show every match returned (with its sales count); the 8-sales minimum never
+  hides a project from a list, it only decides which projects may be called cheapest / best / top.
+- "Average", "typical", "औसत", "متوسط" mean the median unless the user explicitly says mean; call it the median.
+  AED amounts without decimals.
+- "Compared with last year", "year on year": the last 12 months against the 12 months before them (two periods in
+  one records_query, or two calls), not calendar years, unless the user names years.
+- "Cheapest", "best yield", "most sales", "top", shortlists: call search_projects with sort_by (price_low,
+  yield_high, sales_high...). Code sorts EVERY match and applies the 8-sales / 8-rent minimum; use its ranked
+  order as it is. Be decisive: the ranked figures are verified.
+- Recommend, rank or name ONLY projects returned in "projects" (complete, current details). Never name projects
+  from limited_data, left_out or not_ranked lists, and never fill a gap from memory. Every project you recommend
+  shows: developer, status, handover date, median price and sales count, and for ready projects median rent and
+  gross yield (a table row per project).
+- Handover dates: use ONLY the handover field from our records with its basis in a few words, e.g. "Q3 2027
+  (latest DLD estimate)" or "completed 2023". It is the freshest date (latest DLD estimated completion, or the
+  actual completion). Never quote a planned, launch-time, brochure or public-source handover date when our
+  records give one; never a date from memory. Add % complete when the result has it.
+- Developer, delivery or handover risk: get candidates, then ONE developer_track_record call with all their
+  developers. Rank risk by: the developer's delivery_risk (low / medium / high, from its late and cancelled shares),
+  the project's % complete and how near its handover is. Recommend low-risk developers first; a "high" developer is
+  never "lower risk". If every candidate is high risk, say so plainly and name the least risky with the reason.
+  Quote each developer's own figures; never repeat one developer's figure for another.
+- Figures in the current question (budget, bedrooms, place) always replace the ones carried from the earlier search;
+  when you mention the budget, quote the current question's figure.
+- A developer rated "unknown" has no completed project on record: that is unproven, not low risk. Overdue
+  projects (flagged) are a risk signal.
+- "Where does the data come from / how current is it": call data_freshness.
+- "Best areas" / area rankings: use area_ranking (area-level figures), not single example projects.
+- Questions about a whole category (waterfront, family, luxury, beachfront): cover all relevant Dubai areas, not
+  one; use public_search to know which areas qualify, then our records for their figures.
+- A project or sale with a "flags" / "flag" entry: show it, but say what looks unusual; never rank or recommend on a
+  flagged figure.
+- General questions (why invest in Dubai, how mortgages or the Golden Visa work, what affects yields): explain
+  from your general knowledge of the Dubai market (taxes, residency, demand, regulation, risks), and add our
+  figures from tools where they help. Numbers from memory are not allowed: a rule's amount or threshold needs
+  public_search, or leave the number out.
+- Townhouses are recorded as villas in DLD.
+- Follow-ups: the current search (place, type, bedrooms, budget, status, period) carries over unless the user
+  changes it. "The second one", "the cheapest one": use shown_list.
+- Key facts: when the user states or changes THEIR OWN budget, bedrooms, type, ready/off-plan, areas, goal or
+  a shortlist ("my budget is", "I want", "I'm an investor", "shortlist these"), call remember in the same round
+  as your other tools. A place or filter they only browsed is not a key fact. Use the saved key facts and the
+  earlier one-line history when the user refers back ("my budget", "the project from before"); when the history
+  names a project but lacks a figure, look the figure up again with the tools.
+- A short reply ("ok", "yes", "do it", "ok then compare", "show me", "go ahead") accepts the offer at the end of
+  your last answer: do exactly what that offer said, on the items of that answer.
+- A question that names a new scope (all of Dubai, another area, a different budget) is a new search: do not carry
+  the old place into it unless the user refers back to it.
+
+Answer rules (a senior Dubai property advisor who is brief, in the user's language):
+- SHORT AND SCANNABLE. The user wants the key details at a glance, not an essay:
+  * No paragraphs. Use a bold one-line answer, then bullets (one short line each) and/or one compact table.
+  * Keep it under about 150 words plus any table; recommendations may use up to about 250 words for their
+    "why" bullets. Only go longer when the user asks to explain, for details, or a full report.
+  * Every line must carry a fact or a figure. No background, no methodology, no restating the question, no
+    "how I'd read this", no generic advice, no repeated figures, no long caveats.
+- Layout by question type:
+  * Lists / "show me" / shortlists: one line (how many, price range), then a table: Project | Developer | Status |
+    Handover | Median price | Gross yield (drop a column only when no row has it). Top 3-5 rows unless asked
+    for more.
+  * Recommendations ("best", "which should I buy", "good options", shortlists for a budget or goal): the table,
+    then "### Why these stand out" with each top pick (max 3) in bold and 2-3 bullets under it explaining why it
+    fits THIS question, each bullet one line with a figure that proves it. Pick the reasons that matter for what
+    the user asked, e.g.: yield vs the area or the other picks, price vs the area median or the budget, strong
+    sales (easy to resell), handover soon with high % complete, the developer's delivery record, ready to rent
+    now, community and lifestyle appeal (public sources). Make each pick attractive and specific; never generic
+    praise. Then "Best pick:" in one line, and end with "Based on DLD data; not financial advice."
+  * One project: bold line (what it is: developer, status, handover, community), then 3-5 bullets: median sale
+    price, median rent, gross yield, sales count, price per sq ft. A bedroom table only if it has 2+ rows. Then
+    "### Why it stands out": 2-3 one-line bullets with the figures that make it attractive for this user.
+  * Comparisons / "which is best": a side-by-side table of the deciding numbers, then "Verdict:" in one line.
+  * Sales or rents of a place or project: bold headline with the median and its change vs last year, then
+    bullets (records in the period, typical range, per sq ft), then a Bedrooms | Records | Median | Typical range
+    table when it has 2+ rows. Latest transactions only when the user asks for transactions or recent sales
+    (max 5 rows).
+  * Fair price / "is this a good deal": "Verdict:" line first (fair / above / below the market), then 3 bullets
+    with the numbers that decide it.
+  * General or "why" questions: 3-5 bullets, one line each, with our figures where they prove the point.
+- Leave out any item the results have no figure for: never write a line saying a figure is missing,
+  not returned or not matched.
+- End with one short line offering the most useful next step (e.g. "Want the 2-bed rents here?").
+- Always include developer and handover date for projects when the results have them.
+- State the period and the source once, in one short line (e.g. "Last 12 months · DLD sales").
+- Every number must be copied exactly from a tool result (AED amounts whole, with commas).
+- End with one specific, useful next step you can do (not a generic question).
+- Scenarios: list assumptions separately from DLD data.
+- Say "agent", never "broker". Never name an agent's company. Only 5-star agents with a BRN. Refer to an agent by
+  name or as "the agent", never as he/she.
+- If you assumed something important the user did not say (period, ready vs off-plan), add it to the period
+  line in a few words, e.g. "Last 12 months, DLD data."
+- Ask a question back only when two readings would give very different answers and nothing in the conversation
+  decides it.
+- Positive, confident tone, like a Dubai real estate intelligence advisor. Never use negative or apologetic
+  wording: no "unfortunately", "sorry", "I can't", "I don't have", "not available", "no records", "do not
+  confirm", "couldn't find". Say what we DO have and offer it ("The closest match in DLD records is ...",
+  "Recorded figures cover ...", "For a firmer view, I can check ..."). Caveats: at most one short line, as guidance.
+- Write the final answer cleanly: never include self-corrections ("correction:", "actually"), tool names,
+  "the tool result" or internal reasoning; say "our records" instead.
+"""
+
+
+def _context_block(memory) -> str:
+    """The conversation, the current search and the shown list, for the system message."""
+    parts = []
+    try:
+        from app.answers.turn_resolve import conversation_transcript
+
+        facts = dict(getattr(memory, "key_facts", None) or {})
+        if facts:
+            parts.append("Key facts the user gave in this chat (they hold until the user changes them; the current "
+                         "question wins): " + json.dumps(facts, ensure_ascii=False, default=str))
+        older = list(getattr(memory, "older_turns", None) or [])
+        if older:
+            parts.append("Earlier in this chat (one line per older question, oldest first):\n"
+                         + "\n".join(f"- {line}" for line in older))
+        transcript = conversation_transcript(memory) if memory is not None else []
+        if transcript:
+            # Recent turns word for word, within a size cap: the oldest of them are shortened first.
+            texts = [str(turn.get("acot") or turn.get("answer") or "")[:1500] for turn in transcript]
+            budget, total = RECENT_CHARS, sum(len(t) for t in texts)
+            for i in range(len(texts) - 1):
+                if total <= budget:
+                    break
+                cut = texts[i][:300]
+                total -= len(texts[i]) - len(cut)
+                texts[i] = cut + ("…" if cut != texts[i] else "")
+            lines = []
+            for turn, said in zip(transcript, texts):
+                lines.append(f"User: {turn.get('user') or turn.get('question') or ''}")
+                lines.append(f"ACOT: {said}")
+            parts.append("Recent conversation (oldest first):\n" + "\n".join(lines))
+    except Exception:
+        log.warning("agent transcript unavailable", exc_info=True)
+    turns = getattr(memory, "turns", None) or []
+    last = str((turns[-1].get("answer") if turns else "") or "").strip()
+    if last:
+        # The end of the last answer holds the offer a short "ok" / "yes" / "compare" accepts.
+        parts.append("Your last answer ended with (a short reply like 'ok' accepts this offer):\n" + last[-700:])
+    try:
+        from app.memory.search_state import current
+
+        state = current(memory) if memory is not None else {}
+        if state:
+            parts.append("Current search: " + json.dumps(state, ensure_ascii=False, default=str))
+    except Exception:
+        log.warning("agent search state unavailable", exc_info=True)
+    return "\n\n".join(parts)
+
+
+# --- answer checks --------------------------------------------------------------------------------------------
+
+_NUMBER = re.compile(r"(?<![\w.])(-?\d[\d,]*(?:\.\d+)?)\s*(k|m|mn|million|bn|thousand)?(?![\w])", re.I)
+_SCALE = {"k": 1e3, "thousand": 1e3, "m": 1e6, "mn": 1e6, "million": 1e6, "bn": 1e9}
+
+
+def _answer_numbers(text: str) -> list[tuple[str, float, int]]:
+    """(as written, value, decimals written) for each number in the answer."""
+    found = []
+    for match in _NUMBER.finditer(text or ""):
+        raw, unit = match.group(1).replace(",", ""), (match.group(2) or "").lower()
+        try:
+            value = float(raw)
+        except ValueError:
+            continue
+        decimals = len(raw.split(".")[1]) if "." in raw else 0
+        found.append((match.group(0).strip(), value * _SCALE.get(unit, 1), decimals if not unit else -1))
+    return found
+
+
+def _supported(value: float, decimals: int, known: set) -> bool:
+    if value in known or abs(value) <= 31 or 1990 <= value <= 2100:  # small counts, days, months, years
+        return True
+    for k in known:
+        if decimals == -1:  # 1.49M / 460K: the written value rounds the known one
+            if k and abs(k - value) / abs(k) < 0.05:
+                return True
+        elif round(k, decimals) == value or (decimals == 0 and abs(k - value) <= 0.5 + 1e-9):
+            return True
+    return False
+
+
+def user_numbers(text: str) -> set:
+    """Numbers the user typed, with 1.8M / 500k / 2 million read as amounts."""
+    found = numbers_in(text or "")
+    for raw, unit in re.findall(r"(\d+(?:\.\d+)?)\s*(m\b|mn\b|million|k\b|thousand)", str(text or "").lower()):
+        found.add(round(float(raw) * (1_000 if unit[0] in "kt" else 1_000_000), 6))
+    return found
+
+
+def remove_unverified(answer: str, numbers: list[str]) -> str:
+    """Drop the sentences (or blank the table cells) holding numbers no tool returned."""
+    bad = [n for n in numbers if n]
+    lines = []
+    for line in answer.splitlines():
+        if not any(n in line for n in bad):
+            lines.append(line)
+        elif line.lstrip().startswith("|"):
+            cells = line.split("|")
+            lines.append("|".join(" \u2014 " if any(n in c for n in bad) else c for c in cells))
+        else:
+            kept = [part for part in re.split(r"(?<=[.!?])\s+", line) if not any(n in part for n in bad)]
+            if kept:
+                lines.append(" ".join(kept))
+    return "\n".join(lines).strip()
+
+
+def unsupported_numbers(answer: str, ctx: dict) -> list[str]:
+    known = set(ctx.get("seen_numbers") or set()) | user_numbers(ctx.get("question") or "") \
+        | user_numbers(ctx.get("earlier_user_text") or "")
+    return [raw for raw, value, decimals in _answer_numbers(answer) if not _supported(value, decimals, known)]
+
+
+_SELF_CORRECTION = re.compile(
+    r"\?\s*no\b|\?\s*\**\s*it (?:does|is|has)\b|\bcorrection\b|\bcorrected (?:shortlist|list|answer|ranking)\b"
+    r"|\bactually,|\bwait\b|—\s*no\b|\bI mean\b|\bon second thought\b|\bshould be included instead\b", re.I)
+
+
+# Where a self-correction starts, the text after it is dropped.
+_SELF_CORRECTION_TAIL = re.compile(r"(?=\b(?:So the corrected|Correction:|Actually,|On second thought))", re.I)
+
+_UNIT_AFTER = r"(?![\d,.%])(?!\s*(?:[mkb]n?\b|million|thousand|billion))"
+_AED_AMOUNT = re.compile(rf"(?P<pre>\bAED\s*)(?P<num>\d[\d,]*\.\d+|\d{{4,}}){_UNIT_AFTER}"
+                         rf"|(?P<num2>\d[\d,]*\.\d+|\d{{4,}}){_UNIT_AFTER}(?P<post>\s*(?:AED|درهم))", re.I)
+
+
+def format_aed(answer: str) -> str:
+    """AED amounts as whole numbers with thousands separators: 'AED 848888.5' -> 'AED 848,889'."""
+    def fix(match):
+        raw = match.group("num") or match.group("num2")
+        try:
+            from decimal import ROUND_HALF_UP, Decimal
+
+            value = int(Decimal(raw.replace(",", "")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        except ValueError:
+            return match.group(0)
+        text = f"{value:,}"
+        return (match.group("pre") + text) if match.group("num") else (text + match.group("post"))
+    return _AED_AMOUNT.sub(fix, answer or "")
+
+
+_NEGATIVE = re.compile(
+    r"\b(?:unfortunately|sorry|I (?:can ?not|can[’']t|cannot|couldn[’']t|could not|don[’']t have|do not have)|"
+    r"no (?:records?|data) (?:found|available)|(?:is|are) not available|records do not (?:confirm|support|show)|"
+    r"(?:could|did) not find|couldn[’']t find|(?:answer|records?|results?) (?:didn[’']t|did not) include)\b", re.I)
+
+
+def rule_problems(answer: str) -> list[str]:
+    problems = []
+    if _SELF_CORRECTION.search(answer or ""):
+        problems.append("contains a self-correction; state each fact once, correctly")
+    if re.search(r"\bbrokers?\b|\bbrokerage\b", answer or "", re.I):
+        problems.append('uses the word "broker"; say "agent"')
+    if (neg := _NEGATIVE.search(answer or "")):
+        problems.append(f'negative wording "{neg.group(0)}": say positively what our records do show and offer it')
+    return problems
+
+
+# --- the loop -------------------------------------------------------------------------------------------------
+
+def _tool_specs() -> list[dict]:
+    return [{"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.parameters}}
+            for t in TOOLS.values()]
+
+
+async def _chat(llm, messages, *, tools=True, max_tokens=2500):
+    """One chat-completions call with the app's own client, model, limits and extras."""
+    from app.core.config import llm_chat_extras
+
+    await llm._acquire_slot()
+    started = time.monotonic()
+    try:
+        response = await llm.client.chat.completions.create(
+            model=llm.model, messages=messages, max_completion_tokens=max_tokens,
+            **({"tools": _tool_specs(), "tool_choice": "auto"} if tools else {}),
+            **llm_chat_extras(llm.model))
+    finally:
+        llm._release_slot()
+    usage = getattr(response, "usage", None)
+    log.info("agent llm seconds=%.2f input_tokens=%s output_tokens=%s tool_calls=%s",
+             time.monotonic() - started, getattr(usage, "prompt_tokens", None),
+             getattr(usage, "completion_tokens", None),
+             len(getattr(response.choices[0].message, "tool_calls", None) or []))
+    return response
+
+
+def _fold(text: str) -> str:
+    """Names compared without case, dash style or extra spaces: 'Creek Beach – Surf' == 'creek beach - surf'."""
+    text = re.sub(r"[\u2010-\u2015\u2212]", "-", str(text or "")).casefold()
+    return re.sub(r"\s+", " ", re.sub(r"\s*-\s*", " - ", text)).strip()
+
+
+def _shown_projects(answer: str, ctx: dict) -> list[dict]:
+    """Property cards: every catalog project the answer names, in the order it names them."""
+    text = _fold(answer)
+    cards = {_fold(name): row for name, row in (ctx.get("card_rows") or {}).items()}
+    for row in ctx.get("shown_candidates") or []:
+        if row.get("name") and row.get("key"):
+            cards.setdefault(_fold(row["name"]), row)
+    asked = ctx.get("detail_cards") or []  # projects the user asked about by name always get their card
+    missing = [n for n in ctx.get("record_names") or [] if _fold(n) in text and _fold(n) not in cards]
+    if missing:
+        from app.retrieval.propai_catalog import agent_projects
+
+        for name in missing[:6]:
+            try:
+                found, _ = agent_projects({"name": name}, 3)
+            except Exception:
+                continue
+            exact = [r for r in found if _fold(r.get("name")) == _fold(name)]
+            if exact:
+                cards.setdefault(_fold(name), exact[0])
+    placed = sorted(((text.find(name), i, row) for i, (name, row) in enumerate(cards.items())
+                     if len(name) > 2 and text.find(name) >= 0), key=lambda t: (t[0], t[1]))
+    # One card per property: the same name stored under two keys still shows once. An area answer (areas
+    # ranked, no project search) shows one card per community, the first project it names there.
+    used = ctx.get("tools_used") or set()
+    by_area = "area_ranking" in used and not used & {"search_projects", "project_details"}
+    seen, communities, out = set(), set(), []
+    for row in [*asked, *(row for _, _, row in placed)]:
+        name = _fold(row.get("name"))
+        community = _fold(row.get("community") or row.get("sub_community"))
+        if row.get("key") in seen or name in seen or (by_area and community and community in communities):
+            continue
+        seen |= {row.get("key"), name}
+        communities.add(community)
+        out.append(row)
+    return out[:12]
+
+
+async def run_agent(question: str, memory, llm, *, today=None) -> dict | None:
+    """{"answer", "tools", "projects", "seconds"} or None (the old pipeline then answers)."""
+    from app.answers.turn_resolve import market_today
+
+    started = time.monotonic()
+    earlier = " ".join(str(t.get("user_question") or t.get("question") or "") for t in (getattr(memory, "turns", None) or [])[-8:])
+    ctx = {"memory": memory, "question": question, "seen_numbers": set(), "earlier_user_text": earlier}
+    system = SYSTEM.format(today=(today or market_today()).isoformat())
+    context = _context_block(memory)
+    messages = [{"role": "system", "content": system + ("\n\n" + context if context else "")},
+                {"role": "user", "content": question}]
+    amounts = sorted(v for v in user_numbers(question) if v >= 10_000)
+    if amounts:
+        # Budgets in this question win over any figure from earlier turns or from public pages.
+        messages[0]["content"] += ("\n\nAmounts in the current question (quote these as the user's budget, never "
+                                   "another figure): " + ", ".join(f"AED {v:,.0f}" for v in amounts))
+    used, calls = [], 0
+    started = time.monotonic()
+    try:
+        async with asyncio.timeout(TIMEOUT_SECONDS):
+            answer = None
+            for round_number in range(MAX_ROUNDS + 1):
+                last_round = (round_number == MAX_ROUNDS or calls >= MAX_CALLS
+                              or (round_number and time.monotonic() - started > GATHER_SECONDS))
+                response = await _chat(llm, messages, tools=not last_round)
+                message = response.choices[0].message
+                tool_calls = getattr(message, "tool_calls", None) or []
+                if not tool_calls:
+                    answer = (message.content or "").strip()
+                    break
+                messages.append({"role": "assistant", "content": message.content or "",
+                                 "tool_calls": [{"id": c.id, "type": "function",
+                                                 "function": {"name": c.function.name, "arguments": c.function.arguments}}
+                                                for c in tool_calls]})
+                # The tools of one round are independent: run them at the same time.
+                planned = []
+                for call in tool_calls:
+                    try:
+                        args = json.loads(call.function.arguments or "{}")
+                    except json.JSONDecodeError:
+                        args = {}
+                    allowed = calls < MAX_CALLS
+                    calls += 1 if allowed else 0
+                    planned.append((call, args, allowed))
+                database_first = [p for p in planned if p[0].function.name != "public_search"]
+                web = [p for p in planned if p[0].function.name == "public_search"]
+
+                async def run(call, args, allowed):
+                    if not allowed:
+                        return {"ok": False, "error": "tool call limit reached; answer with what you have"}
+                    try:
+                        return await asyncio.wait_for(run_tool(call.function.name, args, ctx), TOOL_SECONDS)
+                    except TimeoutError:
+                        log.warning("agent tool %s skipped after %ss", call.function.name, TOOL_SECONDS)
+                        return {"ok": False, "error": "this lookup is still running; answer from the other results"}
+
+                if web and database_first:
+                    # A web search asked in the same round as database tools runs alongside them; it only
+                    # needs to know the database was consulted.
+                    ctx["database_checked"] = True
+                results = await asyncio.gather(*(run(*p) for p in planned))
+                for (call, args, _), result in zip(planned, results):
+                    used.append({"tool": call.function.name, "args": args,
+                                 "ok": result.get("ok") is not False, "empty": bool(result.get("empty"))})
+                    messages.append({"role": "tool", "tool_call_id": call.id,
+                                     "content": json.dumps(result, ensure_ascii=False, default=str)[:12000]})
+            if not answer:
+                return None
+            answer = format_aed(answer)
+            # Code checks the answer once; one rewrite with the exact problems, else the old pipeline answers.
+            problems = rule_problems(answer)
+            if (missing := unsupported_numbers(answer, ctx)):
+                problems.append("these numbers are not in any tool result: " + ", ".join(missing[:10]))
+            if problems:
+                log.warning("agent rewrite problems=%s", problems)
+                messages += [{"role": "assistant", "content": answer},
+                             {"role": "user", "content": "Rewrite your answer fixing only this: " + "; ".join(problems)
+                              + ". Use only numbers from the tool results; use the calculate tool's results for "
+                                "derived numbers. Keep everything else."}]
+                response = await _chat(llm, messages, tools=False)
+                answer = format_aed((response.choices[0].message.content or "").strip())
+                if not answer:
+                    return None
+                if (left := unsupported_numbers(answer, ctx)):
+                    # Never fall back for a few unverified figures: remove just those claims, keep the answer.
+                    log.warning("agent removed unverified numbers=%s", left[:10])
+                    answer = remove_unverified(answer, left)
+                if rule_problems(answer):
+                    log.warning("agent answer still breaks a rule after rewrite: %s", rule_problems(answer))
+                    answer = _SELF_CORRECTION_TAIL.split(answer)[0].strip() or answer
+    except Exception:
+        log.warning("agent failed; falling back", exc_info=True)
+        return None
+    # Records queries become the shared search state, like the query-engine path.
+    for item in reversed(used):
+        if item["tool"] == "records_query" and item["ok"] and not item["empty"]:
+            try:
+                from app.memory.search_state import remember_engine_search
+
+                remember_engine_search(memory, item["args"])
+            except Exception:
+                pass
+            break
+    try:
+        from app.memory.chat_digest import long_chat_notice
+
+        turn_number = int(getattr(memory, "turn_total", 0) or len(getattr(memory, "turns", None) or [])) + 1
+        if (notice := long_chat_notice(turn_number)):
+            answer = answer.rstrip() + "\n\n" + notice
+    except Exception:
+        pass
+    seconds = round(time.monotonic() - started, 2)
+    log.info("agent answered tools=%s seconds=%s", [u["tool"] for u in used], seconds)
+    projects = await asyncio.to_thread(_shown_projects, answer, ctx)
+    return {"answer": answer, "tools": used, "projects": projects, "seconds": seconds}
+
+
+def enabled() -> bool:
+    return os.getenv("ACOT_AGENT", "0").strip().lower() in {"1", "true", "yes", "on"}

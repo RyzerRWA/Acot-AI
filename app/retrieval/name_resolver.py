@@ -53,14 +53,27 @@ def _spelling(asked: str, label: str) -> float:
     return score
 
 
+class _Unavailable(Exception):
+    """The database could not be asked. Raised (never returned) so no cache keeps a failure as an answer."""
+
+
 @lru_cache(maxsize=1024)
 def _exact(name: str) -> bool:
     from app.retrieval.propai_catalog import exact_catalog_area, exact_project_candidates
 
     try:
         return bool(exact_catalog_area(name)) or bool(exact_project_candidates(name))
-    except Exception:
-        return True  # the database is unavailable: never correct a name we could not check
+    except Exception as exc:
+        raise _Unavailable from exc
+
+
+def is_exact(name: str) -> bool:
+    """True when the name is stored as written; also True when the database is unavailable (never correct a name
+    that could not be checked)."""
+    try:
+        return _exact(name)
+    except _Unavailable:
+        return True
 
 
 @lru_cache(maxsize=1024)
@@ -69,9 +82,9 @@ def _resolve(name: str) -> tuple | None:
 
     try:
         rows = search_propai(name, "places", 8) + search_places(name, 3)
-    except Exception:
+    except Exception as exc:
         log.warning("vector name search unavailable", exc_info=True)
-        return None
+        raise _Unavailable from exc
     scored = []
     for row in rows:
         label, vector = row.get("label"), float(row.get("score") or 0)
@@ -97,9 +110,40 @@ def _resolve(name: str) -> tuple | None:
     return best
 
 
+_CACHE: dict = {}
+_CACHE_SECONDS = 6 * 3600  # stored names change with the daily data load; a name is matched once per 6 hours
+_CACHE_LOCK = __import__("threading").Lock()
+
+
+def clear_cache() -> None:
+    with _CACHE_LOCK:
+        _CACHE.clear()
+
+
 def resolve(name: str) -> dict | None:
     """{"asked", "name", "level", "spelling", "vector"} when `name` has no exact match and one stored place or
-    project clearly fits it; None otherwise (including when the name is already exact)."""
+    project clearly fits it; None otherwise (including when the name is already exact).
+    Each name is matched once and remembered: matching costs several database round trips, and one answer
+    asks for the same names many times."""
+    import time
+
+    key = " ".join(str(name or "").split()).casefold()
+    with _CACHE_LOCK:
+        hit = _CACHE.get(key)
+    if hit and time.monotonic() - hit[0] < _CACHE_SECONDS:
+        return dict(hit[1]) if hit[1] else None
+    try:
+        found = _resolve_once(name)
+    except _Unavailable:
+        return None  # not remembered: the next question asks the database again
+    with _CACHE_LOCK:
+        if len(_CACHE) > 4000:
+            _CACHE.clear()
+        _CACHE[key] = (time.monotonic(), dict(found) if found else None)
+    return found
+
+
+def _resolve_once(name: str) -> dict | None:
     asked = re.sub(r"\s+", " ", str(name or "")).strip()
     if len(asked) < 3 or asked.casefold() in _SKIP or _exact(asked):
         return None

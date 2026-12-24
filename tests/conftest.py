@@ -4,6 +4,16 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def fresh_name_matches():
+    """Each test matches names against its own data, never a match remembered from another test."""
+    from app.retrieval.name_resolver import clear_cache
+
+    clear_cache()
+    yield
+    clear_cache()
+
+
+@pytest.fixture(autouse=True)
 def no_public_web_search(monkeypatch):
     """Tests never search the web; test_public_search covers the fallback's gate."""
     monkeypatch.setenv("ACOT_PUBLIC_SEARCH", "0")

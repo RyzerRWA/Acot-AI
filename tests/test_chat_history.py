@@ -44,7 +44,7 @@ def test_new_session_memory_reloads_the_saved_chat(monkeypatch):
     memory = ConversationMemory(None)
     assert chat_history.seed(memory, "6f1c2d3e-0000-4000-8000-000000000000") == 2
     assert [t["user_question"] for t in memory.turns] == ["Apartments sold in Dubai Hills?", "And the median?"]
-    assert memory.last_user_question == "And the median?" and seen["params"][1] == 8
+    assert memory.last_user_question == "And the median?" and seen["params"][1] == 50  # recent 8 + older one-liners
     assert chat_history.seed(memory, "6f1c2d3e-0000-4000-8000-000000000000") == 0  # never over a live memory
 
 

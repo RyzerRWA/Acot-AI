@@ -57,7 +57,9 @@ TABLES = {
 _ALL_FIELDS = sorted({f for t in TABLES.values() for f in t["fields"]})
 _OPS = {"eq": "=", "ne": "<>", "gt": ">", "gte": ">=", "lt": "<", "lte": "<="}
 _FNS = {"count": "count(*)", "median": "percentile_cont(0.5) within group (order by {x})", "avg": "avg({x})",
-        "min": "min({x})", "max": "max({x})", "sum": "sum({x})"}
+        "min": "min({x})", "max": "max({x})", "sum": "sum({x})",
+        "p10": "percentile_cont(0.1) within group (order by {x})",
+        "p90": "percentile_cont(0.9) within group (order by {x})"}
 _PERIODS = {"month": "date_trunc('month', {d})::date", "quarter": "date_trunc('quarter', {d})::date",
             "year": "extract(year from {d})::int"}
 _TEXT = {"community", "project", "building", "dld_area", "developer", "property_type", "status", "mortgage", "contract_type"}
@@ -189,11 +191,16 @@ def _place_match(names: list[str], known: dict) -> tuple[str, list]:
 
 
 @lru_cache(maxsize=512)
-def _resolved(raw: str) -> str | None:
+def _resolved_cached(raw: str) -> str | None:
     from app.retrieval.propai_catalog import resolve_dubai_place
 
+    return resolve_dubai_place(raw)
+
+
+def _resolved(raw: str) -> str | None:
+    """A failed lookup returns None for this call only; only real answers are cached."""
     try:
-        return resolve_dubai_place(raw)
+        return _resolved_cached(raw)
     except Exception:
         return None
 
@@ -322,7 +329,9 @@ def compile_spec(spec: dict, today: date, cap: int = 25) -> tuple[str, list]:
     sql = (f"select {', '.join([s for s, _ in selects] + metrics)} from {table['from']} where {' and '.join(where)}"
            + (f" group by {', '.join(str(i) for i in range(1, len(groups) + 1))}" if groups else ""))
     order = spec.get("order_by") or ""
-    if (m := re.fullmatch(r"metric_(\d+)", order)) and int(m.group(1)) <= len(metrics):
+    # "metric_1" or the result column "metric_1_count_none" both mean the first metric.
+    m = re.fullmatch(r"metric_(\d+)(?:_[a-z_]+)?", order)
+    if m and int(m.group(1)) <= len(metrics):
         sql += f" order by {len(selects) + int(m.group(1))} {direction} nulls last"
     elif (period := _comparison_period(spec)) and len(groups) == 2:
         pos = spec["group_by"].index(period) + 1
@@ -330,6 +339,8 @@ def compile_spec(spec: dict, today: date, cap: int = 25) -> tuple[str, list]:
         limit = _SERIES_CAP + 1  # Sentinel for oversized comparisons, never silently report a prefix.
     elif any(g in _PERIODS for g in spec.get("group_by") or []):
         sql += " order by 1"
+    elif groups and metrics:  # never cut groups in arbitrary order: largest first metric first
+        sql += f" order by {len(selects) + 1} {direction} nulls last"
     return sql + f" limit {limit if groups else 1}", head_params + params
 
 

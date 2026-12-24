@@ -30,10 +30,6 @@ def set_request_tag(tag: Optional[str]):
     return tag
 
 
-def get_request_tag() -> Optional[str]:
-    return _request_tag.get()
-
-
 class ContextLogStream:
     """Minimal writable stream that turns writes into log records.
 

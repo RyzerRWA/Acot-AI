@@ -132,7 +132,20 @@ from app.memory.conversation_memory import (
 # INITIALIZE ACOT
 # =========================================================
 
+def _warm_name_matching():
+    """Load the name-matching model in the background at startup, so the first questions do not wait for it."""
+    try:
+        from app.retrieval.propai_vector_search import _model
+
+        _model()
+    except Exception as exc:  # it then loads on first use, as before
+        print(f"Name-matching model not preloaded: {exc}")
+
+
 def initialize_acot():
+    import threading
+
+    threading.Thread(target=_warm_name_matching, name="warm-name-matching", daemon=True).start()
 
     structured_retriever = StructuredRetriever()
 
@@ -8240,6 +8253,48 @@ async def _prepare_acot_turn(question, components, *, semantic_decision=None, in
     """Prepare a turn; a broker's CRM/claim part carried from a mixed question rides along with the market answer."""
     components.pop("_carry_companion", None)
     components.pop("_resolved_action", None)  # set per turn by the understanding step
+    from app.agent import loop as agent
+
+    profile = components.get("profile") or {}
+    crm_companion = (
+        (components.get("audience") or "buyer") == "broker"
+        and isinstance(profile, dict)
+        and isinstance(profile.get("companion"), dict)
+        and profile["companion"].get("kind")
+    )
+    # A broker's Ask ACOT turn carries their CRM (leads, pipeline, the lead on screen) in profile.companion. The
+    # market agent has no CRM tools: the CRM companion answers lead / pipeline questions, and only a market
+    # question (or the market half of a mixed one) goes on to the agent.
+    if crm_companion and agent.enabled() and components.get("conversation_memory") is not None:
+        from app.answers.broker_companion import prepare_companion_turn
+
+        companion_turn = await prepare_companion_turn(question, components, profile["companion"])
+        part = companion_turn.get("broker_companion") or {}
+        if not part.get("market") and not part.get("alsoMarket"):
+            return companion_turn
+        profile.pop("companion", None)
+        if part.get("alsoMarket") and not part.get("market"):
+            components["_carry_companion"] = part
+        crm_companion = False
+    if not crm_companion and agent.enabled() and (memory := components.get("conversation_memory")) is not None:
+        # The reasoning agent (ACOT_AGENT=1): tools, code-checked numbers; None falls back to the pipeline below.
+        llm = _llm_client_from(memory, components)
+        if llm is not None and hasattr(llm, "client"):
+            done = await agent.run_agent(input_question or question, memory, llm)
+            if done:
+                turn = _fast_answer(question, done["answer"], projects=done["projects"])
+                turn.update(advice_kind="agent", action_status="verified", agent_tools=done["tools"])
+                from app.memory.chat_digest import snapshot
+
+                # Saved with the answer (response data), so a reload restores the chat's key facts.
+                turn["structured_summary"]["chat_memory"] = snapshot(memory)
+                if done["projects"]:
+                    # The app draws property cards (linked to each project page) only for card response types.
+                    turn["structured_summary"]["show_project_cards"] = True
+                if (carry := components.pop("_carry_companion", None)):  # the CRM half of a mixed question
+                    turn["broker_companion"] = carry
+                    turn["companion_suffix"] = f"**For you:** {carry['answer']}" if carry.get("answer") else ""
+                return turn
     from app.answers.query_rewrite import active_request
     from app.answers.advice_turn import school_access_note
     from app.answers.requirement_coverage import explicit_requirements
@@ -15644,14 +15699,26 @@ async def _grade_and_correct(question, components, original_context, prepared, a
     return result
 
 
+def _crm_companion_answer(prepared) -> bool:
+    """A broker's CRM / claim answer (not a market one) from the companion."""
+    companion = prepared.get("broker_companion")
+    return isinstance(companion, dict) and str(companion.get("source") or "").lower() in {"crm", "claim"} \
+        and not companion.get("market") and not companion.get("alsoMarket")
+
+
 async def _grade_and_correct_once(question, components, original_context, prepared, answer, working, language, *,
                                   streaming, trail):
     from app.answers import response_validation as validation
     from app.answers.turn_resolve import resolve_contextual_turn
 
-    if prepared.get("advice_kind") == "shown_results":
+    if prepared.get("advice_kind") in {"shown_results", "agent"}:
         prepared.setdefault("timing_ms", {})["judge_review"] = 0
         return prepared, answer, working, {"verdict": "PASS", "resolution": "shown_results"}
+    if _crm_companion_answer(prepared):
+        # Written from the broker's own CRM (leads, messages, pipeline), which the judge never sees: judging it
+        # would reject every real lead detail as invented.
+        prepared.setdefault("timing_ms", {})["judge_review"] = 0
+        return prepared, answer, working, {"verdict": "PASS", "resolution": "crm_companion"}
     if validation.is_verified_area_browse(question, prepared, answer, language):
         prepared.setdefault("timing_ms", {})["judge_review"] = 0
         return prepared, answer, working, {"verdict": "PASS", "resolution": "verified_catalog_page"}
@@ -15829,7 +15896,8 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
                     question, components, memory, language, streaming=streaming,
                 )
             except Exception as exc:
-                logging.getLogger("acot.validation").warning("Validated chat stopped (%s)", type(exc).__name__)
+                logging.getLogger("acot.validation").warning("Validated chat stopped (%s)", type(exc).__name__,
+                                                             exc_info=os.getenv("ACOT_DEBUG_TRACE") == "1")
                 prepared, answer, working, status = {}, None, {}, {"verdict": "UNAVAILABLE"}
             recommendation = _is_recommendation_plan(prepared.get("response_judge_router") or {})
             if recommendation or _recommendation_rental_followup(
@@ -15926,7 +15994,9 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
             # The judge accepted these facts; the LLM only rewords them for this question (ACOT_LLM_WRITER).
             from app.answers.answer_writer import finish as write_answer
 
-            answer = await write_answer(components, prepared, status, asked, answer, language)
+            # The agent already wrote its answer from checked facts; a CRM answer's facts are invisible here.
+            if prepared.get("advice_kind") != "agent" and not _crm_companion_answer(prepared):
+                answer = await write_answer(components, prepared, status, asked, answer, language)
         if answer and answer != before_hooks:
             # Memory keeps what the user actually saw, so the next turn's conversation is the real one.
             for turn in reversed((getattr(working.get("conversation_memory"), "turns", None) or [])[-1:]):
