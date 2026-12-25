@@ -14,6 +14,7 @@ import re
 from datetime import date, timedelta
 from functools import lru_cache
 
+from app.answers.plan_scope import ALL_TIME_START
 from app.database.postgres import CLEAN_SALE, fetch
 from app.retrieval.evidence_capture import record_evidence
 
@@ -95,7 +96,7 @@ Rules:
 - places: the community/project/building names the user named, as written (e.g. "JVC", "Damac Hills 2"); [] for all Dubai.
 - Two or more places to compare: list them all and add "place" to group_by.
 - date_from inclusive, date_to exclusive, YYYY-MM-DD. "this year" = Jan 1 this year to tomorrow; "last month" = the \
-previous calendar month; a month named alone ("october", "in november") = that whole calendar month, the most recent one that has started (e.g. october -> 2026-10-01 to 2026-11-01); "Q3 2026" = 2026-07-01 to 2026-10-01. No period stated: the last 12 months (say so later).
+previous calendar month; a month named alone ("october", "in november") = that whole calendar month, the most recent one that has started (e.g. october -> 2026-10-01 to 2026-11-01); "Q3 2026" = 2026-07-01 to 2026-10-01. No period stated: null (the last 12 months are used). "All time", "entire data", "full history", "ever" = date_from 1998-01-01, the first year on record.
 - Typical prices, rents and their change over time use median (robust to a few very large deals); use avg only when \
 the user says average or mean.
 - Use filters only for constraints the user stated. "in" takes comma-separated values. Text values are matched case-insensitively.
@@ -252,9 +253,11 @@ def describe(spec: dict, today: date) -> str:
     """Deterministic plain statement of the scope applied, for the writer and the reader."""
     start = date.fromisoformat(spec.get("date_from") or (today - timedelta(days=365)).isoformat())
     end = date.fromisoformat(min(spec.get("date_to") or "9999", (today + timedelta(days=1)).isoformat())) - timedelta(days=1)
+    period = (f"all recorded years, up to {end.day} {end:%b %Y}" if start <= ALL_TIME_START else
+              f"{start.day} {start:%b %Y} to {end.day} {end:%b %Y}" + ("" if spec.get("date_from") else " (last 12 months)"))
     bits = ["registered sales (DLD)" if spec["table"] == "sales" else "registered rent contracts (Ejari)",
             ", ".join(spec.get("places") or []) or "all Dubai",
-            f"{start.day} {start:%b %Y} to {end.day} {end:%b %Y}" + ("" if spec.get("date_from") else " (last 12 months)")]
+            period]
     bits += [f"{f['field'].replace('_', ' ')} {_WORDS[f['op']]} {'studio' if f['field'] == 'bedrooms' and f['value'] == '0' else f['value']}"
              for f in spec.get("filters") or []]
     return "; ".join(bits)

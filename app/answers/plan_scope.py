@@ -17,8 +17,14 @@ _HALF_YEAR = re.compile(r"\b(?:(first|second)\s+half\s+(?:of\s+)?|h([12])\s+)(20
 _SALES = {'sales_list','sales_count','sales_stat'}
 
 
+ALL_TIME_START = date(1998, 1, 1)  # the first year with registered sales
+
+
 def explicit_date_range(text):
     """Return a closed date interval when the original wording specifies one."""
+    from app.answers.sales_window import asks_all_time
+    from app.answers.turn_resolve import market_today
+
     text = text or ''
     if m := _ISO.search(text):
         a,b=map(date.fromisoformat,m.groups())
@@ -30,10 +36,17 @@ def explicit_date_range(text):
         year = int(m[3])
         first = (m[1] or "").lower() == "first" or m[2] == "1"
         a, b = (date(year, 1, 1), date(year, 6, 30)) if first else (date(year, 7, 1), date(year, 12, 31))
+    elif asks_all_time(text):
+        a, b = ALL_TIME_START, market_today()
     else:
         return None
     if a>b: raise ValueError('Please confirm the start and end dates in chronological order.')
     return a.isoformat(), b.isoformat()
+
+
+def period_label(start, last_day):
+    """"2025-01-01 to 2025-06-30", or plain words when the range is every recorded year."""
+    return f"all recorded years, up to {last_day}" if str(start) == ALL_TIME_START.isoformat() else f"{start} to {last_day}"
 
 
 def date_scope(question, decision, previous, *, carry):
@@ -95,6 +108,8 @@ def exact_period_note(scope):
     scope=scope or {}
     if scope.get('date_from') and scope.get('date_to'):
         end=date.fromisoformat(str(scope['date_to']))-timedelta(days=1)
+        if str(scope['date_from']) == ALL_TIME_START.isoformat():
+            return f'\n\nPeriod: **{period_label(scope["date_from"], end.isoformat())}**.'
         return f'\n\nPeriod: **{scope["date_from"]} to {end.isoformat()} inclusive**. Older and later records are excluded.'
     return ''
 

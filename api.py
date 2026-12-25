@@ -804,6 +804,23 @@ def project_interest_route(request: ProjectInterestRequest):
     return result
 
 
+class ProjectDocumentRequest(BaseModel):
+    key: str = Field(..., min_length=3, max_length=300)
+    file: str = Field(..., min_length=3, max_length=400)
+
+
+@app.post("/api/project-document")
+def project_document_route(request: ProjectDocumentRequest, x_internal_key: str | None = Header(default=None)):
+    """A working link to a project's brochure, floor plan, payment plan or masterplan (they last one hour)."""
+    from app.retrieval.propai_catalog import project_document_link
+
+    _internal_only(x_internal_key)
+    url = project_document_link(request.key, request.file)
+    if not url:
+        raise HTTPException(status_code=404, detail="That document isn't available.")
+    return {"url": url}
+
+
 class ListingFromUrlRequest(BaseModel):
     url: str = Field(..., min_length=10, max_length=1000)
 
