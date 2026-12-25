@@ -15,7 +15,7 @@ from typing import Any
 BROKER_STARTER_CHIPS = (
     "Who should I follow up with today?",
     "Summarise my pipeline this week",
-    "What are the best projects to claim?",
+    "What are the best projects to add to my inventory?",
 )
 
 _JSON_BLOCK = re.compile(r"\{[\s\S]*\}")
@@ -123,6 +123,8 @@ async def answer_companion(
         "- Be concise: 2–5 short sentences. No markdown tables.\n"
         "- CRM claimedProjects are projects the broker claimed; CRM agencyProjects are their agency's projects claimed by a colleague. "
         "Treat both as projects the broker holds: they can share them with buyers and get their leads.\n"
+        "- The app now calls claiming a PROJECT 'adding it to your inventory'. The data and these rules still say claim, "
+        "but in your answer and suggestions say 'add to inventory' or 'in your inventory' for projects. Leads are still claimed.\n"
         "- Nothing is sent to a buyer unless they press Send on a draft.\n"
         "- CRM also holds closedLeads (won/lost), openDeals, submittedSales (commission is known only when shown), "
         "pastMeetings, tasksDoneLast7Days, pendingSuggestions, leadForms, claimCredits and agency.\n"
@@ -259,7 +261,7 @@ async def answer_companion(
         source = "claim"
 
     answer = _clip(parsed.get("answer"), 2000) or (
-        f"I'm here, {who}. Ask about follow-ups, your pipeline, what to claim, or the Dubai market."
+        f"I'm here, {who}. Ask about follow-ups, your pipeline, what to add to your inventory, or the Dubai market."
     )
 
     return {
