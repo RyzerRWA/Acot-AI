@@ -111,12 +111,17 @@ def _run(trigger: str, run_id: int, lock: psycopg.Connection):
             except Exception:  # the sales and rents just synced must still reach the site
                 log.exception("market refresh project status failed")
                 status_done = False
+            try:
+                communities_done = ps.run_communities(client)
+            except Exception:  # last week's figures stay in place
+                log.exception("market refresh community figures failed")
+                communities_done = False
         with _get_pool().connection() as c:
             unfinished = [r[0] for r in c.execute("select job from propai_sync_state where job = any(%s) and not done", (list(JOBS),))]
             used1 = ps.state(c, "_budget")[4]
         spent = used1 - used0
         added = {j: _count(j) - before[j] for j in JOBS}
-        if unfinished or not status_done:
+        if unfinished or not status_done or not communities_done:
             status = "partial"  # the request allowance or Prop-AI's rate limit stopped it; the next run carries on
         for view in VIEWS:
             with _get_pool().connection() as c:

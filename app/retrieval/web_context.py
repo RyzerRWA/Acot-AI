@@ -199,4 +199,7 @@ def public_answer(question: str) -> dict | None:
     text = re.sub(r"[^a-z0-9 ]+", "", str(question or "").lower()).strip()
     if not text:
         return None
-    return _search(f"P3:{' '.join(text.split())}", _PUBLIC_PROMPT.format(question=question), 86400)
+    from app.answers.regulations import facts_block, relevant_facts
+
+    prompt = facts_block(relevant_facts(question)) + _PUBLIC_PROMPT.format(question=question)
+    return _search(f"P4:{' '.join(text.split())}", prompt, 86400)

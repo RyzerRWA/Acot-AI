@@ -6,6 +6,7 @@ trends are computed from the mirrored rows in SQL instead of spending requests o
 
     python scripts/propai_sync.py --probe            # 1 request per stream, prints a sample row's keys
     python scripts/propai_sync.py [projects rents sales brokers]   # resumable; re-run to continue / refresh
+    python scripts/propai_sync.py communities         # asking prices, yields and service charges, at most weekly
 
 Env: PROPAI_API_KEY, PROPAI_BASE_URL (default dev), PROPAI_REQUEST_BUDGET (default 1000, counted in the DB).
 """
@@ -157,6 +158,50 @@ def run_status(client):
     return True
 
 
+
+# Asking prices, rental yields and service charges per community. By home size, because the figures over all homes together
+# are far from a typical home (AED 2.2M in Jumeirah Village Circle, where the median sale is 1M).
+COMMUNITY_HOMES = [("All", "All")] + [("Apartment", str(n)) for n in range(5)] + [("Villa", str(n)) for n in (2, 3, 4)]
+COMMUNITY_DAYS = 6  # market medians move slowly: about 17 requests a week, not on every refresh
+
+
+def run_communities(client):
+    """False when the budget or a rate limit stopped it; the next run starts it again."""
+    pool = _get_pool()
+    with pool.connection() as conn:
+        if conn.execute("select 1 from propai_sync_state where job='communities' and done and updated_at > now() - make_interval(days => %s)",
+                        (COMMUNITY_DAYS,)).fetchone():
+            return True
+        state(conn, "communities")
+        used = state(conn, "_budget")[4]
+    for kind, beds in COMMUNITY_HOMES:
+        page, more = 1, True
+        while more:
+            if used >= BUDGET:
+                print(f"communities: request budget {BUDGET} reached, stopping (re-run to resume)")
+                return False
+            resp = client.get("/data/masterprojects", params={"property_type": kind, "number_of_bedrooms": beds, "page_size": 100, "page": page})
+            used += 1
+            if resp.status_code != 429:
+                resp.raise_for_status()
+            body = {} if resp.status_code == 429 else resp.json()
+            with pool.connection() as conn:
+                conn.execute("update propai_sync_state set requests_used=%s, updated_at=now() where job='_budget'", (used,))
+                if resp.status_code == 429:
+                    print("communities: rate limited (429), stopping; re-run later")
+                    return False
+                conn.cursor().executemany(
+                    "insert into propai_raw(dataset,row_key,payload) values ('communities',%s,%s) "
+                    "on conflict (dataset,row_key) do update set payload=excluded.payload, fetched_at=now()",
+                    [("|".join((r["area_name_prop_ai"] or "", r["master_project_prop_ai"] or "", kind, beds)),
+                      json.dumps({**r, "property_type": kind, "number_of_bedrooms": beds}, default=str)) for r in rows_of(body)])
+            more = bool((body.get("pagination") or {}).get("has_next"))
+            page += 1
+    with pool.connection() as conn:
+        conn.execute("update propai_sync_state set done=true, updated_at=now() where job='communities'")
+    return True
+
+
 if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if not a.startswith("--")] or list(JOBS)
     with _get_pool().connection() as c:
@@ -164,6 +209,9 @@ if __name__ == "__main__":
     with httpx.Client(base_url=os.getenv("PROPAI_BASE_URL", "https://dev-api.prop-ai.de"), timeout=120,
                       headers={"x-api-key": os.environ["PROPAI_API_KEY"], "Accept": "application/json"}) as cl:
         for j in args:
+            if j == "communities":
+                print("communities:", "up to date" if run_communities(cl) else "unfinished")
+                continue
             run(j, cl, probe="--probe" in sys.argv)
             if j == "brokers" and "--probe" not in sys.argv:   # idempotent, so safe after a partial run too
                 with _get_pool().connection() as c:

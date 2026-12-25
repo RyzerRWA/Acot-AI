@@ -51,6 +51,7 @@ def test_refresh_backfills_after_sync_and_preserves_synced_data(monkeypatch, emb
         state=lambda *_: (None, None, None, None, 0),
         run=lambda job, _: events.append(("sync", job)),
         run_status=lambda _: events.append(("status", None)) or True,
+        run_communities=lambda _: True,
     )
     conn = SimpleNamespace(execute=execute)
     monkeypatch.setattr(mr, "_sync", lambda: sync)

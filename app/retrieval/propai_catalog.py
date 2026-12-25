@@ -1061,10 +1061,14 @@ def agent_projects(
     if filters.get("offplan_only") and not filters.get("ready_only"):
         parts.append("upper(coalesce(development_status, '')) = any(%s)")
         params.append(list(_OFF_PLAN_STATUSES))
-    for key, op in (("handover_year_min", ">="), ("handover_year_max", "<=")):
-        if filters.get(key) is not None:  # end_date 0001-01-01 is a placeholder, not a handover
-            parts.append(f"end_date >= date '1990-01-01' and extract(year from end_date) {op} %s")
-            params.append(int(filters[key]))
+    first, last = filters.get("handover_year_min"), filters.get("handover_year_max")
+    if first is not None or last is not None:
+        # end_date 0001-01-01 is a placeholder, not a handover.
+        parts.append("end_date >= make_date(%s, 1, 1)")
+        params.append(int(first) if first is not None else 1990)
+        if last is not None:
+            parts.append("end_date < make_date(%s, 1, 1)")
+            params.append(int(last) + 1)
     if filters.get("ready_only") and verify_scope:
         parts.append(
             "(status_group = 'Completed' or development_status = 'FINISHED' "
@@ -1139,8 +1143,9 @@ def agent_projects(
         project_key = "location_key" if by_location else "name"
         band_having = f"having {' and '.join(having)}" if having else ""
         band_join = (
-            f"join (select upper({sale_key}) as band_key, {median} as band_price from propai_sales "
-            f"where {' and '.join(band_where)} group by 1 {band_having}) band "
+            # materialized: otherwise a narrow project filter (one handover year) recomputes these medians per project, for minutes
+            f"join (with b as materialized (select upper({sale_key}) as band_key, {median} as band_price from propai_sales "
+            f"where {' and '.join(band_where)} group by 1 {band_having}) select * from b) band "
             f"on band.band_key = upper(propai_projects.{project_key})"
         )
         band_select = ", band_price"

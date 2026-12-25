@@ -34,6 +34,9 @@ _OTHER_ACTION = re.compile(
 _DISPLAYED = re.compile(r"\b(?:these|those|them|your shortlist|on screen)\b", re.I)
 _DEVELOPER_ONLY = re.compile(r"\b(?!ready\b|plan\b|resale\b|cash\b)[a-z][a-z0-9]*-only\b|\b(?:only by|developed by)\b", re.I)
 _EXCLUSIVE_CAP = re.compile(r"\b(?:under|below|less than)\s+(?:AED\s*)?\d", re.I)
+# "hand over in 2027" is a date, not a price floor.
+OVER = r"(?<!hand[ -])(?<!hands[ -])(?<!handed[ -])(?<!handing[ -])over"
+PRICE_ABOVE = re.compile(rf"\b(?:above|{OVER}|starting)\b", re.I)
 _LOCATION = re.compile(
     r"\b(?:in|within|at)\s+(.+?)(?=\s+(?:under|below|up to|at most|above|over|with|instead|please)\b|"
     r"\s+(?:in\s+(?:the\s+)?(?:last|past|next|Q[1-4]|20\d{2}|January|February|March|April|May|June|July|August|September|October|November|December)\b)|"
