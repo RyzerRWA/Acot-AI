@@ -162,3 +162,40 @@ def test_any_status_judges_each_project_by_its_own_status(monkeypatch):
     assert tools._missing_details(offplan, "any") == []  # off-plan needs no rents
     assert tools._missing_details(ready, "any")  # ready needs rents and a yield
     assert tools._missing_details({**ready, "rent_contracts": 12, "gross_yield_pct": 6.5}, "any") == []
+
+
+def test_agent_answers_from_what_it_found_when_time_runs_out_never_the_old_pipeline(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace as NS
+    import app.agent.loop as loop
+
+    def reply(content=None, calls=None):
+        return NS(choices=[NS(message=NS(content=content, tool_calls=calls))])
+
+    calls = {"n": 0}
+
+    async def fake_chat(llm, messages, tools=True):
+        calls["n"] += 1
+        if calls["n"] == 1:  # first round asks for a tool
+            return reply(calls=[NS(id="c1", function=NS(name="records_query", arguments="{}"))])
+        if tools:  # the next round never comes back in time
+            raise TimeoutError
+        return reply("**Median rent: AED 85,500.**")  # closing answer, no tools
+
+    async def fake_tool(name, args, ctx):
+        ctx.setdefault("seen_numbers", set()).add(85500)
+        return {"ok": True, "median_rent_aed": 85500}
+
+    monkeypatch.setattr(loop, "_chat", fake_chat)
+    monkeypatch.setattr(loop, "run_tool", fake_tool)
+    monkeypatch.setattr(loop, "unsupported_numbers", lambda answer, ctx: [])
+    memory = NS(turns=[], turn_total=0)
+    done = asyncio.run(loop.run_agent("1-bed rent in Dubai Marina?", memory, object()))
+    assert done and "85,500" in done["answer"]
+
+    async def always_fails(llm, messages, tools=True):
+        raise RuntimeError("model unavailable")
+
+    monkeypatch.setattr(loop, "_chat", always_fails)
+    done = asyncio.run(loop.run_agent("1-bed rent in Dubai Marina?", memory, object()))
+    assert done and done["answer"].startswith(loop.WAIT_REPLY)

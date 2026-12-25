@@ -8281,6 +8281,8 @@ async def _prepare_acot_turn(question, components, *, semantic_decision=None, in
         llm = _llm_client_from(memory, components)
         if llm is not None and hasattr(llm, "client"):
             done = await agent.run_agent(input_question or question, memory, llm)
+            if not done:  # the chatbot never uses the old pipeline
+                return _fast_answer(question, agent.WAIT_REPLY)
             if done:
                 turn = _fast_answer(question, done["answer"], projects=done["projects"])
                 turn.update(advice_kind="agent", action_status="verified", agent_tools=done["tools"])

@@ -400,8 +400,42 @@ def _shown_projects(answer: str, ctx: dict) -> list[dict]:
     return out[:12]
 
 
+WAIT_REPLY = ("I'm gathering the latest DLD figures for this. Ask me again in a moment, or name the area, project "
+              "or budget and I'll give you a focused answer.")
+CLOSING_SECONDS = 15
+
+
+class _NoAnswer(Exception):
+    pass
+
+
+async def _closing_answer(llm, messages: list, ctx: dict) -> str:
+    """The agent ran out of time or hit an error: answer once more, without tools, from what it already found.
+    The chatbot never hands a turn to the old pipeline."""
+    answered = {m.get("tool_call_id") for m in messages if m.get("role") == "tool"}
+    kept = [m for m in messages
+            if not (m.get("role") == "assistant" and m.get("tool_calls")
+                    and any(c["id"] not in answered for c in m["tool_calls"]))]
+    if not any(m.get("role") == "tool" for m in kept):
+        return WAIT_REPLY
+    kept.append({"role": "user", "content": "Answer the question now from the tool results above only, following "
+                                            "the answer rules. Leave out anything the results do not cover."})
+    try:
+        response = await asyncio.wait_for(_chat(llm, kept, tools=False), CLOSING_SECONDS)
+        answer = format_aed((response.choices[0].message.content or "").strip())
+    except Exception:
+        log.warning("agent closing answer failed", exc_info=True)
+        return WAIT_REPLY
+    if not answer:
+        return WAIT_REPLY
+    if (left := unsupported_numbers(answer, ctx)):
+        answer = remove_unverified(answer, left)
+    return answer or WAIT_REPLY
+
+
 async def run_agent(question: str, memory, llm, *, today=None) -> dict | None:
-    """{"answer", "tools", "projects", "seconds"} or None (the old pipeline then answers)."""
+    """{"answer", "tools", "projects", "seconds"}. Always answers: on a timeout or error it answers from what it
+    found so far (never the old pipeline)."""
     from app.answers.turn_resolve import market_today
 
     started = time.monotonic()
@@ -467,9 +501,9 @@ async def run_agent(question: str, memory, llm, *, today=None) -> dict | None:
                     messages.append({"role": "tool", "tool_call_id": call.id,
                                      "content": json.dumps(result, ensure_ascii=False, default=str)[:12000]})
             if not answer:
-                return None
+                raise _NoAnswer
             answer = format_aed(answer)
-            # Code checks the answer once; one rewrite with the exact problems, else the old pipeline answers.
+            # Code checks the answer once; one rewrite with the exact problems.
             problems = rule_problems(answer)
             if (missing := unsupported_numbers(answer, ctx)):
                 problems.append("these numbers are not in any tool result: " + ", ".join(missing[:10]))
@@ -480,9 +514,9 @@ async def run_agent(question: str, memory, llm, *, today=None) -> dict | None:
                               + ". Use only numbers from the tool results; use the calculate tool's results for "
                                 "derived numbers. Keep everything else."}]
                 response = await _chat(llm, messages, tools=False)
-                answer = format_aed((response.choices[0].message.content or "").strip())
-                if not answer:
-                    return None
+                first, answer = answer, format_aed((response.choices[0].message.content or "").strip())
+                if not answer:  # keep the first answer, minus any unverified figures
+                    answer = first
                 if (left := unsupported_numbers(answer, ctx)):
                     # Never fall back for a few unverified figures: remove just those claims, keep the answer.
                     log.warning("agent removed unverified numbers=%s", left[:10])
@@ -491,8 +525,8 @@ async def run_agent(question: str, memory, llm, *, today=None) -> dict | None:
                     log.warning("agent answer still breaks a rule after rewrite: %s", rule_problems(answer))
                     answer = _SELF_CORRECTION_TAIL.split(answer)[0].strip() or answer
     except Exception:
-        log.warning("agent failed; falling back", exc_info=True)
-        return None
+        log.warning("agent ran out of time or failed; answering from what it found", exc_info=True)
+        answer = await _closing_answer(llm, messages, ctx)
     # Records queries become the shared search state, like the query-engine path.
     for item in reversed(used):
         if item["tool"] == "records_query" and item["ok"] and not item["empty"]:

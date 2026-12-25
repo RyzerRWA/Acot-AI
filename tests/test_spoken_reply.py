@@ -443,3 +443,10 @@ def test_stream_acot_starts_speech_after_final_answer_with_suffix_and_coverage(m
     assert "Additional note for you." in llm.prompts[0]
     assert "Verified coverage." in llm.prompts[0]
     assert "PR (" not in llm.prompts[0]
+
+
+def test_spoken_text_is_one_sentence_per_line():
+    from app.answers.spoken import _plain_spoken_text
+
+    text = "**Oxford leads.**\n\nLast 12 months · DLD sales\n\n### Why it stands out\n- Top yield; 10 sales"
+    assert _plain_spoken_text(text) == "Oxford leads. Last 12 months, DLD sales. Why it stands out. Top yield; 10 sales."
