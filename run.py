@@ -31,6 +31,7 @@ from app.answers.intent_route import (
 )
 from app.listings.agent import EARLIER_NAME, ListingAgent, ListingsUnavailable, _ID_TAG as _AGENT_TAG
 from app.llm.client import LLMQueueTimeoutError
+from app.answers.query_rewrite import OVER
 from app.answers.spoken import start_spoken_reply
 from app.answers.public_language import PublicAnswerStream, public_answer_text, public_summary_text
 from app.answers.chat_language import HINDI_CLARIFY, english_search_question, hindi_answer, reply_language
@@ -829,8 +830,12 @@ _READY_ONLY_ASK = re.compile(
     re.I,
 )
 _PRICE_FLOOR_ASK = re.compile(
-    r"\b(?:above|over|starting\s+(?:above|from|at)|greater\s+than|more\s+than)\b",
+    rf"\b(?:above|{OVER}|starting\s+(?:above|from|at)|greater\s+than|more\s+than)\b",
     re.I,
+)
+# "near that budget", "around AED 1M": show prices closest to the cap first, not the cheapest.
+_NEAR_BUDGET_ASK = re.compile(
+    r"\b(?:near|around|close to|about)\s+(?:(?:that|this|my|the|a)\s+)?(?:budget|price|(?:aed\s*)?\d[\d,.]*\s*(?:k|m|million)\b)", re.I,
 )
 _PRICE_CEILING_ASK = re.compile(
     r"\b(?:under|below|up\s+to|max(?:imum)?|no\s+more\s+than|less\s+than)\b",
@@ -1710,7 +1715,14 @@ def _applied_filters(payload, beds, place):
         f"in {place}" if place and str(place).strip().lower() != "dubai" else None,
         f"{'under' if payload.get('exclusive_max_price') else 'at or below'} AED {int(payload['max_price']):,}" if payload.get("max_price") is not None else None,
         f"above AED {int(payload['min_price']):,}" if payload.get("min_price") is not None else None,
+        _handover_label(payload.get("handover_year_min"), payload.get("handover_year_max")),
     ) if b]
+
+
+def _handover_label(first, last):
+    if first and last:
+        return f"handover in {first}" if first == last else f"handover {first} to {last}"
+    return f"handover from {first}" if first else f"handover by {last}" if last else None
 
 
 def _all_in_budget_turn(question, memory=None, decision=None):
@@ -1852,6 +1864,11 @@ def _relax_offer(payload, beds, place):
 _HANDOVER_BOUND = re.compile(
     r"\b(?:hand(?:ing|s|ed)?\s*over|handovers?|complet(?:es|ing|ion)|deliver(?:y|s|ed|ing))\b[^.?!\d]{0,25}?"
     r"\b(no later than|on or before|in or before|later than|earlier than|after|beyond|before|by|until|from)\s+(20\d\d)\b", re.I)
+# One year, "hand over in 2027" or "2027 handover". Ranges ("2027 or 2028", "2027 onwards") are left alone.
+_HANDOVER_YEAR = re.compile(
+    r"\b(?:hand(?:ing|s|ed)?[\s-]*over|handovers?|complet(?:e|es|ing|ion)|deliver(?:y|s|ed|ing)?)"
+    r"(?:\s+(?:dates?|year|is|are|due|expected|planned|scheduled|in|during|of|for|early|mid|late))*\s+(20\d\d)\b"
+    r"(?!\s*(?:or|and|to|-|–|onwards?|\+))|\b(?<!or )(?<!and )(?<!to )(?<!-)(20\d\d)\s+(?:handovers?|completion|delivery)\b", re.I)
 _REMOVE_ASK = re.compile(r"\b(?:remove|exclude|drop|hide|without|filter out|take out|skip|get rid of)\b", re.I)
 
 
@@ -1859,7 +1876,11 @@ def _handover_bound(text: str) -> dict | None:
     """Handover-year range a search follow-up asks for: "remove the ones handing over after 2027" -> {"max": 2027}."""
     match = _HANDOVER_BOUND.search(text or "")
     if not match:
-        return None
+        exact = _HANDOVER_YEAR.search(text or "")
+        if not exact or _REMOVE_ASK.search(text[:exact.start()]) or re.search(r"\bnot\s+$", text[:exact.start()], re.I):
+            return None
+        year = int(exact.group(1) or exact.group(2))
+        return {"min": year, "max": year}
     word, year = match.group(1).lower(), int(match.group(2))
     later = word in {"after", "later than", "beyond"}
     from_year = word == "from"
@@ -1872,7 +1893,9 @@ def _handover_bound(text: str) -> dict | None:
 def _execute_search_from_state(question, conversation_memory, *, more: bool = False, constraint_note=None,
                                page_size=None, preserve_browse=False):
     """Re-run project browse from dialogue_state slots."""
-    from app.answers.query_rewrite import has_exclusive_price_cap, is_fresh_filtered_browse, requires_developer_match
+    from app.answers.query_rewrite import (
+        PRICE_ABOVE, has_exclusive_price_cap, is_fresh_filtered_browse, requires_developer_match,
+    )
     from app.retrieval.propai_catalog import RECENT_SALE_MONTHS, browse_projects_near_budget
 
     if hasattr(conversation_memory, "get_dialogue_state"):
@@ -1902,6 +1925,8 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
     from app.retrieval.propai_catalog import developers_in_question
 
     source = state.get("source_question") or question
+    if not state.get("handover_years") and (years := _handover_bound(source)):
+        state = {**state, "handover_years": years}  # saved with the search, so later pages keep it
     filters_question = source if more else question
     preferences = state.get("search_preferences") or {}
     developers = [] if "developer" in preferences else (
@@ -1936,8 +1961,8 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
         )
         if state.get("search_budget_operator") in {"lt", "lte"}:
             exclusive_cap = state["search_budget_operator"] == "lt"
-        if exclusive_cap or state.get("strict_budget") or state.get("prefer_cheaper") or not re.search(
-            r"\b(?:above|over|starting)\b", str(state.get("source_question") or ""), re.I
+        if exclusive_cap or state.get("strict_budget") or state.get("prefer_cheaper") or not PRICE_ABOVE.search(
+            str(state.get("source_question") or "")
         ):
             payload["max_price"] = budget
             if state.get("strict_budget"):
@@ -1963,7 +1988,8 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
             if isinstance(item, dict) and str(item.get("name") or "").strip()
         ]))
     sort = (
-        "cheapest" if payload.get("max_price") is not None or state.get("prefer_cheaper")
+        "priciest" if payload.get("max_price") is not None and _NEAR_BUDGET_ASK.search(source)
+        else "cheapest" if payload.get("max_price") is not None or state.get("prefer_cheaper")
         else "priciest" if payload.get("min_price") is not None
         else "latest_handover"
     )
@@ -10696,6 +10722,8 @@ async def _execute_plan_action(question, components, decision, *, input_question
         updates["search_budget_operator"] = operator if updates.get("budget_aed") is not None else None
         if updates["search_budget_operator"]:
             updates["strict_budget"] = True
+        if carry:
+            updates["handover_years"] = previous.get("handover_years")
     same_area = str(previous.get("place") or "").casefold() == area[0].casefold()
     if not same_area or action != previous.get("action"):
         # Recent transactions change the task, while the cards previously
@@ -10997,7 +11025,7 @@ async def _compare_search_results(question, decision, search_result):
         return limitation("The linked results don’t verify the comparison’s requested page or filters.")
     scope_fields = {"place": "place", "beds": "beds", "home_type": "search_property_type",
                     "budget_aed": "budget_aed", "ready": "ready_only"}
-    if any(decision.get(field) is not None and decision[field] != scope.get(saved_field)
+    if any(decision.get(field) not in (None, "any") and decision[field] != scope.get(saved_field)
            for field, saved_field in scope_fields.items()):
         return limitation("The linked results don’t verify the comparison’s requested property scope.")
     from app.retrieval.propai_catalog import RECENT_SALE_MONTHS
@@ -11005,6 +11033,19 @@ async def _compare_search_results(question, decision, search_result):
     if (any(decision.get(field) is not None for field in ("year", "month"))
             or decision.get("months") not in (None, RECENT_SALE_MONTHS)):
         return limitation("The linked search doesn’t include comparison evidence for the requested dates.")
+    from app.answers.analytical_context import RENT_COMPARISON_FIELDS
+
+    if ({decision.get("requested_metric"), *(decision.get("requested_metrics") or ())}
+            & (RENT_COMPARISON_FIELDS | {"gross_yield", "gross_rental_yield"})):
+        # Rent and yield need the lease records; the filters were checked above, so only the projects carry over.
+        turn = await _scoped_project_market_comparison(
+            question, ConversationMemory(None),
+            {**decision, "requested_action": "project_comparison", "subject": "shown_projects", "constraints": [],
+             "entities": [], "result_positions": [], "result_page": None, "record_limit": len(projects),
+             "beds": scope.get("beds"), "home_type": scope.get("search_property_type")},
+            pending={"question": question, "options": projects, "missing": None},
+        )
+        return turn or limitation("The linked search doesn’t include comparable evidence for the requested measure.")
     metric = normalize_card_sales_metric(decision.get("requested_metric"), decision.get("requested_metrics") or ())
     attribute = decision.get("attribute")
     size_metrics = {"space", "size", "floor_area", "median_size"}
@@ -11337,6 +11378,7 @@ async def _execute_compound_plan(question, components, actions, *, original_ques
                 else:
                     prepared = await _compare_search_results(action_question, item, linked)
             elif action_index in dependency_sources:
+                from app.answers.area_comparison import areas_in
                 from app.answers.plan_scope import explicit_date_range
                 from app.answers.sales_window import sales_window
                 from app.retrieval.propai_catalog import RECENT_SALE_MONTHS
@@ -11352,6 +11394,10 @@ async def _execute_compound_plan(question, components, actions, *, original_ques
                     prepared = _fast_answer(action_question, "I couldn’t verify project matches for the requested search dates.")
                     prepared["action_status"] = "unverified"
                 else:
+                    if (item["requested_action"] == "search" and item.get("task_relation") == "new" and not item.get("place")
+                            and not any(e.get("kind") in {"area", "project"} for e in item.get("entities") or ())
+                            and not await asyncio.to_thread(areas_in, original_question)):
+                        item["place"] = "Dubai"  # no area named anywhere: search the whole city
                     prepared = await _execute_plan_action(action_question, components, item, input_question=label)
                     if prepared is None:
                         prepared = _fast_answer(action_question, "I couldn’t verify project matches with all the requested search filters.")
