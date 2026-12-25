@@ -7757,7 +7757,6 @@ def _appreciation_comparison(question, areas, trends):
 
 async def _prepare_acot_turn(question, components, *, semantic_decision=None, input_question=None):
     """Prepare a turn; a broker's CRM/claim part carried from a mixed question rides along with the market answer."""
-    components.pop("_carry_companion", None)
     components.pop("_resolved_action", None)  # set per turn by the understanding step
     from app.answers.query_rewrite import active_request
     from app.answers.advice_turn import school_access_note
@@ -7770,8 +7769,14 @@ async def _prepare_acot_turn(question, components, *, semantic_decision=None, in
         if is_fresh_filtered_browse(lookup):
             request = lookup
     coverage_context = {"decision": semantic_decision, "input_question": input_question}
-    prepared = await _prepare_acot_turn_inner(request, components, original_question=question,
-                                             coverage_context=coverage_context)
+    profile = components.get("profile")
+    companion = profile.get("companion") if isinstance(profile, dict) else None
+    try:
+        prepared = await _prepare_acot_turn_inner(request, components, original_question=question,
+                                                 coverage_context=coverage_context)
+    finally:
+        if companion:  # the broker step takes it so sub-turns don't ask twice; a retry of this question needs it back
+            profile["companion"] = companion
     decision = coverage_context.get("decision") or {}
     from app.answers.semantic_contract import execution_summary
 
@@ -7812,7 +7817,7 @@ async def _prepare_acot_turn(question, components, *, semantic_decision=None, in
         recall = render_recall(components.get("conversation_memory"), decision)
         prepared["companion_suffix"] = "\n\n".join(filter(None, (prepared.get("companion_suffix"), recall)))
     prepared["question"] = question
-    carry = components.pop("_carry_companion", None)
+    carry = coverage_context.get("carry_companion")
     if carry and not prepared.get("broker_companion"):
         prepared["broker_companion"] = carry
         prepared["companion_suffix"] = f"**For you:** {carry['answer']}" if carry.get("answer") else ""
@@ -11647,6 +11652,35 @@ def _forget_previous_task(memory):
     memory.project_browse = None
 
 
+_OWN_LEADS = re.compile(r"\b(?:leads?|buyers?|clients?|customers?|investors?|pipeline|crm|introductions?|intros?|claims?|claimed)\b", re.I)
+
+
+async def _broker_companion_turn(question, components, coverage_context, timing_ms, ask_started):
+    """Answer from the CRM data Nest sent in profile.companion (this question only). None means the market answers;
+    a mixed question's broker part waits in coverage_context for _prepare_acot_turn to add."""
+    profile = components.get("profile") or {}
+    companion = profile.get("companion") if isinstance(profile, dict) else None
+    if ((components.get("audience") or "buyer") != "broker" or not isinstance(companion, dict)
+            or not companion.get("kind")):
+        return None
+    from app.answers.broker_companion import prepare_companion_turn
+
+    try:
+        prepared = await prepare_companion_turn(question, components, companion)
+    except Exception:  # a market question must still get its answer
+        logging.getLogger("acot.chat").exception("Broker companion step failed")
+        return None
+    prepared["timing_ms"] = timing_ms
+    prepared["ask_started"] = ask_started
+    broker_part = prepared.get("broker_companion") or {}
+    if not broker_part.get("market") and not broker_part.get("alsoMarket"):
+        return prepared
+    profile.pop("companion", None)
+    if not broker_part.get("market"):
+        coverage_context["carry_companion"] = broker_part
+    return None
+
+
 async def _prepare_acot_turn_inner(
     question,
     components,
@@ -11758,6 +11792,20 @@ async def _prepare_acot_turn_inner(
             sales.update(timing_ms=timing_ms, ask_started=ask_started, rag_chain=rag_chain,
                          conversation_memory=conversation_memory)
             return sales
+
+    # The broker's own leads come first: the market planner below can't see them, so it asks which part of a question
+    # like "which leads can I contact, with what budget?" to answer. Without a word about leads, a reply to a pending
+    # market question and a repair whose first answer was rejected go to the market first.
+    market_first = (pending_project_sales or getattr(conversation_memory, "pending_project_comparison", None)
+                    or state.get("pending_action") or components.get("_reviewed_route"))
+    if _OWN_LEADS.search(question) or not market_first:
+        broker_turn = await _broker_companion_turn(question, components, coverage_context, timing_ms, ask_started)
+        if broker_turn is not None:
+            return broker_turn
+        if market_part := (coverage_context.get("carry_companion") or {}).get("marketQuestion"):
+            # Plan only the market half: the planner rejects a question whose other half is about leads it can't see.
+            question = original_question = market_part
+            coverage_context.update(decision=None, input_question=market_part)
 
     from app.answers.turn_resolve import coalesce_shown_comparison, requested_actions, resolve_contextual_turn, single_action_decision
 
@@ -12047,26 +12095,10 @@ async def _prepare_acot_turn_inner(
             "audience": components.get("audience") or "buyer",
         }
 
-    # Nest agent Ask ACOT: CRM / claim / intro data in profile.companion (this question only).
-    profile = components.get("profile") or {}
-    companion = profile.get("companion") if isinstance(profile, dict) else None
-    if (
-        (components.get("audience") or "buyer") == "broker"
-        and isinstance(companion, dict)
-        and companion.get("kind")
-    ):
-        from app.answers.broker_companion import prepare_companion_turn
-
-        prepared = await prepare_companion_turn(question, components, companion)
-        prepared["timing_ms"] = timing_ms
-        prepared["ask_started"] = ask_started
-        broker_part = prepared.get("broker_companion") or {}
-        if not broker_part.get("market") and not broker_part.get("alsoMarket"):
-            return prepared
-        components.setdefault("profile", {}).pop("companion", None)
-        # Mixed question: run the market answer below, then add the broker's own part after it.
-        if broker_part.get("alsoMarket") and not broker_part.get("market"):
-            components["_carry_companion"] = broker_part
+    # A reply to a pending market question skipped the broker step above; it still gets it when no plan answered.
+    broker_turn = await _broker_companion_turn(question, components, coverage_context, timing_ms, ask_started)
+    if broker_turn is not None:
+        return broker_turn
 
     # Calculations on the buyer's own numbers, laws, privacy/trust worries, "check your math" and "what have I
     # told you" are questions to answer, not searches: before every search path (ACOT QA R03/R04/R08-R10/R25).
@@ -13554,11 +13586,19 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
                 prepared.get("advice_kind") in {"project_information_clarification", "buying_costs"}
                 or prepared.get("comparison_has_internal_evidence") and status["verdict"] in {"PASS", "VALID_LIMITATION"}
             )
+            # A broker's question about their own leads has no answer in DLD records or on the web.
+            broker_part = prepared.get("broker_companion") or {}
+            crm_turn = bool(broker_part) and not broker_part.get("alsoMarket")
             # An answer carrying our own brochure / floor-plan cards is never swapped for a web or DLD answer.
             ours = any(d.get("document_type") == "official_document" for d in (prepared or {}).get("documents") or [])
-            if not preserve_answer and not ours and (rescued := await _dld_query_rescue(question, memory, working, language, status, answer)):
+            # A mixed question's fallback can only answer the market half, so it is asked that half and says so.
+            market_half = broker_part.get("alsoMarket") and broker_part.get("marketQuestion")
+            if not preserve_answer and not ours and not crm_turn and (rescued := await _dld_query_rescue(market_half or question, memory, working, language, status, answer)):
                 prepared, answer, status = rescued
-            if not preserve_answer and not ours and (searched := await _public_search_turn(question, memory, working, language, status, answer)):
+                if market_half:
+                    answer += ("\n\nआपकी लीड्स वाला हिस्सा मैं जाँच नहीं सका। कृपया उसे अलग से पूछें।" if language == "hi" else
+                               "\n\nI couldn’t check the part about your leads. Please ask that on its own.")
+            if not preserve_answer and not ours and not crm_turn and (searched := await _public_search_turn(question, memory, working, language, status, answer)):
                 identity = ((prepared or {}).get("retrieval_result") or {}).get("_project_identity")
                 prepared, answer, status = searched
                 if identity and prepared.get("retrieval_result"):  # a web answer about a project we hold keeps it in context
@@ -13589,8 +13629,11 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
 
             answer = limitation(prepared, status.get("stage"), language)
             timings = prepared.get("timing_ms") or {}
+            broker_part = prepared.get("broker_companion") or {}
             prepared = _fast_answer(question, answer)
             prepared["timing_ms"] = timings
+            if broker_part and not broker_part.get("alsoMarket"):
+                prepared["broker_companion"] = {"source": broker_part.get("source")}  # not a market answer
             prepared["advice_kind"] = "validation_limitation"
         prepared.update(question=question, conversation_memory=memory, fast_answer=answer, use_fast=True)
         prepared["response_judge_status"] = status
