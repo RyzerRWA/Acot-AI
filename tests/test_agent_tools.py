@@ -199,3 +199,35 @@ def test_agent_answers_from_what_it_found_when_time_runs_out_never_the_old_pipel
     monkeypatch.setattr(loop, "_chat", always_fails)
     done = asyncio.run(loop.run_agent("1-bed rent in Dubai Marina?", memory, object()))
     assert done and done["answer"].startswith(loop.WAIT_REPLY)
+
+
+def test_communities_the_answer_names_get_cards_projects_and_dubai_do_not(monkeypatch):
+    import app.agent.loop as loop
+    import app.answers.area_comparison as area_comparison
+    import app.retrieval.propai_catalog as catalog
+
+    canonical = {"jvc": "Jumeirah Village Circle", "dubai marina": "Dubai Marina", "marina gate": "Marina Gate 1",
+                 "dubai": "Dubai", "business bay": "Business Bay", "jumeirah lakes towers": "Jumeirah Lakes Towers"}
+    official = {"Jumeirah Village Circle": "AL BARSHA SOUTH FOURTH", "Dubai Marina": "MARSA DUBAI",
+                "Business Bay": "BUSINESS BAY", "Jumeirah Lakes Towers": "AL THANYAH FIFTH"}
+    monkeypatch.setattr(catalog, "resolve_dubai_place", lambda t: canonical.get(t.casefold()))
+    monkeypatch.setattr(area_comparison, "official_area", lambda n: official.get(n))
+    ctx = {"place_names": ["Dubai Marina", "JVC", "Marina Gate", "Dubai", "Business Bay", "Jumeirah Lakes Towers"]}
+    answer = "**JVC rents are lower than Dubai Marina and JLT.** Marina Gate leads in Dubai."
+    cards = loop._shown_communities(answer, ctx, projects=[])
+    # answer order; short forms count; projects, "Dubai" and places not named get no card
+    assert [c["name"] for c in cards] == ["Jumeirah Village Circle", "Dubai Marina", "Jumeirah Lakes Towers"]
+    assert cards[1]["official_area"] == "MARSA DUBAI"
+
+
+def test_a_named_project_cluster_shows_its_projects_cards(monkeypatch):
+    import app.agent.loop as loop
+    import app.answers.area_comparison as area_comparison
+    import app.retrieval.propai_catalog as catalog
+
+    rows = [{"name": "Creek Beach - Breeze", "key": "B"}, {"name": "Creek Beach - Surf", "key": "S"},
+            {"name": "Creek Beachfront Villas", "key": "X"}]
+    monkeypatch.setattr(area_comparison, "official_area", lambda n: None)
+    monkeypatch.setattr(catalog, "agent_projects", lambda args, limit: (rows, len(rows)))
+    cards = loop._shown_projects("**Creek Beach offers a walkable lifestyle.**", {"place_names": ["Creek Beach"]})
+    assert [c["key"] for c in cards] == ["B", "S"] and all("_at" not in c for c in cards)

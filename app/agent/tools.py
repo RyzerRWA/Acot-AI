@@ -823,6 +823,21 @@ def _register_calculate():
 _register_calculate()
 
 
+def _note_places(ctx: dict, args: dict, result: dict) -> None:
+    """Community / area names a tool was asked about or returned; shown as cards only if the answer names them."""
+    names = ctx.setdefault("place_names", [])
+    found = [args.get("place"), args.get("community"), *(args.get("places") or []), *(args.get("areas") or [])]
+    for row in (result.get("areas") or []) if isinstance(result, dict) else []:
+        if isinstance(row, dict):
+            found.append(row.get("place") or row.get("area"))
+    for row in (result.get("projects") or []) if isinstance(result, dict) else []:
+        if isinstance(row, dict):
+            found.append(row.get("community"))
+    for name in found:
+        if isinstance(name, str) and name.strip() and name.strip() not in names:
+            names.append(name.strip())
+
+
 async def run_tool(name: str, args: dict, ctx: dict) -> dict:
     """Run one tool; a failure comes back as {"ok": False, "error": ...} so the agent can try another way."""
     import logging
@@ -840,6 +855,7 @@ async def run_tool(name: str, args: dict, ctx: dict) -> dict:
     except Exception as exc:
         logging.getLogger("acot.agent").warning("tool %s failed", name, exc_info=True)
         return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+    _note_places(ctx, args or {}, result)
     if name not in {"public_search", "remember", "calculate", "shown_list"}:
         ctx["database_checked"] = True
         if result.get("empty"):

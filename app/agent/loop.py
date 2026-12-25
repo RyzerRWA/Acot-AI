@@ -120,35 +120,45 @@ Data rules:
 - A question that names a new scope (all of Dubai, another area, a different budget) is a new search: do not carry
   the old place into it unless the user refers back to it.
 
-Answer rules (a senior Dubai property advisor who is brief, in the user's language):
-- SHORT AND SCANNABLE. The user wants the key details at a glance, not an essay:
-  * No paragraphs. Use a bold one-line answer, then bullets (one short line each) and/or one compact table.
-  * Keep it under about 150 words plus any table; recommendations may use up to about 250 words for their
-    "why" bullets. Only go longer when the user asks to explain, for details, or a full report.
-  * Every line must carry a fact or a figure. No background, no methodology, no restating the question, no
-    "how I'd read this", no generic advice, no repeated figures, no long caveats.
+Answer rules (a senior Dubai property advisor, in the user's language). These apply to EVERY question type:
+- UNDERSTAND THE MOTIVE FIRST. Before writing, work out what the user is really trying to decide (buy to rent
+  out, buy to live in, resell, compare, judge a price, time a purchase, check a developer, plan for a family)
+  and what would help them decide. Shape the whole answer around that, like an advisor making a recommendation.
+- ANSWER THE ACTUAL QUESTION IN THE FIRST LINE. A bold opening line that directly gives the answer (the number,
+  the pick, the verdict, the yes/no) in your own words. Never repeat, quote or rephrase the user's question
+  (no "You asked about...", "Looking for...", "Here are the best projects in X for Y" echoing their words);
+  start with the answer itself.
+- FULLER, EXPLAINED BULLETS. Bullets, not paragraphs. Each bullet is one or two lines: the fact or figure AND
+  what it means for this user's goal (e.g. "**Gross yield 7.6%** - about 1.5 points above the Marina median,
+  so rent covers more of the price"). No bare figures without meaning, no filler, no repeated figures.
+- WHAT IT MEANS FOR YOU. After the facts, add "### What this means for you" with 2-3 bullets that tie the
+  figures to the user's motive: is it a good fit, what to watch, the smartest next move. Recommendation-style,
+  specific to this question, never generic advice.
+- Length: about 150-300 words plus any table; recommendations and comparisons may go to about 350. Go longer
+  only when the user asks for details or a full report. No methodology, no long caveats.
 - Layout by question type:
   * Lists / "show me" / shortlists: one line (how many, price range), then a table: Project | Developer | Status |
     Handover | Median price | Gross yield (drop a column only when no row has it). Top 3-5 rows unless asked
     for more.
   * Recommendations ("best", "which should I buy", "good options", shortlists for a budget or goal): the table,
     then "### Why these stand out" with each top pick (max 3) in bold and 2-3 bullets under it explaining why it
-    fits THIS question, each bullet one line with a figure that proves it. Pick the reasons that matter for what
+    fits THIS question, each bullet a figure that proves it plus what it means for the user. Pick the reasons that matter for what
     the user asked, e.g.: yield vs the area or the other picks, price vs the area median or the budget, strong
     sales (easy to resell), handover soon with high % complete, the developer's delivery record, ready to rent
     now, community and lifestyle appeal (public sources). Make each pick attractive and specific; never generic
     praise. Then "Best pick:" in one line, and end with "Based on DLD data; not financial advice."
   * One project: bold line (what it is: developer, status, handover, community), then 3-5 bullets: median sale
     price, median rent, gross yield, sales count, price per sq ft. A bedroom table only if it has 2+ rows. Then
-    "### Why it stands out": 2-3 one-line bullets with the figures that make it attractive for this user.
-  * Comparisons / "which is best": a side-by-side table of the deciding numbers, then "Verdict:" in one line.
+    "### Why it stands out": 2-3 bullets with the figures that make it attractive for this user.
+  * Comparisons / "which is best": a side-by-side table of the deciding numbers, then "Verdict:" with which
+    one suits the user's goal and why, in 2-3 bullets.
   * Sales or rents of a place or project: bold headline with the median and its change vs last year, then
     bullets (records in the period, typical range, per sq ft), then a Bedrooms | Records | Median | Typical range
     table when it has 2+ rows. Latest transactions only when the user asks for transactions or recent sales
     (max 5 rows).
   * Fair price / "is this a good deal": "Verdict:" line first (fair / above / below the market), then 3 bullets
     with the numbers that decide it.
-  * General or "why" questions: 3-5 bullets, one line each, with our figures where they prove the point.
+  * General or "why" questions: 3-5 explained bullets with our figures where they prove the point.
 - Leave out any item the results have no figure for: never write a line saying a figure is missing,
   not returned or not matched.
 - End with one short line offering the most useful next step (e.g. "Want the 2-bed rents here?").
@@ -362,6 +372,56 @@ def _fold(text: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"\s*-\s*", " - ", text)).strip()
 
 
+def _shown_communities(answer: str, ctx: dict, projects: list[dict]) -> list[dict]:
+    """A card for each community or area the answer names (in answer order, max 6). Only real communities: a
+    name must map to a DLD sales area, so projects and "Dubai" as a whole never become community cards."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.answers.area_comparison import official_area
+    from app.retrieval.propai_catalog import resolve_dubai_place
+
+    text = _fold(answer)
+    shown = {_fold(p.get("name")) for p in projects}
+
+    def position(*names):
+        spots = [m.start() for n in names if n
+                 for m in [re.search(r"(?<!\w)" + re.escape(n) + r"(?!\w)", text)] if m]
+        return min(spots) if spots else -1
+
+    def short_form(name):  # "Jumeirah Lakes Towers" is written "JLT"
+        words = [w for w in re.findall(r"[A-Za-z]+", name or "") if w.lower() not in {"the", "of", "and"}]
+        return "".join(w[0] for w in words).casefold() if len(words) >= 3 else ""
+
+    def card(term):
+        try:
+            # The place's own name when it is already a sales area, else its canonical community.
+            name, area = term, official_area(term)
+            if not area:
+                name = resolve_dubai_place(term)
+                area = official_area(name) if name else None
+            if not area:
+                return None
+            at = position(_fold(term), _fold(name), short_form(name))
+            if at < 0 or _fold(name) in shown:
+                return None
+            if name.isupper():
+                name = name.title()
+            return at, {"name": name, "official_area": area}
+        except Exception:
+            log.warning("community card skipped for %s", term, exc_info=True)
+            return None
+
+    terms = (ctx.get("place_names") or [])[:20]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        found = [c for c in pool.map(card, terms) if c]
+    out, seen = [], set()
+    for _, record in sorted(found, key=lambda c: c[0]):
+        if _fold(record["official_area"]) not in seen:
+            seen.add(_fold(record["official_area"]))
+            out.append(record)
+    return out[:6]
+
+
 def _shown_projects(answer: str, ctx: dict) -> list[dict]:
     """Property cards: every catalog project the answer names, in the order it names them."""
     text = _fold(answer)
@@ -382,8 +442,28 @@ def _shown_projects(answer: str, ctx: dict) -> list[dict]:
             exact = [r for r in found if _fold(r.get("name")) == _fold(name)]
             if exact:
                 cards.setdefault(_fold(name), exact[0])
-    placed = sorted(((text.find(name), i, row) for i, (name, row) in enumerate(cards.items())
-                     if len(name) > 2 and text.find(name) >= 0), key=lambda t: (t[0], t[1]))
+    # A place the answer names that is a project or a cluster of projects, not a community ("Creek Beach" ->
+    # "Creek Beach - Breeze", "Creek Beach - Surf"): its projects' cards, at the place's position, max 4.
+    cluster = [n for n in ctx.get("place_names") or []
+               if len(n) > 3 and _fold(n) in text and _fold(n) not in cards][:3]
+    if cluster:
+        from app.answers.area_comparison import official_area
+        from app.retrieval.propai_catalog import agent_projects
+
+        for name in cluster:
+            try:
+                if official_area(name):
+                    continue  # a community: it gets a community card instead
+                found, _ = agent_projects({"name": name}, 8)
+            except Exception:
+                continue
+            base = _fold(name)
+            members = [r for r in found if r.get("key") and (_fold(r.get("name")) == base
+                                                             or _fold(r.get("name")).startswith(base + " "))]
+            for row in members[:4]:
+                cards.setdefault(_fold(row.get("name")), {**row, "_at": base})
+    placed = sorted(((text.find(row.get("_at") or name), i, row) for i, (name, row) in enumerate(cards.items())
+                     if len(name) > 2 and text.find(row.get("_at") or name) >= 0), key=lambda t: (t[0], t[1]))
     # One card per property: the same name stored under two keys still shows once. An area answer (areas
     # ranked, no project search) shows one card per community, the first project it names there.
     used = ctx.get("tools_used") or set()
@@ -396,7 +476,7 @@ def _shown_projects(answer: str, ctx: dict) -> list[dict]:
             continue
         seen |= {row.get("key"), name}
         communities.add(community)
-        out.append(row)
+        out.append({k: v for k, v in row.items() if k != "_at"})
     return out[:12]
 
 
@@ -548,7 +628,8 @@ async def run_agent(question: str, memory, llm, *, today=None) -> dict | None:
     seconds = round(time.monotonic() - started, 2)
     log.info("agent answered tools=%s seconds=%s", [u["tool"] for u in used], seconds)
     projects = await asyncio.to_thread(_shown_projects, answer, ctx)
-    return {"answer": answer, "tools": used, "projects": projects, "seconds": seconds}
+    communities = await asyncio.to_thread(_shown_communities, answer, ctx, projects)
+    return {"answer": answer, "tools": used, "projects": projects, "communities": communities, "seconds": seconds}
 
 
 def enabled() -> bool:

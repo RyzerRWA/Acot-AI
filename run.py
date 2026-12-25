@@ -8293,6 +8293,8 @@ async def _prepare_acot_turn(question, components, *, semantic_decision=None, in
                 if done["projects"]:
                     # The app draws property cards (linked to each project page) only for card response types.
                     turn["structured_summary"]["show_project_cards"] = True
+                if done.get("communities"):  # a card for each community the answer names
+                    turn["structured_summary"]["community"] = done["communities"]
                 if (carry := components.pop("_carry_companion", None)):  # the CRM half of a mixed question
                     turn["broker_companion"] = carry
                     turn["companion_suffix"] = f"**For you:** {carry['answer']}" if carry.get("answer") else ""
