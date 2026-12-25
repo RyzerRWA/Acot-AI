@@ -243,12 +243,13 @@ def build_agents_narrative(*, place: str | None, count: int) -> str:
 def slots_from_question(question: str | None) -> dict[str, Any]:
     """Parse common slots for the understood line (no DB)."""
     from app.answers.intent_route import extract_place, parse_bedrooms, parse_budget_aed
+    from app.answers.query_rewrite import PRICE_ABOVE
 
     text = question or ""
     beds = parse_bedrooms(text)
     budget = parse_budget_aed(text)
     under = bool(re.search(r"\b(?:under|below|up\s+to|max(?:imum)?)\b", text, re.I))
-    above = bool(re.search(r"\b(?:above|over|starting)\b", text, re.I))
+    above = bool(PRICE_ABOVE.search(text))
     return {
         "place": extract_place(text),
         "beds": beds[0] if beds else None,

@@ -1594,6 +1594,7 @@ def _is_project_browse_question(question: str | None) -> bool:
 def _filter_aware_browse_intro(question, projects, structured_summary) -> str | None:
     """Open with matching count (ready / beds / place / budget) — no Understood line."""
     from app.answers.intent_route import parse_bedrooms, parse_budget_aed, extract_place
+    from app.answers.query_rewrite import PRICE_ABOVE
 
     text = question or ""
     place = (
@@ -1607,7 +1608,7 @@ def _filter_aware_browse_intro(question, projects, structured_summary) -> str | 
         asked_max = budget
     ready = bool(re.search(r"\b(?:ready(?:\s+only)?|only\s+ready|completed)\b", text, re.I))
     under = bool(re.search(r"\b(?:under|below|up\s+to|max(?:imum)?)\b", text, re.I))
-    above = bool(re.search(r"\b(?:above|over|starting)\b", text, re.I))
+    above = bool(PRICE_ABOVE.search(text))
     # Place-only browse keeps the plain "I found N projects in X" opener.
     if not (beds or budget is not None or ready or structured_summary.get("budget_miss")):
         return None
