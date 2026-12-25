@@ -8,7 +8,9 @@ from datetime import timedelta
 from decimal import Decimal
 import re
 
-from app.answers.compound_inputs import _money, _unique
+from app.answers.compound_inputs import _SCALE, _money, _unique
+from app.answers.public_language import wants_one_sentence
+from app.answers.regulations import BUYER_DLD_FEE_PCT
 
 _DLD_URL = 'https://dubailand.gov.ae/en/eservices/property-sale-registration'
 _REGISTRATION = re.compile(
@@ -60,6 +62,54 @@ def fee_premise(text):
             f'- Price plus buyer’s published share: **{fmt(price + buyer)}**. If the buyer agrees to pay both shares: **{fmt(price + total)}**.\n\n'
             'These are conditional subtotals, not a complete budget. Confirm the current fee schedule, contractual allocation, trustee charges, brokerage/VAT and other closing costs. '
             f'[DLD sale registration]({_DLD_URL}).')
+
+
+_COSTS_ASK = re.compile(
+    r'\b(?:costs?|fees|charges)\b.{0,20}\bon top\b|'
+    r'\b(?:all|total|extra|additional|other|closing|buying|purchase|hidden|upfront)\s+(?:the\s+|of\s+the\s+)?'
+    r'(?:extra\s+|additional\s+|other\s+|closing\s+)?(?:costs|fees|charges)\b', re.I)
+_COSTS_OTHER = re.compile(
+    r'\b(?:mortgage\w*|loans?|financ\w*|off[- ]plan|rent\w*|leas\w*|yields?|roi|compare|versus|vs|find|show me|recommend|'
+    r'sell\w*|land|plots?|commercial|offices?|shops?|retail|gift|inherit\w*|service charges?|visa|'
+    r'budget|all[- ]in|including|inclusive)\b', re.I)
+
+
+def buying_costs(text):
+    """(answer, evidence) for the costs on top of one stated ready-home price, bought in cash."""
+    if (not _COSTS_ASK.search(text) or not re.search(r'\b(?:buy|buying|purchas(?:e|ing))\b', text, re.I)
+            or _COSTS_OTHER.search(text) or wants_one_sentence(text)):
+        return None
+    amounts = {Decimal(m['price'].replace(',', '')) * _SCALE.get((m['price_scale'] or '').lower(), 1)
+               for m in re.finditer(_money('price'), text, re.I)}
+    prices = [amount for amount in amounts if amount >= 100_000]  # smaller numbers are bedrooms, sizes or years
+    if len(prices) != 1:
+        return None
+    price = prices[0]
+    full = price * BUYER_DLD_FEE_PCT / 100
+    half = full / 2
+    admin = Decimal(520)  # title deed 250, map 250, knowledge 10, innovation 10
+    trustee = Decimal(4000 if price >= 500_000 else 2000) * Decimal('1.05')
+    official = full + admin + trustee
+    agent = price * Decimal('.02') * Decimal('1.05')
+    fmt = lambda n: f'AED {n:,.2f}'.removesuffix('.00')
+    answer = (
+        f'**Budget about {fmt(official + agent)} on top of the {fmt(price)} price.** This assumes a ready home bought in cash, '
+        f'with you paying the full {BUYER_DLD_FEE_PCT}% transfer fee, as buyers usually do, and a 2% agent commission.\n\n'
+        f'- **Dubai Land Department transfer fee ({BUYER_DLD_FEE_PCT}%):** {fmt(full)}. The official split is 2% buyer and 2% seller, '
+        'and the sale contract decides who pays.\n'
+        f'- **Title deed, map, knowledge and innovation fees:** {fmt(admin)}.\n'
+        f'- **Registration trustee, including 5% VAT:** {fmt(trustee)}.\n'
+        f'- **Government and trustee total:** {fmt(official)}, or {fmt(official - half)} if the seller pays their 2%.\n'
+        f'- **Agent commission, 2% plus 5% VAT:** {fmt(agent)}. This rate is customary and negotiable, and applies only if you use an agent.\n\n'
+        f'Price plus these costs: **{fmt(price + official + agent)}**. The developer’s no-objection certificate (NOC) fee varies and is extra. '
+        'Confirm the current amounts with a registration trustee before you sign.')
+    plain = lambda n: f'{n:.2f}'
+    evidence = {'price_aed': plain(price), 'transfer_fee_4pct_aed': plain(full), 'buyer_2pct_share_aed': plain(half),
+                'title_map_knowledge_innovation_aed': plain(admin), 'trustee_incl_vat_aed': plain(trustee),
+                'official_total_aed': plain(official), 'official_total_if_seller_pays_2pct_aed': plain(official - half),
+                'agent_commission_incl_vat_aed': plain(agent), 'total_on_top_aed': plain(official + agent),
+                'price_plus_costs_aed': plain(price + official + agent)}
+    return answer, evidence
 
 
 def pulse_request(text):

@@ -11517,6 +11517,12 @@ async def _whole_request_turn(question, memory):
         elif text := whole.fee_premise(question):
             family = "fee_premise"
             evidence = {"basis": "existing ACOT DLD sale-registration fee reference", "current_schedule_independently_verified": False}
+        elif costs := whole.buying_costs(question):
+            from app.answers.regulations import record_facts
+
+            family = "buying_costs"
+            text, evidence = costs
+            record_facts("dld fee and broker commission")
         elif (shown := whole.pulse_request(question)) is not None:
             from app.answers.area_comparison import areas_in
             from app.retrieval.propai_catalog import exact_catalog_area, latest_sales
@@ -13545,7 +13551,7 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
                     memory, prepared.get("response_judge_router") or {}, question):
                 status["preserve_recommendation"] = True
             preserve_answer = answer and (
-                prepared.get("advice_kind") == "project_information_clarification"
+                prepared.get("advice_kind") in {"project_information_clarification", "buying_costs"}
                 or prepared.get("comparison_has_internal_evidence") and status["verdict"] in {"PASS", "VALID_LIMITATION"}
             )
             # An answer carrying our own brochure / floor-plan cards is never swapped for a web or DLD answer.

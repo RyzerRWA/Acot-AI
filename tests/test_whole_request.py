@@ -97,3 +97,41 @@ def test_whole_request_registration_and_fee_before_generic_retrieval(monkeypatch
     result=asyncio.run(run._whole_request_turn('I heard the DLD transfer fee is always 10%. For a 2m resale check the premise before computing my budget.',None))
     assert '2,040,000' in result['fast_answer'] and result['advice_kind']=='fee_premise'
     assert asyncio.run(run._whole_request_turn('Show me projects in Dubai Marina.',None)) is None
+
+
+COSTS_QUESTION = "I'm buying a ready flat for AED 900,000 in cash. What are all the costs on top of the price, in AED?"
+
+
+def test_buying_costs_show_what_the_buyer_usually_pays():
+    answer, evidence = w.buying_costs(COSTS_QUESTION)
+    for amount in ('59,620', '36,000', '520', '4,200', '40,720', '22,720', '18,900', '959,620'):
+        assert f'AED {amount}' in answer
+    assert evidence['total_on_top_aed'] == '59620.00'
+    small, _ = w.buying_costs('What extra fees do I pay when buying a 2 bed flat for 450k?')
+    assert 'AED 2,100' in small and 'AED 450,000' in small
+
+
+@pytest.mark.parametrize('text', [
+    'I am buying a flat for 900k with a mortgage. What are all the costs?',
+    'What are all the costs of buying an off-plan flat for 900k?',
+    'What are the total costs of buying a flat for 900k or 1.2m?',
+    'What are the extra costs of buying a flat?',
+    'I want to buy a flat for 900k in JVC',
+    'My budget is 900k. What are all the costs of buying?',
+])
+def test_buying_costs_leaves_other_requests_alone(text):
+    assert w.buying_costs(text) is None
+
+
+def test_buying_costs_answer_is_routed_and_verified():
+    import run
+    from app.answers.response_validation import verified_template_verdict
+    from app.retrieval.evidence_capture import capture_evidence
+    with capture_evidence() as receipts:
+        turn = asyncio.run(run._whole_request_turn(COSTS_QUESTION, None))
+    assert turn['advice_kind'] == 'buying_costs'
+    assert {row['source'] for row in receipts} >= {'buying_costs', 'regulation_facts'}
+    turn['response_judge_evidence'] = {'retrieval_receipts': list(receipts)}
+    turn['use_fast'] = True
+    payload = {'language': 'en', 'one_sentence_requested': False, 'deterministic': {'conflicts': []}}
+    assert verified_template_verdict(turn, run.public_answer_text(turn['fast_answer']), payload, None) == 'PASS'

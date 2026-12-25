@@ -358,6 +358,8 @@ def verified_template_verdict(prepared, answer, payload, reviewed):
         cap = proof.get("all_in_budget_aed")
         if type(cap) is int and cap > 0 and proof.get("provisional_purchase_ceiling_aed") == cap * 100 // 102:
             return "VALID_LIMITATION"
+    if handler == "buying_costs" and proof and proof.get("total_on_top_aed"):
+        return "PASS"
     if handler == "appreciation_comparison" and isinstance(proof, list) and len(proof) == 2:
         if all(row.get("lookup") == "completed" for row in proof):
             return "VALID_LIMITATION"

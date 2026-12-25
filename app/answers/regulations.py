@@ -18,13 +18,18 @@ FACTS = (
     {
         "id": "dld_transfer_fee",
         "match": r"\b(?:transfer|registration|dld)\s+(?:fees?|charges?|costs?)\b|\bdld\b.{0,40}\bfee|\bfee\b.{0,40}\bdld\b"
-                 r"|\ball[- ]?in\b|\bclosing costs?\b|\bacquisition costs?\b|\boqood\b",
+                 r"|\ball[- ]?in\b|\bclosing costs?\b|\bacquisition costs?\b|\boqood\b"
+                 r"|\b(?:costs?|fees|charges)\b.{0,20}\bon top\b|\b(?:buying|purchase|extra|additional|hidden|upfront) (?:costs|fees|charges)\b"
+                 r"|\b(?:costs?|fees|charges)\b.{0,20}\b(?:buying|purchas(?:e|ing))\b",
         "text": "The Dubai Land Department (DLD) registration (transfer) fee is 4% of the property value; Dubai raised it "
                 "from 2% to 4% in September 2013. The rule splits it 2% buyer and 2% seller, but in practice the buyer "
                 "usually pays the full 4%, and the sale contract decides who pays. On top of it come a trustee office "
                 "fee, a DLD admin fee and, with a mortgage, a mortgage registration fee (reported as 0.25% of the loan "
-                "plus AED 290). Confirm current amounts with a DLD trustee office before relying on them.",
+                "plus AED 290). DLD lists AED 250 for the title deed, AED 250 for an apartment or villa map, AED 20 "
+                "in knowledge and innovation fees, and a trustee fee of AED 4,000 plus VAT for sales of AED 500,000 "
+                "or more (AED 2,000 plus VAT below that). Confirm current amounts with a DLD trustee office before relying on them.",
         "sources": ["https://dubailand.gov.ae (registration fee increase to 4%, Sept 2013)",
+                    "https://dubailand.gov.ae/en/eservices/property-sale-registration (fee schedule, checked 2026-12-26)",
                     "https://www.bayut.com/mybayut/cost-buying-property-dubai/ (secondary: admin, trustee and mortgage fees)"],
     },
     {
