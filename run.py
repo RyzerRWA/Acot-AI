@@ -1058,8 +1058,12 @@ def _sale_line(sale) -> str:
     if sale.get("price") is not None:
         parts.append(f"AED {int(sale['price']):,}")
     beds = sale.get("bedrooms")
+    if sale.get("property_type") == "Building":
+        parts.append("whole building")
     if beds == 0:
         parts.append("studio")
+    elif beds == 99:  # DLD's code for a penthouse
+        parts.append("penthouse")
     elif beds is not None:
         parts.append("1 bedroom" if int(beds) == 1 else f"{int(beds)} bedrooms")
     if sale.get("size_sqft"):
@@ -1094,8 +1098,9 @@ def _sale_entries(sales) -> str:
             project = str(sale.get("project") or "Project name unavailable").replace("|", "/")
             price = f"**AED {int(sale['price']):,}**" if sale.get("price") is not None else "Not recorded"
             beds = sale.get("bedrooms")
-            bedroom_type = ("Studio" if beds == 0 else "1 bedroom" if beds == 1 else f"{int(beds)} bedrooms"
-                            if beds is not None else "Not recorded")
+            bedroom_type = ("Studio" if beds == 0 else "Penthouse" if beds == 99 else "1 bedroom" if beds == 1
+                            else f"{int(beds)} bedrooms" if beds is not None
+                            else "Whole building" if sale.get("property_type") == "Building" else "Not recorded")
             size = f"{int(sale['size_sqft']):,}" if sale.get("size_sqft") else "Not recorded"
             price_per_sqft = sale.get("price_per_sqft")
             cells = [date, f"**{project}**", price, bedroom_type, size]
@@ -1207,6 +1212,8 @@ def _bed_label(bed) -> str:
         return "studio"
     if bed is None:
         return "homes"
+    if int(bed) == 99:  # DLD's code for a penthouse
+        return "penthouse"
     return "1-bedroom" if int(bed) == 1 else f"{int(bed)}-bedroom"
 
 
@@ -2408,6 +2415,8 @@ rent registrations).
 - "Starting price" means the lowest layout starting_price_from (developer price). Also give the 12-month median recorded sale when present, labelled as recorded sales.
 - Payment plans: list `payment_plans` if present; if absent for a Completed / Secondary Ready project, state that no developer payment plan is on record because the project is completed / secondary ready, and give the recorded price & rent summary instead.
 - Floors, building structure, features or amenities: check `building_description`, `floors`, `amenities`, `highlights`, and `project_details`.
+- Codes such as "2B+G+M+3P+18+R" describe the building, never bedrooms: B basement levels, G ground floor, P podium levels, a plain number or F upper floors, R roof; M is a mezzanine when it comes before the upper floors and a mechanical floor after them. Write them out in words.
+- Period: use the last 12 months unless the buyer asks for all time, the full history or a year; then use `sales.all_time`, `sales.median_all_time`, `sales.by_year`, `sales.by_bedrooms_all_time` or `rents.all_time`. Always say which period a figure covers. When it helps, give both.
 - Sales or rent questions: use the sales and rents sections (AED, newest first). Keep the day when an exact date is available, and use Month YYYY when only the month is known.
 - If a specific requested field is not in the facts, say that detail is not on record while still sharing the relevant verified project facts you do have. Never invent figures.
 - For detailed replies, use short Markdown headings only where they help, such as Project Overview, Sales Performance, Rental Performance or Payment Plans. Under each heading, use short bullets with bold fact labels. Skip empty sections and avoid repeating figures.
@@ -7016,7 +7025,7 @@ def _latest_sale_turn(question):
     r, latest_any = rows[0], (feed[0]["d"] if feed else None)
     when = r["instance_date"]
     beds = r.get("bedrooms")
-    beds_text = "studio" if beds == 0 else (f"{int(beds)}-bed" if beds is not None else "bedrooms not recorded")
+    beds_text = "studio" if beds == 0 else "penthouse" if beds == 99 else (f"{int(beds)}-bed" if beds is not None else "bedrooms not recorded")
     size = f", {int(r['procedure_area_sqft']):,} sq ft" if r.get("procedure_area_sqft") else ""
     today = date.today()
     lag = (today - date.fromisoformat(str(latest_any)[:10])).days if latest_any else None
@@ -8991,7 +9000,7 @@ async def _scoped_project_market_comparison(question, memory, decision, *, pendi
     from calendar import monthrange
     from datetime import date, timedelta
 
-    from app.answers.plan_scope import date_scope, normalize_scope_slots
+    from app.answers.plan_scope import date_scope, normalize_scope_slots, period_label
     from app.answers.analytical_context import RENT_COMPARISON_FIELDS, SALE_COMPARISON_FIELDS, _sale_amount, comparison_bedrooms
     from app.answers.sales_window import sales_window
     from app.answers.turn_resolve import market_today
@@ -9366,7 +9375,7 @@ async def _scoped_project_market_comparison(question, memory, decision, *, pendi
         table.append("| " + " | ".join(cells) + " |")
     scope = f"{_bed_label(beds)}, " if beds is not None else ""
     scope += f"{home}, " if home else ""
-    period = f"{start} to {(date.fromisoformat(end) - timedelta(days=1)).isoformat()}"
+    period = period_label(start, (date.fromisoformat(end) - timedelta(days=1)).isoformat())
     if len(projects) == 1 and leases and not income and not sales:
         name = projects[0]["name"]
         rent, count, *dates = values[0]
@@ -9584,8 +9593,9 @@ def _recommend_from_buyer_requirements(question, memory, decision):
 
 
 async def _displayed_space_value(question, memory, decision):
-    from app.answers.plan_scope import date_scope
+    from app.answers.plan_scope import ALL_TIME_START, date_scope, period_label
     from app.answers.sales_window import sales_window
+    from app.answers.turn_resolve import market_today
     from app.retrieval.propai_catalog import exact_project_candidates, latest_sales
 
     projects = _referenced_project_rows(memory, decision, question)
@@ -9603,7 +9613,8 @@ async def _displayed_space_value(question, memory, decision):
     if saved.get("ready_only"):
         scope["status"] = "Existing"
     if bounds:
-        label = f"{bounds['date_from']} to {bounds['date_to']} (end excluded)"
+        label = (period_label(bounds["date_from"], market_today().isoformat()) if bounds["date_from"] == ALL_TIME_START.isoformat()
+                 else f"{bounds['date_from']} to {bounds['date_to']} (end excluded)")
         period = {}
     elif period.get("year"):
         label = f"{period['year']}-{period['month']:02d}" if period.get("month") else str(period["year"])
@@ -10080,9 +10091,9 @@ async def _execute_plan_action(question, components, decision, *, input_question
         if (not any(decision.get(key) is not None for key in ("month", "year", "months"))
                 and not any(edit.get("field") in {"month", "year", "months", "from_date", "to_date"} for edit in edits)
                 and any(row.get("median_rent_aed") for row in _active_projects(memory))):
-            from app.answers.sales_window import sales_window
+            from app.answers.sales_window import asks_all_time, sales_window
 
-            if not sales_window(raw_request, default_recent=False):
+            if not sales_window(raw_request, default_recent=False) and not asks_all_time(raw_request):
                 decision["months"] = RECOMMENDATION_RENT_MONTHS
     one_latest_record = (action == "data_freshness" and (decision.get("project") or decision.get("place"))
                          and _LATEST_SALE_ASK.search(raw_request) and _SHOW_SALE_RECORD_ASK.search(raw_request)
