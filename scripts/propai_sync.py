@@ -125,6 +125,36 @@ def run(job, client, probe=False):
         cursor, page = nxt, page + 1
 
 
+def run_status(client):
+    """DLD progress and inspections for new and unfinished projects, longest-unchecked first, 20 per request.
+    False when the budget or a rate limit stopped it; the next run carries on with the rest."""
+    pool = _get_pool()
+    with pool.connection() as conn:
+        used = state(conn, "_budget")[4]
+        nums = [r[0] for r in conn.execute(
+            "select p.project_number from propai_projects p left join propai_project_status s using (project_number) "
+            "where coalesce(p.project_number, '') <> '' "
+            "and coalesce(s.payload->>'development_status', '') not in ('Finished', 'Cancelled') "
+            "group by 1 order by min(s.fetched_at) nulls first, 1")]
+    for i in range(0, len(nums), 20):
+        if used >= BUDGET:
+            print(f"status: request budget {BUDGET} reached, stopping (re-run to resume)")
+            return False
+        chunk = nums[i:i + 20]
+        resp = client.get("/data/projects/status", params={"project_number": ",".join(chunk), "page_size": 20})
+        used += 1
+        if resp.status_code != 429:
+            resp.raise_for_status()
+        with pool.connection() as conn:
+            conn.execute("update propai_sync_state set requests_used=%s, updated_at=now() where job='_budget'", (used,))
+            if resp.status_code == 429:
+                print("status: rate limited (429), stopping; re-run later")
+                return False
+            conn.cursor().executemany(
+                "insert into propai_project_status(project_number, payload) values (%s, %s) "
+                "on conflict (project_number) do update set payload=excluded.payload, fetched_at=now()",
+                [(str(r["project_number"]), json.dumps(r, default=str)) for r in rows_of(resp.json())])
+    return True
 
 
 if __name__ == "__main__":

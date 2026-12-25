@@ -50,6 +50,7 @@ def test_refresh_backfills_after_sync_and_preserves_synced_data(monkeypatch, emb
     sync = SimpleNamespace(
         state=lambda *_: (None, None, None, None, 0),
         run=lambda job, _: events.append(("sync", job)),
+        run_status=lambda _: events.append(("status", None)) or True,
     )
     conn = SimpleNamespace(execute=execute)
     monkeypatch.setattr(mr, "_sync", lambda: sync)
@@ -65,6 +66,7 @@ def test_refresh_backfills_after_sync_and_preserves_synced_data(monkeypatch, emb
 
     assert events[:-1] == [
         *(("sync", job) for job in mr.JOBS),
+        ("status", None),
         *(event for view in mr.VIEWS for event in (
             ("lock_timeout", "set local lock_timeout = '10s'"),
             ("view", f"refresh materialized view concurrently public.{view}"),
