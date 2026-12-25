@@ -2,9 +2,25 @@
 import re
 
 
+_ALL_TIME = re.compile(r"\b(?:all[- ]time|full history|entire history|all historical)\b", re.I)
+# Weaker wording ("the entire sales data") means every year only when no other period is named.
+_ALL_RECORDS = re.compile(
+    r"\b(?:entire|whole|complete|full|all(?: the)?)\s+(?:recorded\s+)?(?:(?:sales?|rent(?:al)?s?|transactions?|price)\s+)(?:data|records?|history)\b"
+    r"|\b(?:over|across|from|in|for|on|using)\s+(?:the\s+|all\s+)*(?:entire|whole|complete|full|all)\s+(?:the\s+)?(?:data|records?|period|years)\b"
+    r"|\bsince (?:the )?(?:beginning|start|records began)\b", re.I)
+_OTHER_PERIOD = re.compile(r"\b(?:last|past|this|previous)\s+(?:\d+\s+)?(?:days?|weeks?|months?|quarters?|years?)\b|\b20\d{2}\b", re.I)
+_REJECTED_PERIOD = re.compile(r"\b(?:not|instead of|rather than|beyond|more than)\s+(?:just\s+|only\s+|the\s+)*(?:last|past)\s+(?:\d+\s+)?(?:months?|years?)\b", re.I)
+
+
+def asks_all_time(question: str | None) -> bool:
+    """Whether the user wants every recorded year, not the usual 12 months."""
+    text = _REJECTED_PERIOD.sub(" ", question or "")
+    return bool(_ALL_TIME.search(text) or (_ALL_RECORDS.search(text) and not _OTHER_PERIOD.search(text)))
+
+
 def sales_window(question: str | None, *, default_recent=True, reference_date=None) -> dict:
     text = question or ""
-    if re.search(r"\b(?:all[- ]time|full history|entire history|all historical)\b", text, re.I):
+    if asks_all_time(text):
         return {}
     lookback = re.search(r"\b(?:last|past)\s+(\d+)\s+(months?|years?)\b", text, re.I)
     if lookback:
