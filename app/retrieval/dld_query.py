@@ -60,7 +60,9 @@ TABLES = {
 _ALL_FIELDS = sorted({f for t in TABLES.values() for f in t["fields"]})
 _OPS = {"eq": "=", "ne": "<>", "gt": ">", "gte": ">=", "lt": "<", "lte": "<="}
 _FNS = {"count": "count(*)", "median": "percentile_cont(0.5) within group (order by {x})", "avg": "avg({x})",
-        "min": "min({x})", "max": "max({x})", "sum": "sum({x})"}
+        "min": "min({x})", "max": "max({x})", "sum": "sum({x})",
+        "p10": "percentile_cont(0.1) within group (order by {x})",
+        "p90": "percentile_cont(0.9) within group (order by {x})"}
 _PERIODS = {"month": "date_trunc('month', {d})::date", "quarter": "date_trunc('quarter', {d})::date",
             "year": "extract(year from {d})::int"}
 _TEXT = {"community", "project", "building", "dld_area", "developer", "property_type", "status", "mortgage", "contract_type"}
@@ -98,7 +100,7 @@ Rules:
 - places: the community/project/building names the user named, as written (e.g. "JVC", "Damac Hills 2"); [] for all Dubai.
 - Two or more places to compare: list them all and add "place" to group_by.
 - date_from inclusive, date_to exclusive, YYYY-MM-DD. "this year" = Jan 1 this year to tomorrow; "last month" = the \
-previous calendar month; a month named alone ("october", "in november") = that whole calendar month, the most recent one that has started (e.g. october -> 2026-10-01 to 2026-11-01); "Q3 2026" = 2026-07-01 to 2026-10-01. No period stated: the last 12 months (say so later).
+previous calendar month; a month named alone ("october", "in november") = that whole calendar month, the most recent one that has started (e.g. october -> 2026-10-01 to 2026-11-01); "Q3 2026" = 2026-07-01 to 2026-10-01. No period stated: the last 12 months, exactly date_from {last12_from} and date_to {today} (say so later); a follow-up that names no new period uses that same window.
 - Typical prices, rents and their change over time use median (robust to a few very large deals); use avg only when \
 the user says average or mean.
 - Use filters only for constraints the user stated. "in" takes comma-separated values. Text values are matched case-insensitively.
@@ -217,11 +219,16 @@ def _place_match(names: list[str], known: dict) -> tuple[str, list]:
 
 
 @lru_cache(maxsize=512)
-def _resolved(raw: str) -> str | None:
+def _resolved_cached(raw: str) -> str | None:
     from app.retrieval.propai_catalog import resolve_dubai_place
 
+    return resolve_dubai_place(raw)
+
+
+def _resolved(raw: str) -> str | None:
+    """A failed lookup returns None for this call only; only real answers are cached."""
     try:
-        return resolve_dubai_place(raw)
+        return _resolved_cached(raw)
     except Exception:
         return None
 
@@ -233,6 +240,12 @@ def _places_clause(places: list[str], table: dict, start: str, end: str) -> tupl
         if raw.strip().lower() in {"dubai", "uae", "all dubai"}:
             continue
         raw = raw.strip()
+        try:  # a misspelt name ("Dubai Hils Estate") becomes its stored label first: pgvector, checked by spelling
+            from app.retrieval.name_resolver import resolve
+
+            raw = (resolve(raw) or {}).get("name") or raw
+        except Exception:
+            pass
         known = _names_in_window(table["from"], table["date"], start, end)
         master = table["fields"]["community"]
         communities = _community_values(raw, known[master], table)
@@ -370,7 +383,9 @@ def compile_spec(spec: dict, today: date, cap: int = 25) -> tuple[str, list]:
     sql = (f"select {', '.join([s for s, _ in selects] + metrics)} from {table['from']} where {' and '.join(where)}"
            + (f" group by {', '.join(str(i) for i in range(1, len(groups) + 1))}" if groups else ""))
     order = spec.get("order_by") or ""
-    if (m := re.fullmatch(r"metric_(\d+)", order)) and int(m.group(1)) <= len(metrics):
+    # "metric_1" or the result column "metric_1_count_none" both mean the first metric.
+    m = re.fullmatch(r"metric_(\d+)(?:_[a-z_]+)?", order)
+    if m and int(m.group(1)) <= len(metrics):
         sql += f" order by {len(selects) + int(m.group(1))} {direction} nulls last"
     elif (period := _comparison_period(spec)) and len(groups) == 2:
         pos = spec["group_by"].index(period) + 1
@@ -378,6 +393,8 @@ def compile_spec(spec: dict, today: date, cap: int = 25) -> tuple[str, list]:
         limit = _SERIES_CAP + 1  # Sentinel for oversized comparisons, never silently report a prefix.
     elif any(g in _PERIODS for g in spec.get("group_by") or []):
         sql += " order by 1"
+    elif groups and metrics:  # never cut groups in arbitrary order: largest first metric first
+        sql += f" order by {len(selects) + 1} {direction} nulls last"
     return sql + f" limit {limit if groups else 1}", head_params + params
 
 
@@ -631,19 +648,23 @@ Report:
 {report}"""
 
 
-def _with_developer(spec: dict, developer: str | None) -> dict:
-    """Keep the developer the conversation is about when the drafted query left it out."""
-    used = [f["field"] for f in spec.get("filters") or []] + list(spec.get("group_by") or [])
-    if not developer or "developer" in used or not _developer_values(developer):
-        return spec
-    return {**spec, "filters": [*(spec.get("filters") or []), {"field": "developer", "op": "eq", "value": developer}]}
+def _search_context(search: dict | None) -> str:
+    """The user's current search (shared search state), so a follow-up keeps its filters in the spec."""
+    keep = {k: v for k, v in (search or {}).items() if k != "shown_projects" and v not in (None, "", [])}
+    if not keep:
+        return ""
+    return ("\nCurrent search in this conversation (keep each of these filters unless the question changes or drops it; "
+            "a new place replaces only the place): " + json.dumps(keep, default=str) + "\n")
 
 
-async def answer(question: str, structured, generate, today: date | None = None, developer: str | None = None) -> str | None:
+async def answer(question: str, structured, generate, today: date | None = None, *, search: dict | None = None) -> str | None:
     """A written answer from DLD records, or None when the question is not a records question or fails."""
     today = today or date.today()
     try:
-        spec = json.loads(await structured(SPEC_PROMPT.format(today=today.isoformat(), question=question), spec_schema()))
+        last12_from = (today.replace(year=today.year - 1) if not (today.month == 2 and today.day == 29)
+                       else today.replace(year=today.year - 1, day=28)).isoformat()
+        prompt = SPEC_PROMPT.format(today=today.isoformat(), last12_from=last12_from, question=question) + _search_context(search)
+        spec = json.loads(await structured(prompt, spec_schema()))
         if spec.get("answerable") is False:
             return None
         if spec.get("answerable") is not True:

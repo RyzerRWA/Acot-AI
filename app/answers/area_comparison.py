@@ -102,6 +102,22 @@ def mentioned_area(question: str) -> str | None:
 _official: dict[str, str | None] = {}
 
 
+def _siblings(label: str, level: str) -> list[str]:
+    """A master's other stored DLD label (DUBAI HILLS ESTATE also files sales as DUBAI HILLS)."""
+    from app.retrieval.propai_catalog import master_siblings
+
+    return master_siblings(label) if level == "master" else []
+
+
+def _match(label: str, level: str) -> str:
+    return "= any(%s::text[])" if _siblings(label, level) else "= upper(%s)"
+
+
+def _param(label: str, level: str):
+    siblings = _siblings(label, level)
+    return [str(label).upper(), *siblings] if siblings else label
+
+
 def official_area(name: str) -> str | None:
     """The sales-data area for a popular name: Dubai Marina -> MARSA DUBAI, JVC -> AL BARSHA SOUTH FOURTH."""
     # shortcut: cached per process, about 1.5 s on first use of a name; precompute the map if it gets slow.
@@ -153,7 +169,7 @@ def market_signals(official: str | tuple[str, str] | None) -> dict | None:
         with sales as (
             select instance_date, sale_price, price_per_sqft, property_sub_type_en, development_status
             from public.propai_sales
-            where upper({column}) = upper(%s) and {CLEAN_SALE}
+            where upper({column}) {_match(sale_label, level)} and {CLEAN_SALE}
               and instance_date >= current_date - interval '48 months'
         ), recent as (
             select * from sales where instance_date >= current_date - interval '12 months'
@@ -179,7 +195,7 @@ def market_signals(official: str | tuple[str, str] | None) -> dict | None:
              having count(*) >= 30) as median_price,
             (select percentile_cont(0.5) within group (order by annual_amount)::float8
              from public.propai_rents
-             where upper({column}) = upper(%s) and property_type = 'Apartment'
+             where upper({column}) {_match(label, level)} and property_type = 'Apartment'
                and deleted_at is null and coalesce(outlier_flag, '') <> 'True' and annual_amount > 0
                and contract_start_date between current_date - interval '12 months' and current_date
              having count(*) >= 30) as median_rent,
@@ -189,7 +205,7 @@ def market_signals(official: str | tuple[str, str] | None) -> dict | None:
              from growth_sample where not current_window having count(*) >= 30) as old_flat_psf,
             extract(year from current_date)::int as current_year
         """,
-        (sale_label, label),
+        (_param(sale_label, level), _param(label, level)),
     )
     row = rows[0] if rows else {}
     if not row.get("sales"):
@@ -230,7 +246,7 @@ def appreciation_evidence(place: str) -> dict:
             select instance_date, price_per_sqft,
                    instance_date >= current_date - interval '12 months' as recent
             from public.propai_sales
-            where upper(btrim({column})) = upper(%s) and {CLEAN_SALE}
+            where upper(btrim({column})) {_match(label, level)} and {CLEAN_SALE}
               and property_sub_type_en = 'Flat' and development_status = 'Existing'
               and price_per_sqft > 0
               and instance_date between current_date - interval '24 months' and current_date
@@ -244,7 +260,7 @@ def appreciation_evidence(place: str) -> dict:
             current_date::date as window_end
         from sample
         """,
-        (label,),
+        (_param(label, level),),
     )
     row = rows[0] if rows else {}
     current, previous = row.get("recent_median"), row.get("previous_median")

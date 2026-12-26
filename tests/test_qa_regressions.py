@@ -347,8 +347,9 @@ def test_ready_townhouse_switch_uses_exact_typed_evidence(monkeypatch):
         "communities": ["Town Square"], "catalog_place_level": "master", "property_types": ["townhouse"],
         "max_price": 2_400_000, "exclusive_max_price": True, "ready_only": True,
     }]
+    # DLD types townhouse sales as Villa: the shared rule adds villa records of developments designated as townhouses.
     assert propai_catalog._browse_sale_filters(filters[0]) == [
-        "(property_sub_type_en ilike '%%townhouse%%')", "development_status = 'Existing'",
+        f"({propai_catalog.townhouse_sale_sql('propai_sales')})", "development_status = 'Existing'",
     ]
     assert "Town Square" in result["fast_answer"] and "townhouse" in result["fast_answer"]
 

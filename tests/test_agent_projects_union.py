@@ -102,6 +102,9 @@ def test_catalog_does_not_borrow_cached_sales_from_a_namesake(monkeypatch):
 
 
 def test_agent_projects_union_includes_live_agent_listing_and_omits_private_contact(monkeypatch):
+    import app.retrieval.propai_catalog as catalog_module
+
+    monkeypatch.setattr(catalog_module, "_MASTER_SIBLINGS", {})  # no sibling-label lookup in this SQL check
     calls = []
 
     def fake_fetch(sql, params=()):

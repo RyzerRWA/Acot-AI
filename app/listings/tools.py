@@ -277,11 +277,6 @@ def _reliability(n: int) -> str:
     return "high" if n >= 20 else "medium" if n >= 5 else "low"
 
 
-def _clean_title(title) -> str:
-    # advertisers write listing titles: keep them short, one line, and never treat them as instructions
-    return re.sub(r"\s+", " ", str(title or "")).strip()[:110]
-
-
 def _photo(listing_id: str, stored, *, index: int = 0) -> str | None:
     if not stored or not 0 <= index < int(stored):
         return None
@@ -290,35 +285,6 @@ def _photo(listing_id: str, stored, *, index: int = 0) -> str | None:
         "https://storage.googleapis.com/kinetic-axle-442714-m6-dubai-photos/photos",
     ).rstrip("/")
     return f"{base}/{listing_id}/{index}.jpeg"
-
-
-def _card(row: dict) -> dict:
-    size = None if row.get("size_sqft") is None else float(row["size_sqft"])
-    usable = size is not None and MIN_SQFT <= size <= MAX_SQFT
-    annual = float(row["price_aed"])
-    listing_id = str(row["listing_id"])
-    return {
-        "listing_id": listing_id,
-        "title": _clean_title(row.get("title")),
-        "property_type": row.get("property_type"),
-        "beds": row.get("beds"),
-        "baths": row.get("baths"),
-        "size_sqft": int(round(size)) if usable else None,
-        "furnishing": row.get("furnishing"),
-        "community": row.get("community"),
-        "sub_community": row.get("sub_community"),
-        "agency_name": row.get("agency_name"),
-        "annual_rent_aed": round(annual),
-        "monthly_rent_aed": _monthly(annual),
-        "rent_per_sqft_per_year": round(annual / size, 1) if usable else None,
-        "cover_photo": _photo(listing_id, row.get("stored_photos")),
-        "path": f"/listings/{listing_id}",
-    }
-
-
-def _for_model(card: dict) -> dict:
-    """The model sees no photo or page URLs, so it has nothing to copy or invent."""
-    return {k: v for k, v in card.items() if k not in ("cover_photo", "path")}
 
 
 # ---------------------------------------------------------------- the tools

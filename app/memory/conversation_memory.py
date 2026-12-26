@@ -62,7 +62,11 @@ class ConversationMemory:
         # Conversation turns
         # ---------------------------------------------------------
         self.turns: List[Dict[str, Any]] = []
-        self.earlier_turns: List[Dict[str, Any]] = []
+        # Layers 2 and 3 of the chat memory (app/memory/chat_digest.py): one line per older turn, and the
+        # user's key facts; turn_total counts every turn of this chat, not only the recent window.
+        self.older_turns: List[str] = []
+        self.key_facts: Dict[str, Any] = {}
+        self.turn_total = 0
 
         # ---------------------------------------------------------
         # Currently active entities
@@ -1918,17 +1922,16 @@ Rules:
             self.set_dialogue_state({"action": "general"})
 
         self.turns.append(turn)
+        self.turn_total = int(getattr(self, "turn_total", 0) or 0) + 1
 
         # ---------------------------------------------------------
-        # Keep memory bounded.
+        # Keep memory bounded: turns leaving the recent window are
+        # kept as one line each (chat_digest), not lost.
         # ---------------------------------------------------------
         if len(self.turns) > self.MAX_TURNS:
-            self.earlier_turns += [
-                {key: old[key] for key in self._EARLIER_FIELDS if old.get(key)}
-                for old in self.turns[: -self.MAX_TURNS]
-            ]
-            if len(self.earlier_turns) > self.MAX_EARLIER:  # the opening states the needs; drop the middle first
-                del self.earlier_turns[self.KEEP_OPENING : len(self.earlier_turns) - (self.MAX_EARLIER - self.KEEP_OPENING)]
+            from app.memory.chat_digest import fold_dropped
+
+            fold_dropped(self, self.turns[: -self.MAX_TURNS])
             self.turns = self.turns[
                 -self.MAX_TURNS :
             ]
@@ -1943,7 +1946,9 @@ Rules:
         """
 
         self.turns.clear()
-        self.earlier_turns = []
+        self.older_turns = []
+        self.key_facts = {}
+        self.turn_total = 0
 
         self.active_entities = {
             "city": None,
