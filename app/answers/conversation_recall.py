@@ -1,4 +1,5 @@
 """Answer conversation questions from the buyer's own messages and saved brief."""
+import re
 from datetime import date
 
 from app.answers.intent_route import parse_budget_aed
@@ -25,15 +26,20 @@ ABSENT = {
 }
 
 
+def conversation_turns(memory):
+    """Every remembered turn, oldest first: the buyer's words from earlier turns, then the full recent ones."""
+    return [*(getattr(memory, "earlier_turns", None) or []), *(getattr(memory, "turns", None) or [])[-8:]]
+
+
 def buyer_messages(memory):
     """Expose only user-authored turns, using stable indexes within this bounded view."""
-    turns = (getattr(memory, "turns", None) or [])[-8:]
+    turns = conversation_turns(memory)
     return {index: value[:650] for index, turn in enumerate(turns, 1)
             if (value := turn.get("user_question"))}
 
 
 def buyer_statement_fields(memory):
-    turns = (getattr(memory, "turns", None) or [])[-8:]
+    turns = conversation_turns(memory)
     return {index: tuple(statements) for index, turn in enumerate(turns, 1)
             if (statements := turn.get("buyer_statements"))}
 
@@ -95,14 +101,19 @@ def render_recall(memory, decision):
     if not requested:
         requested = ("requirements",)
     evidence = _quoted_evidence(buyer_messages(memory), decision)
-    turns = (getattr(memory, "turns", None) or [])[-8:]
+    turns = conversation_turns(memory)
     for field in ("budget", "commitments"):
         proposed = evidence[field]
         evidence[field] = []
         for index, turn in enumerate(turns, 1):
             statements = turn.get("buyer_statements") or {}
+            stated = [quote for idx, quote in proposed if idx == index
+                      and re.search(r"\b(?:my|our)\s+(?:purchase\s+)?budget\b", quote, re.I)
+                      and not re.search(r"\b(?:if|hypothetical\w*|suppose|imagine)\b", turn.get("user_question") or "", re.I)]
             if statements.get(field):
                 evidence[field].extend((index, quote) for quote in statements[field])
+            elif field == "budget" and stated:  # "my budget is…" is personal even when the message also ran a search
+                evidence[field].extend((index, quote) for quote in stated)
             elif field == "budget" and turn.get("information_source") == "market":
                 evidence["search_filters"].extend((idx, quote) for idx, quote in proposed if idx == index)
         if field == "commitments" and evidence[field]:

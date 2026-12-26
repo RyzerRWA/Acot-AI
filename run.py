@@ -831,6 +831,8 @@ _READY_ONLY_ASK = re.compile(
     r"\b(?:ready(?:\s+only)?|only\s+ready|completed\s+only|only\s+completed)\b",
     re.I,
 )
+# "Above 10 million" leaves out exactly 10 million; "10 million and above" keeps it.
+_EXCLUSIVE_FLOOR = re.compile(r"(?<!\band )(?<!\bor )\b(?:above|over|more\s+than|greater\s+than|exceeding)\b", re.I)
 _PRICE_FLOOR_ASK = re.compile(
     r"\b(?:above|over|starting\s+(?:above|from|at)|greater\s+than|more\s+than)\b",
     re.I,
@@ -1714,7 +1716,7 @@ def _applied_filters(payload, beds, place):
         ("developer " + " or ".join(d.title() for d in payload["developers"])) if payload.get("developers") else None,
         f"in {place}" if place and str(place).strip().lower() != "dubai" else None,
         f"{'under' if payload.get('exclusive_max_price') else 'at or below'} AED {int(payload['max_price']):,}" if payload.get("max_price") is not None else None,
-        f"above AED {int(payload['min_price']):,}" if payload.get("min_price") is not None else None,
+        f"{'above' if payload.get('exclusive_min_price') else 'at or above'} AED {int(payload['min_price']):,}" if payload.get("min_price") is not None else None,
     ) if b]
 
 
@@ -1979,6 +1981,7 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
             exclusive_cap = state["search_budget_operator"] == "lt"
         if state.get("search_budget_operator") in {"gt", "gte"}:
             payload["min_price"] = budget
+            payload["exclusive_min_price"] = state["search_budget_operator"] == "gt"
         elif exclusive_cap or state.get("strict_budget") or state.get("prefer_cheaper") or not re.search(
             r"\b(?:above|over|starting)\b", str(state.get("source_question") or ""), re.I
         ):
@@ -1989,6 +1992,7 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
                 payload["exclusive_max_price"] = True
         else:
             payload["min_price"] = budget
+            payload["exclusive_min_price"] = bool(_EXCLUSIVE_FLOOR.search(str(state.get("source_question") or "")))
     if state.get("ready_only"):
         payload["ready_only"] = True
     elif state.get("offplan_only") or (_OFF_PLAN_ASK.search(source) and not _READY_ONLY_ASK.search(source)):
@@ -4730,6 +4734,7 @@ _SHOWN_AGENT_ASK = re.compile(
 _SHOWN_AGENT_FIELD = re.compile(
     r"\b(?:brn|licen[cs]e|registration|agenc(?:y|ies)|compan(?:y|ies)|firm|card|rank|rating|stars?|expir\w*|valid|names?)\b",
     re.I)
+_AGENT_ONLY_FIELD = re.compile(r"\b(?:brn|agents?|agenc(?:y|ies)|licen[cs]es?)\b", re.I)
 _ORDINALS = {"first": 0, "second": 1, "third": 2, "fourth": 3, "fifth": 4}
 
 
@@ -4762,6 +4767,8 @@ def _shown_agents_followup(question, conversation_memory):
         if index >= len(agents):
             return _broker_reply(question, f"Only {len(agents)} agents were shown, so there is no {word} one.")
         picked = [agents[index]]
+    # The cards are not part of the earlier answer's text, so the answer check needs them as evidence.
+    record_evidence("displayed_agents", {"shown_in": "the agent cards of the earlier reply, in this order", "agents": agents})
     lines = ["Here are the details for the agent" + ("s" if len(picked) > 1 else "") + " shown above, from DLD licence records:", ""]
     for row in picked:
         bits = [f"BRN **{row['brn']}**" if row.get("brn") else "BRN not on record"]
@@ -6316,6 +6323,7 @@ def _sql_project_browse_turn(question, conversation_memory=None):
     if budget is not None:
         if _PRICE_FLOOR_ASK.search(text) and not _PRICE_CEILING_ASK.search(text):
             payload["min_price"] = budget
+            payload["exclusive_min_price"] = bool(_EXCLUSIVE_FLOOR.search(text))
         else:
             payload["max_price"] = budget
             if has_exclusive_price_cap(text):
@@ -7731,7 +7739,7 @@ def _latest_sale_turn(question):
     from datetime import date
 
     from app.answers.area_comparison import areas_in
-    from app.database.postgres import CLEAN_SALE, fetch
+    from app.database.postgres import CLEAN_SALE, SALE_TYPE_LABEL, fetch
 
     if not (_LATEST_SALE_ASK.search(question or "") and _COVERAGE_ASK.search(question or "")):
         return None
@@ -7740,7 +7748,7 @@ def _latest_sale_turn(question):
         return None
     clause, params = _area_clause(named[0])
     rows = fetch(
-        f"select instance_date, sale_price, bedrooms, procedure_area_sqft, project_name_prop_ai, property_type_en "
+        f"select instance_date, sale_price, bedrooms, procedure_area_sqft, project_name_prop_ai, {SALE_TYPE_LABEL} as property_type_en "
         f"from propai_sales where {CLEAN_SALE} and {clause} order by instance_date desc, sale_price desc limit 1",
         tuple(params),
     )
@@ -10717,6 +10725,7 @@ def _developers_on_sales_page(question, memory, decision):
 
 def _recommend_from_buyer_requirements(question, memory, decision):
     from app.answers.buyer_context import purchase_context_values, references_buyer_requirements
+    from app.answers.intent_route import _property_type_from_text, parse_bedrooms, parse_budget_aed
     from app.answers.intent_turns import recommend_data_turn
     from app.retrieval.propai_catalog import exact_catalog_area
 
@@ -10729,6 +10738,10 @@ def _recommend_from_buyer_requirements(question, memory, decision):
            for item in decision.get("entities") or () if item.get("name")):
         return None
     values = purchase_context_values(context)
+    # The buyer's own needs win over filters left from the last search, unless this message states the filter.
+    stated = {"beds": parse_bedrooms(question), "home_type": _property_type_from_text(question),
+              "budget_aed": parse_budget_aed(question)}
+    decision = {**decision, **{key: values[key] for key in stated if values[key] is not None and not stated[key]}}
     location = (context.get("location") or context.get("other_requirement") or {}).get("value")
     requested = decision.get("place")
     if not requested or requested.casefold() not in question.casefold():
@@ -11147,6 +11160,28 @@ def _fresh_purchase_location(decision, previous, question):
             "entities": [e for e in entities if e.get("kind") != "area"]}
 
 
+async def _developer_sales_turn(question, memory, decision):
+    """A sales count or statistic for one developer. The area sales handler has no developer filter and would answer
+    for the whole community. None leaves the turn to the normal path."""
+    from app.answers.turn_resolve import market_today
+    from app.retrieval import dld_query
+
+    client = getattr(memory, "llm_client", None)
+    if (decision.get("requested_action") not in {"sales_count", "sales_stat"} or not decision.get("developer")
+            or decision.get("project") or decision.get("subject") == "shown_projects"
+            or decision.get("actions") or decision.get("secondary_actions")
+            or not hasattr(client, "generate_structured")
+            or os.getenv("ACOT_DLD_QUERY", "1").strip().lower() in {"0", "false", "no"}):
+        return None
+    text = await dld_query.answer(decision.get("standalone_question") or question, client.generate_structured,
+                                  client.generate, market_today(), developer=decision["developer"])
+    if not text:
+        return None
+    turn = _fast_answer(question, text)
+    turn.update(advice_kind="dld_query", action_status="verified")
+    return turn
+
+
 async def _execute_plan_action(question, components, decision, *, input_question=None):
     """Run a validated action directly when its existing executor accepts the scope."""
     from app.answers.intent_route import _property_type_from_text
@@ -11161,11 +11196,15 @@ async def _execute_plan_action(question, components, decision, *, input_question
     memory = components["conversation_memory"]
     raw_request = input_question or question
     decision = normalize_subject(normalize_sale_operation(decision))
-    if decision.get("requested_action") == "agents" and decision.get("task_relation") != "new":
+    if decision.get("task_relation") != "new" and (
+            decision.get("requested_action") == "agents"
+            or decision.get("requested_action") == "recall" and _AGENT_ONLY_FIELD.search(raw_request)):
         # "What is their BRN?" right after agent cards: answer from the cards the buyer saw.
         if (shown_agents := await asyncio.to_thread(_shown_agents_followup, raw_request, memory)) is not None:
             shown_agents["action_status"] = "verified"
             return shown_agents
+    if (turn := await _developer_sales_turn(question, memory, decision)) is not None:
+        return turn
     if (decision.get("subject") == "shown_projects" and decision.get("task_relation") != "new"
             and _COMMUNITY_PLAN_ASK.search(f"{raw_request} {decision.get('attribute') or ''}")):
         rows = _referenced_project_rows(memory, decision, raw_request)
@@ -11879,6 +11918,11 @@ async def _execute_plan_action(question, components, decision, *, input_question
                 answer = verified_finance_answer(original, memory)
         else:
             answer = verified_finance_answer(original, memory)
+        if not isinstance(answer, VerifiedCalculation):
+            from app.answers.semantic_contract import rate_times_area
+
+            if total := rate_times_area(original):
+                answer = VerifiedCalculation(total)
         if isinstance(answer, VerifiedCalculation):
             turn = _fast_answer(question, answer)
             if scenario_update:
@@ -12316,6 +12360,8 @@ async def _execute_plan_action(question, components, decision, *, input_question
         operator = None
         if updates.get("budget_aed") is not None:
             prior_op = previous.get("search_budget_operator") if carry else None
+            if prior_op in {"gt", "gte"} and cap_op not in {None, "keep"}:
+                prior_op = None  # a newly stated budget is a limit, not the earlier minimum
             amount_changed = updates["budget_aed"] != previous.get("budget_aed")
             # A planner can encode an amount-only edit as either set or lte.
             # Never loosen a prior exclusive limit on a change of amount alone.
@@ -13435,6 +13481,7 @@ def _record_understanding(question, plan, memory):
         "requested_action": plan.get("requested_action"),
         "information_source": plan.get("information_source"),
         "subject": plan.get("subject"),
+        "developer": plan.get("developer"),
         "result_positions": list(plan.get("result_positions") or ()),
     }
     if memory is not None:
@@ -15661,7 +15708,9 @@ async def _dld_query_rescue(question, memory, working, language, status, answer,
     try:
         async with asyncio.timeout(60):  # Per-call ceiling also covers direct reports.
             with capture_evidence() as receipts:
-                text = await dld_query.answer(asked, client.generate_structured, client.generate, market_today())
+                scope = ({"developer": understood["developer"]} if understood.get("developer")
+                         and understood.get("requested_action") in {"sales_count", "sales_list", "sales_stat"} else {})
+                text = await dld_query.answer(asked, client.generate_structured, client.generate, market_today(), **scope)
             if understood.get("requested_action") == "search":
                 # An individual transaction list cannot fulfil a property browse.
                 spec = next((r["data"].get("spec") or {} for r in reversed(receipts)
@@ -15772,6 +15821,8 @@ async def _public_search_turn(question, memory, working, language, status, answe
 
     if os.getenv("ACOT_PUBLIC_SEARCH", "1").strip().lower() in {"0", "false", "no"}:
         return None
+    if ((internal or {}).get("structured_summary") or {}).get("brokers"):
+        return None  # agents come from DLD licence records only; a web profile would add an unverified one
     gaps = status.get("public_gaps") or []
     if status.get("internal_gaps_only") and not gaps:
         return None
@@ -16096,6 +16147,10 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
     lock = components.setdefault("_response_validation_lock", asyncio.Lock())
     async with lock:
         memory = components.get("conversation_memory")
+        if memory is not None and not (components.get("profile") or {}).get("companion"):
+            from app.answers.buyer_context import remember_stated_purchase_brief
+
+            remember_stated_purchase_brief(memory, question)  # the buyer's own words outlive a rejected or redrafted reply
         reported = None
         if (reported := await _metro_turn(question, memory, language)):  # metro distance from a named place
             working = _stage_judged_turn(components, memory)

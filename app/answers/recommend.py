@@ -11,7 +11,7 @@ from datetime import datetime
 from math import isfinite
 from typing import Any
 
-from app.database.postgres import CLEAN_SALE
+from app.database.postgres import CLEAN_SALE, LAND_VILLA, VILLA_SALE
 
 _READY = re.compile(r"\b(?:ready|completed|on[\s-]?sale|available)\b", re.I)
 _INACTIVE = re.compile(r"\b(?:cancelled|canceled|hold|inactive|sold[\s-]?out)\b", re.I)
@@ -546,7 +546,7 @@ def fetch_recommend_projects(
     ]
     kind = (property_type or "").strip().lower()
     if kind == "villa":
-        where.append("property_type_en = 'Villa'")
+        where.append(VILLA_SALE)
     elif kind == "townhouse":
         where.append(
             "("
@@ -631,7 +631,7 @@ def fetch_villa_projects_under_budget(
             ")"
         )
     else:
-        type_sql = "property_type_en = 'Villa'"
+        type_sql = VILLA_SALE
     bed_sql = ""
     params: list[Any] = []
     if bedrooms is not None:
@@ -2185,14 +2185,14 @@ def fetch_family_areas(limit: int | None = 5, focus: dict | None = None) -> list
             with s as (
               select coalesce(nullif(btrim(master_project_prop_ai), ''), area_name_prop_ai) as area,
                      bedrooms,
-                     property_type_en,
+                     {VILLA_SALE} as is_villa,
                      development_status,
                      sale_price
               from public.propai_sales
               where {CLEAN_SALE}
                 and instance_date >= current_date - interval '12 months'
                 and (
-                  property_type_en = 'Villa'
+                  {VILLA_SALE}
                   or (property_type_en = 'Unit' and property_sub_type_en = 'Flat')
                 )
                 and coalesce(nullif(btrim(master_project_prop_ai), ''), area_name_prop_ai) is not null
@@ -2200,9 +2200,9 @@ def fetch_family_areas(limit: int | None = 5, focus: dict | None = None) -> list
             select area,
                    count(*)::int as sales_12m,
                    count(*) filter (where development_status = 'Existing')::int as existing_sales,
-                   count(*) filter (where property_type_en = 'Villa')::int as villa_sales,
+                   count(*) filter (where is_villa)::int as villa_sales,
                    count(*) filter (
-                     where property_type_en = 'Villa' and development_status = 'Existing'
+                     where is_villa and development_status = 'Existing'
                    )::int as existing_villas,
                    count(*) filter (where bedrooms >= 3)::int as family_sales,
                    count(*) filter (
@@ -2214,7 +2214,7 @@ def fetch_family_areas(limit: int | None = 5, focus: dict | None = None) -> list
                      )::float8 as median_family_sale
             from s
             group by 1
-            having count(*) filter (where property_type_en = 'Villa') >= 15
+            having count(*) filter (where is_villa) >= 15
                 or count(*) filter (
                      where bedrooms >= 3 and development_status = 'Existing'
                    ) >= 30
@@ -2482,7 +2482,7 @@ def fetch_ready_offplan_stats(place: str | None = None) -> dict[str, dict]:
     clauses = [
         CLEAN_SALE,
         "instance_date >= current_date - interval '12 months'",
-        "coalesce(property_type_en, '') not in ('Land', 'Plot')",
+        f"(coalesce(property_type_en, '') not in ('Land', 'Plot') or {LAND_VILLA})",
     ]
     params: list = ["%off%plan%", "%exist%", "%ready%", "%complet%"]
     if place:

@@ -19,6 +19,9 @@ from app.retrieval.evidence_capture import record_evidence
 
 _LOG = logging.getLogger(__name__)
 _FLOOR = "(case when floor ~ '^[0-9]{1,3}$' then floor::int end)"
+# A "Villa" registered as Land with no bedrooms recorded may be a bare plot, so it is not counted as a home.
+_SALE_TYPE = ("(case when property_type = 'Villa' and property_type_en = 'Land' and bedrooms is null "
+              "then 'Land' else property_type end)")
 _PLACE_COLS = ("master_project_prop_ai", "project_name_prop_ai", "building_name_prop_ai", "area_name_prop_ai")
 
 TABLES = {
@@ -28,7 +31,7 @@ TABLES = {
         "clean": CLEAN_SALE,
         "fields": {
             "community": "master_project_prop_ai", "project": "project_name_prop_ai", "building": "coalesce(building_name_prop_ai, project_name_prop_ai)",
-            "dld_area": "area_name_prop_ai", "developer": "developer_group", "property_type": "property_type",
+            "dld_area": "area_name_prop_ai", "developer": "developer_group", "property_type": _SALE_TYPE,
             "status": "development_status", "mortgage": "mortgage", "bedrooms": "bedrooms", "floor": _FLOOR,
             "price": "sale_price", "price_per_sqft": "price_per_sqft", "size_sqft": "procedure_area_sqft",
             "times_sold": "num_times_sold", "previous_price": "last_sale_price",
@@ -36,7 +39,7 @@ TABLES = {
             "days_since_previous_sale": "(instance_date - last_sale_date)",
         },
         "rows": ("instance_date as date", "project_name_prop_ai as project", "master_project_prop_ai as community",
-                 "bedrooms", "property_type", "development_status as status", "sale_price as price",
+                 "bedrooms", f"{_SALE_TYPE} as property_type", "development_status as status", "sale_price as price",
                  "round(procedure_area_sqft) as size_sqft", "round(price_per_sqft) as price_per_sqft", "floor", "mortgage"),
     },
     "rents": {
@@ -175,6 +178,31 @@ def _district_values(raw: str, districts: list[str]) -> list[str]:
     return [value for value in districts if _norm(value) == _norm(label)]
 
 
+@lru_cache(maxsize=1)
+def _developer_labels() -> tuple[str, ...]:
+    """Every developer spelling in the registers' own tables (about a thousand)."""
+    rows = fetch("select developer_group from public.propai_projects union select developer_group from public.propai_sales "
+                 "where instance_date >= current_date - interval '24 months'", [])
+    return tuple(sorted({r["developer_group"] for r in rows if (r.get("developer_group") or "").strip()}))
+
+
+_COMPANY_WORDS = frozenset("the real estate realty property properties developer developers development developments group "
+                           "holding holdings llc l c pjsc p j s fze by".split())
+
+
+def _developer_values(raw: str) -> list[str]:
+    """Stored spellings of a developer: as written, else the same name without company words ("Azizi" is stored as
+    "AZIZI DEVELOPMENTS", "Emaar Properties" as "EMAAR"), else the name inside a longer one ("BEYOND (OMNIYAT)")."""
+    words = lambda text: re.findall(r"[a-z0-9&]+", (text or "").lower())
+    core = lambda text: [w for w in words(text) if w not in _COMPANY_WORDS] or words(text)
+    labels, asked = _developer_labels(), core(raw)
+    if not asked:
+        return []
+    inside = lambda name: any(name[i:i + len(asked)] == asked for i in range(len(name) - len(asked) + 1))
+    return ([v for v in labels if _norm(v) == _norm(raw)] or [v for v in labels if core(v) == asked]
+            or [v for v in labels if inside(core(v))])
+
+
 def _place_match(names: list[str], known: dict) -> tuple[str, list]:
     exact = {_norm(n) for n in names}
     aliases = tuple(a for a in exact if 2 < len(a) <= 4)
@@ -234,6 +262,24 @@ def _places_clause(places: list[str], table: dict, start: str, end: str) -> tupl
     return "(" + " or ".join(sql) + ")", params, labelled
 
 
+def _without_developers(spec: dict, table: dict, start: str, end: str) -> list[str]:
+    """The named places, minus a filtered developer listed again as a place: places are alternatives, so "Al Furjan" +
+    "Azizi" would count Azizi homes everywhere. A community that shares its developer's name stays a place."""
+    places = spec.get("places") or []
+    developers = {v for f in spec.get("filters") or [] if f["field"] == "developer" and f["op"] in {"eq", "in"}
+                  for label in f["value"].split(",") if label.strip() for v in _developer_values(label.strip())}
+    if not places or not developers:
+        return places
+    known = _names_in_window(table["from"], table["date"], start, end)
+
+    def is_developer(raw):
+        stored = set(_developer_values(raw))
+        return (bool(stored) and stored <= developers
+                and _community_values(raw, known[table["fields"]["community"]], table) is None
+                and not _district_values(raw, known[table["fields"]["dld_area"]]))
+    return [raw for raw in places if not is_developer(raw.strip())]
+
+
 _SERIES_CAP = 120
 
 
@@ -256,7 +302,8 @@ def compile_spec(spec: dict, today: date, cap: int = 25) -> tuple[str, list]:
     where, params = [table["clean"]], []
     start = spec.get("date_from") or (today - timedelta(days=365)).isoformat()
     end = min(spec.get("date_to") or "9999", (today + timedelta(days=1)).isoformat())  # no future window
-    place_sql, place_params, labelled = _places_clause(spec.get("places") or [], table, start, end)
+    places = _without_developers(spec, table, start, end)
+    place_sql, place_params, labelled = _places_clause(places, table, start, end)
     if place_sql:
         where.append(place_sql)
         params += place_params
@@ -271,6 +318,13 @@ def compile_spec(spec: dict, today: date, cap: int = 25) -> tuple[str, list]:
             labels = f["value"].split(",") if f["op"] == "in" else [f["value"]]
             matches = [v for label in labels if label.strip()
                        for v in (_community_values(label.strip(), known[col], table) or [])]
+            where.append(f"{col} <> all(%s)" if f["op"] == "ne" else f"{col} = any(%s)")
+            params.append(list(dict.fromkeys(matches)))
+        elif f["field"] == "developer" and f["op"] in {"eq", "in", "ne"}:
+            labels = f["value"].split(",") if f["op"] == "in" else [f["value"]]
+            matches = [v for label in labels if label.strip() for v in _developer_values(label.strip())]
+            if not matches:  # an unrecognised name is not a developer with zero sales
+                raise ValueError(f"developer not recognised: {f['value']!r}")
             where.append(f"{col} <> all(%s)" if f["op"] == "ne" else f"{col} = any(%s)")
             params.append(list(dict.fromkeys(matches)))
         elif f["op"] == "in":
@@ -577,7 +631,15 @@ Report:
 {report}"""
 
 
-async def answer(question: str, structured, generate, today: date | None = None) -> str | None:
+def _with_developer(spec: dict, developer: str | None) -> dict:
+    """Keep the developer the conversation is about when the drafted query left it out."""
+    used = [f["field"] for f in spec.get("filters") or []] + list(spec.get("group_by") or [])
+    if not developer or "developer" in used or not _developer_values(developer):
+        return spec
+    return {**spec, "filters": [*(spec.get("filters") or []), {"field": "developer", "op": "eq", "value": developer}]}
+
+
+async def answer(question: str, structured, generate, today: date | None = None, developer: str | None = None) -> str | None:
     """A written answer from DLD records, or None when the question is not a records question or fails."""
     today = today or date.today()
     try:
@@ -586,6 +648,7 @@ async def answer(question: str, structured, generate, today: date | None = None)
             return None
         if spec.get("answerable") is not True:
             raise ValueError("Missing or invalid DLD answerability decision")
+        spec = await asyncio.to_thread(_with_developer, spec, developer)
         from app.core.progress import report
 
         report("fetching", f"Querying {describe(spec, today)}")

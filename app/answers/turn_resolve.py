@@ -298,6 +298,33 @@ def _context_schema() -> dict:
     return {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
 
 
+_NOT_READY_WORDS = re.compile(
+    r"\b(?:off[- ]?plan|under[- ]construction|unbuilt|unfinished|not\s+(?:yet\s+)?(?:ready|complete\w*|built)|launch\w*|new|"
+    r"upcoming|future|pre[- ]?(?:sale|launch)|hand(?:over|ing|ed)\w*|payment\s+plans?|instal\w+)\b", re.I)
+_THEY = re.compile(r"\b(?:they|their|theirs|them)\b", re.I)
+
+
+def _ground_search_scope(question, item, state, browse):
+    """Keep one meaning for one question when the planner words its plan differently."""
+    # ready=false filters to off-plan. A new English request that never says so did not ask for that filter.
+    if (item.get("requested_action") in {"search", "recommend"} and item.get("task_relation") == "new" and question.isascii()
+            and not _NOT_READY_WORDS.search(question)):
+        off_plan = lambda edit: (isinstance(edit, dict) and edit.get("field") == "ready"
+                                 and str(edit.get("value")).lower() == "false")
+        if item.get("ready") is False or any(off_plan(edit) for edit in item.get("constraints") or ()):
+            item = {**item, "ready": None, "constraints": [e for e in item.get("constraints") or () if not off_plan(e)]}
+    # "How many sales did they have?" straight after one developer's projects is about that developer.
+    scope = (browse or {}).get("scope") or {}
+    developers = scope.get("search_developers") or []
+    if (item.get("requested_action") in {"sales_count", "sales_stat", "sales_list"} and len(developers) == 1
+            and state.get("action") == "search" and item.get("subject") != "shown_projects"
+            and not item.get("developer") and not item.get("project") and _THEY.search(question)
+            and str(item.get("place") or scope.get("place") or "").casefold() == str(scope.get("place") or "").casefold()):
+        asked = str(item.get("standalone_question") or question).strip()
+        item = {**item, "developer": developers[0], "standalone_question": f"{asked} (developer: {developers[0]})"}
+    return item
+
+
 async def resolve_contextual_turn(question, memory, llm_generate, *, review=None):
     """Interpret state changes before handlers that would otherwise reuse old filters."""
     from app.answers.buyer_brief import is_shareable_brief_request
@@ -382,7 +409,7 @@ async def resolve_contextual_turn(question, memory, llm_generate, *, review=None
             "projects": [row["name"] for row in pending_information["projects"]],
             "missing": "Which project information the user wants",
         }
-    if attempted := {i: turn["intent_attempt"] for i, turn in enumerate(recent, 1) if turn.get("intent_attempt")}:
+    if attempted := {i: turn["intent_attempt"] for i, turn in enumerate(recent, 1 + len(getattr(memory, "earlier_turns", None) or [])) if turn.get("intent_attempt")}:
         context["prior_attempts"] = attempted
     if recent and (ranked_area := recent[-1].get("dld_ranked_area")):
         scope = ranked_area["spec"]
@@ -943,7 +970,7 @@ Conversation input:
         return None
     if not isinstance(result, dict) or result.get("route") not in _CONTEXT_ROUTES:
         return None
-    from app.answers.semantic_contract import normalize_subject
+    from app.answers.semantic_contract import normalize_subject, rate_times_area, typed_metric_mismatch
     from app.answers.plan_scope import normalize_sale_operation
 
     from app.answers.plan_scope import bind_portfolio_search_budget
@@ -951,6 +978,9 @@ Conversation input:
     def normalize_item(item, source):
         item = normalize_subject(normalize_sale_operation(item))
         item = normalize_buyer_route(source or question, item)
+        item = _ground_search_scope(question, item, state, getattr(memory, "project_browse", None))
+        if item.get("requested_action") == "calculate" and typed_metric_mismatch(item) and rate_times_area(question):
+            item = {**item, "calculation": None}  # a plain rate times area, whatever family the planner named
         if source:
             item = bind_portfolio_search_budget(source, item, scenario)
         evidence = item.get("order_evidence")
@@ -1108,10 +1138,14 @@ def contextual_market_resolution(question, memory, decision):
             result[key] = decision[key]
     if action in {"search", "recommend"}:
         result.update({key: decision[key] for key in ("home_type", "purpose", "goal") if decision.get(key) is not None})
-        cap_edit = next((item["operation"] for item in decision.get("constraints") or ()
-                         if item.get("field") == "budget_aed" and item.get("operation") in {"lt", "lte"}), None)
-        if cap_edit or continuing and state.get("search_budget_operator"):
-            result["search_budget_operator"] = cap_edit or state["search_budget_operator"]
+        price_edits = [item.get("operation") for item in decision.get("constraints") or () if item.get("field") == "budget_aed"]
+        directions = ("lt", "lte", "gt", "gte") if action == "recommend" else ("lt", "lte")
+        price_edit = next((op for op in price_edits if op in directions), None)
+        kept = state.get("search_budget_operator") if continuing else None
+        if kept in {"gt", "gte"} and any(op != "keep" for op in price_edits):
+            kept = None  # a newly stated budget is a limit, not the earlier minimum
+        if price_edit or kept:
+            result["search_budget_operator"] = price_edit or kept
     if decision.get("months") is not None:
         result.pop("year", None)
         result.pop("month", None)

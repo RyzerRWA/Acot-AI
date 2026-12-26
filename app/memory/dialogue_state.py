@@ -166,7 +166,7 @@ def normalize_dialogue_state(raw: dict[str, Any] | None) -> dict[str, Any]:
                 if isinstance(target, (tuple, list)) and len(target) == 2
                 and isinstance(target[0], str) and target[0].strip() and target[1] in ("area", "master")
             ))
-        if raw.get("search_budget_operator") in {"lt", "lte"}:
+        if raw.get("search_budget_operator") in ({"lt", "lte", "gt", "gte"} if base["action"] == "recommend" else {"lt", "lte"}):
             base["search_budget_operator"] = raw["search_budget_operator"]
         if raw.get("search_property_type") in {"apartment", "villa", "townhouse"}:
             base["search_property_type"] = raw["search_property_type"]

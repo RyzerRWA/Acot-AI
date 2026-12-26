@@ -34,6 +34,13 @@ _OTHER_ACTION = re.compile(
 _DISPLAYED = re.compile(r"\b(?:these|those|them|your shortlist|on screen)\b", re.I)
 _DEVELOPER_ONLY = re.compile(r"\b(?!ready\b|plan\b|resale\b|cash\b)[a-z][a-z0-9]*-only\b|\b(?:only by|developed by)\b", re.I)
 _EXCLUSIVE_CAP = re.compile(r"\b(?:under|below|less than)\s+(?:AED\s*)?\d", re.I)
+_AMOUNT = r"(?:AED|Dhs?\.?)?\s*\d[\d,.]*\s*(?:million|thousand|m|k)?\b"
+_FLOOR = re.compile(
+    rf"\b(?P<over>above|over|more than|greater than|exceeding)\s+(?P<a>{_AMOUNT})|"
+    rf"\b(?:at least|minimum(?: of)?|starting (?:from|at))\s+(?P<b>{_AMOUNT})|"
+    rf"(?P<c>{_AMOUNT})\s*(?:\+|(?:and|or) (?:above|over|more|up|higher)\b)", re.I)
+_CEILING = re.compile(r"\b(?:under|below|up to|at most|max(?:imum)?|less than)\b", re.I)
+_NEGATED = re.compile(r"(?:\b(?:no|not|never|cannot|without)\b|n['’]t\b)[^.;!?]{0,40}$", re.I)
 _LOCATION = re.compile(
     r"\b(?:in|within|at)\s+(.+?)(?=\s+(?:under|below|up to|at most|above|over|with|instead|please)\b|"
     r"\s+(?:in\s+(?:the\s+)?(?:last|past|next|Q[1-4]|20\d{2}|January|February|March|April|May|June|July|August|September|October|November|December)\b)|"
@@ -183,6 +190,18 @@ def is_absolute_budget_edit(question: str) -> bool:
 
 def requires_developer_match(question: str) -> bool:
     return bool(_DEVELOPER_ONLY.search(question))
+
+
+def price_floor(question: str | None, amount: int | None) -> str | None:
+    """'gt' for "above AED 10 million", 'gte' for "10 million and above", None when this amount is a cap."""
+    text = question or ""
+    if amount is None or _CEILING.search(text):
+        return None
+    for match in _FLOOR.finditer(text):
+        figure = match["a"] or match["b"] or match["c"]
+        if parse_budget_aed(figure) == amount and not _NEGATED.search(text[:match.start()]):
+            return "gt" if match["over"] else "gte"
+    return None
 
 
 def has_exclusive_price_cap(question: str) -> bool:

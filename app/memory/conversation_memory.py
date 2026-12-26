@@ -49,6 +49,10 @@ class ConversationMemory:
     """
 
     MAX_TURNS = 8
+    # Older turns keep only the buyer's own words, so a long chat still knows the budget or area stated at the start.
+    MAX_EARLIER = 50
+    KEEP_OPENING = 10
+    _EARLIER_FIELDS = ("user_question", "buyer_statements", "information_source", "sales_search_scope")
     MAX_CANDIDATES = 20
 
     def __init__(self, llm_client=None):
@@ -58,6 +62,7 @@ class ConversationMemory:
         # Conversation turns
         # ---------------------------------------------------------
         self.turns: List[Dict[str, Any]] = []
+        self.earlier_turns: List[Dict[str, Any]] = []
 
         # ---------------------------------------------------------
         # Currently active entities
@@ -1918,6 +1923,12 @@ Rules:
         # Keep memory bounded.
         # ---------------------------------------------------------
         if len(self.turns) > self.MAX_TURNS:
+            self.earlier_turns += [
+                {key: old[key] for key in self._EARLIER_FIELDS if old.get(key)}
+                for old in self.turns[: -self.MAX_TURNS]
+            ]
+            if len(self.earlier_turns) > self.MAX_EARLIER:  # the opening states the needs; drop the middle first
+                del self.earlier_turns[self.KEEP_OPENING : len(self.earlier_turns) - (self.MAX_EARLIER - self.KEEP_OPENING)]
             self.turns = self.turns[
                 -self.MAX_TURNS :
             ]
@@ -1932,6 +1943,7 @@ Rules:
         """
 
         self.turns.clear()
+        self.earlier_turns = []
 
         self.active_entities = {
             "city": None,

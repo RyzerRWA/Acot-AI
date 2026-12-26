@@ -351,6 +351,24 @@ def _per_area_product(text):
     return _decimal(rate.group(1)) * _decimal(areas[0][0])
 
 
+def rate_times_area(question):
+    """ "AED 1,500 per sq ft on 850 sq ft" with no other figure: the buyer asks for the product, however it was planned.
+    None when another number, a percentage or a monthly period could change what the total means."""
+    text = unicodedata.normalize('NFKC', str(question or ''))
+    figures = re.findall(r"\d[\d,]*(?:\.\d+)?", text)
+    if len(figures) != 2 or '%' in text or re.search(r"\bmonth|\bpercent|\b(?:USD|EUR|GBP|INR)\b|[$€£₹]", text, re.I):
+        return None
+    total = _per_area_product(text)
+    if not total:
+        return None
+    rate = re.search(r"(\d[\d,]*(?:\.\d+)?)\s*(?:aed\s*)?(?:per|/|a)\s*" + _AREA_UNIT, text, re.I)[1]
+    area = figures[1] if figures[0] == rate else figures[0]
+    unit = "sq m" if re.search(r"sq\.?\s*m|square\s+met", text, re.I) else "sq ft"
+    return (f"**The total is AED {total:,.0f}.**\n\n"
+            f"- **Calculation:** AED {rate} per {unit} × {area} {unit} = **AED {total:,.2f}**.\n"
+            "- **What it covers:** The rate times the area only, before any fees or taxes.")
+
+
 def _grounded_span(question, span):
     """Verbatim span, not a prefix of a longer amount or unit."""
     for match in re.finditer(re.escape(span), question):

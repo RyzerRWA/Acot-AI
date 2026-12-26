@@ -21,7 +21,7 @@ from app.answers.intent_route import (
     prior_anchor_question,
 )
 from app.answers.buyer_context import property_type_value
-from app.answers.query_rewrite import has_exclusive_price_cap
+from app.answers.query_rewrite import has_exclusive_price_cap, price_floor
 from app.answers.predict import (
     fetch_areas_near_budget,
     fetch_bedroom_median,
@@ -286,6 +286,12 @@ def recommend_data_turn(question: str, conversation_memory=None, route: dict | N
                 route["ready_only"] = True
             if requirements.get("exclusive_max_price"):
                 route["search_budget_operator"] = "lt"
+    if kind in {"filtered", "afford", "open_best"}:
+        requirements = recommendation_requirements(question, route)
+        if floor := requirements.get("min_price"):  # "above 10 million" is a search, and "show more" must keep it
+            kind = "filtered"
+            route = {**route, "kind": kind, "budget_aed": floor,
+                     "search_budget_operator": "gt" if requirements["exclusive_min_price"] else "gte"}
     if not route.get("source_question"):
         route = dict(route)
         route["source_question"] = (
@@ -739,6 +745,12 @@ def _ready_offplan_turn(question: str, route: dict | None = None, conversation_m
     )
 
 
+def _described_as_townhouses(row: dict) -> bool:
+    """The sale records file townhouses as villas; the project's own description is what tells them apart."""
+    text = str(row.get("description") or row.get("text") or "")
+    return bool(re.search(r"\btown\s?(?:house|home)s?\b", text, re.I)) and not re.search(r"\bvillas?\b", text, re.I)
+
+
 def _usable_family_project(row: dict) -> bool:
     raw = row.get("handover_time") or row.get("handover")
     if not raw:
@@ -826,6 +838,12 @@ def _family_areas_turn(question: str, route: dict | None = None, conversation_me
     projects: list[dict] = []
     villa_first = bool(focus.get("want_villas") or focus.get("avoid_towers") or focus.get("kids"))
 
+    villas_only = (route or {}).get("home_type") == "villa" or bool(re.search(r"\bvillas?\b", question or "", re.I)
+                                                                   and not re.search(r"\btown\s?(?:house|home)", question or "", re.I))
+
+    def usable(row: dict) -> bool:
+        return _usable_family_project(row) and not (villas_only and _described_as_townhouses(row))
+
     def _family_area_card(name: str) -> dict | None:
         mandatory = recommendation_requirements(question, route or {})
         if mandatory:
@@ -837,7 +855,7 @@ def _family_areas_turn(question: str, route: dict | None = None, conversation_me
                 )
             except Exception:
                 verified = []
-            return next((row for row in verified if _usable_family_project(row)), None)
+            return next((row for row in verified if usable(row)), None)
         filters: dict[str, Any] = {"communities": [name], "bedrooms": 3}
         if villa_first:
             filters["property_types"] = ["VILLA"]
@@ -845,13 +863,13 @@ def _family_areas_turn(question: str, route: dict | None = None, conversation_me
             rows, closest = _search(filters, limit=3)
         except Exception:
             rows, closest = [], []
-        chosen = next((row for row in (rows or closest) if _usable_family_project(row)), None)
+        chosen = next((row for row in (rows or closest) if usable(row)), None)
         if chosen is None and villa_first:
             try:
                 rows, closest = _search({"communities": [name], "bedrooms": 3}, limit=3)
             except Exception:
                 rows, closest = [], []
-            chosen = next((row for row in (rows or closest) if _usable_family_project(row)), None)
+            chosen = next((row for row in (rows or closest) if usable(row)), None)
         if not chosen:
             return None
         tagged = dict(chosen)
@@ -1153,7 +1171,11 @@ def recommendation_requirements(question, route):
     if beds is not None:
         filters["bedrooms"] = beds
     budget = route.get("budget_aed") or parse_budget_aed(question)
-    if budget:
+    operator = route.get("search_budget_operator")
+    floor = operator if operator in {"gt", "gte"} else None if operator else price_floor(question, budget)
+    if budget and floor:
+        filters.update(min_price=budget, exclusive_min_price=floor == "gt")
+    elif budget:
         filters["max_price"] = budget
         if route.get("search_budget_operator") == "lt" or has_exclusive_price_cap(question):
             filters["exclusive_max_price"] = True
@@ -1187,13 +1209,15 @@ def _verified_recommendation_pool(filters, *, limit, skip_names, sort="cheapest"
 
 
 def _eligible_recommendation_rows(rows, filters):
-    budget, beds = filters.get("max_price"), filters.get("bedrooms")
+    budget, beds, floor = filters.get("max_price"), filters.get("bedrooms"), filters.get("min_price")
     return [
         row for row in rows
         if row.get("sale_evidence_scoped") and row.get("price_kind") == "recent_sale"
         and (beds is None or row.get("bedroom_min") == row.get("bedroom_max") == beds)
         and (budget is None or (price := _num_price(row)) is not None
              and (price < budget if filters.get("exclusive_max_price") else price <= budget))
+        and (floor is None or (price := _num_price(row)) is not None
+             and (price > floor if filters.get("exclusive_min_price") else price >= floor))
         and _has_transaction_evidence(row)
     ]
 
@@ -1405,6 +1429,8 @@ def _filtered_turn(question: str, route: dict, conversation_memory=None) -> dict
             route = dict(route)
             route["household"] = people
     filters = recommendation_requirements(question, route)
+    if filters.get("min_price"):
+        route = {**route, "budget_aed": 0}  # a minimum is not a spending limit, so nothing below ranks or words it as one
     ptype = filters.get("property_type")
     if place and route.get("general_area_shortlist") and not route.get("months") and set(filters) == {"communities"}:
         from app.retrieval.evidence_capture import record_evidence
@@ -1456,6 +1482,9 @@ def _filtered_turn(question: str, route: dict, conversation_memory=None) -> dict
     if filters.get("max_price"):
         operator = "below" if filters.get("exclusive_max_price") else "at or below"
         bits.append(f"{operator} AED {int(filters['max_price']):,}")
+    elif filters.get("min_price"):
+        operator = "above" if filters["exclusive_min_price"] else "at or above"
+        bits.append(f"{operator} AED {int(filters['min_price']):,}")
     if months and not relaxed:
         bits.append("with an early handover")
     need = " ".join(bits) if bits else "this search"
@@ -1669,6 +1698,9 @@ def _filtered_turn(question: str, route: dict, conversation_memory=None) -> dict
             if budget:
                 operator = "below" if filters.get("exclusive_max_price") else "at or below"
                 budget_text = f" {operator} AED {budget:,}"
+            elif filters.get("min_price"):
+                operator = "above" if filters["exclusive_min_price"] else "at or above"
+                budget_text = f" {operator} AED {filters['min_price']:,}"
             project_label = f"one {label.removesuffix('s')}" if count == 1 else f"{count_label} {label}"
             here = "here is" if count == 1 else "here are"
             if route.get("presentation_purpose") == "investment":

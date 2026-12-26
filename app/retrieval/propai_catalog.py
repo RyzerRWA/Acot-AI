@@ -18,7 +18,7 @@ import re
 import time
 from datetime import date, datetime
 
-from app.database.postgres import CLEAN_SALE, DUBAI_TODAY_SQL, fetch
+from app.database.postgres import CLEAN_SALE, DUBAI_TODAY_SQL, SALE_TYPE_LABEL, VILLA_SALE, fetch
 from app.listings.tools import ALIASES
 from app.retrieval.place_lock import (
     asked_keys,
@@ -597,6 +597,8 @@ def _id_index(refresh: bool = False) -> dict[str, str]:
 _CATALOG_LABELS = {
     "dubai silicon oasis": ("SILICON OASIS", "master"),
     "al jaddaf": ("AL JADAF", "area"),
+    # One community filed under two master labels; each holds about half of its projects and sales.
+    "dubai hills estate": ("DUBAI HILLS", "master"),
 }
 
 # Scoped aliases shared by exact catalogue and comparison consumers. Dubai
@@ -922,8 +924,7 @@ def _browse_sale_filters(filters: dict) -> list[str]:
     if filters.get("verify_apartment_type") and kinds & {"apartment", "flat"}:
         clauses.append("property_sub_type_en = 'Flat'")
     if "villa" in kinds:
-        clauses.append("(property_sub_type_en = 'Villa' or "
-                       "(property_type_en = 'Villa' and nullif(btrim(property_sub_type_en), '') is null))")
+        clauses.append(VILLA_SALE)
     if "townhouse" in kinds:
         townhouse = "property_sub_type_en ilike '%%townhouse%%'"
         if filters.get("verify_recommendation_scope"):
@@ -936,6 +937,17 @@ def _browse_sale_filters(filters: dict) -> list[str]:
     if filters.get("ready_only"):
         scope.append("development_status = 'Existing'")
     return scope
+
+
+def _one_per_location(rows: list[dict], *, keep_first: bool = False) -> list[dict]:
+    """The catalogue holds a few projects twice under different names ("Palm Hills", "Palm Hills at Dubai Hills") with one
+    location record. Show each once, in its first position, preferring the entry that names its developer."""
+    kept: dict = {}
+    for row in rows:
+        identity = str(row.get("location_key") or "").strip().upper() or ("no location", row.get("key"))
+        if identity not in kept or (not keep_first and row.get("developer") and not kept[identity].get("developer")):
+            kept[identity] = row  # replacing a value keeps its place in the dict
+    return list(kept.values())
 
 
 def browse_projects_near_budget(
@@ -1147,6 +1159,7 @@ def agent_projects(
     band_join, band_params, band_select = "", [], ""
     lo, hi = filters.get("min_price"), filters.get("max_price")
     exclusive_max = filters.get("exclusive_max_price", False)
+    exclusive_min = filters.get("exclusive_min_price", False)
     if lo is not None or hi is not None or sale_filters or verify_scope:
         median = "percentile_cont(0.5) within group (order by sale_price)"
         band_where = [
@@ -1160,7 +1173,7 @@ def agent_projects(
             band_where.append("bedrooms = %s")
             band_params.append(int(float(filters["bedrooms"])))
         if lo is not None:
-            having.append(f"{median} >= %s")
+            having.append(f"{median} {'>' if exclusive_min else '>='} %s")
             band_params.append(lo)
         if hi is not None:
             having.append(f"{median} {'<' if exclusive_max else '<='} %s")
@@ -1218,6 +1231,9 @@ def agent_projects(
     )
     if not rows:
         return [], 0
+    fetched = len(rows)
+    rows = _one_per_location(rows, keep_first=bool(name))  # a search by name keeps the name that matched best
+    repeats = fetched - len(rows)
     projects = []
     for row in rows:
         agent_price = row.get("agent_price_from")
@@ -1311,7 +1327,7 @@ def agent_projects(
         projects = [
             project for project in projects
             if project.get("price")
-            and (lo is None or project["price"] >= lo)
+            and (lo is None or project["price"] > lo or (not exclusive_min and project["price"] == lo))
             and (hi is None or project["price"] < hi or (not exclusive_max and project["price"] == hi))
             # Budget answers only from recent recorded sales — never stale catalog.
             and (project.get("last_sold_on") or project.get("last_sale"))
@@ -1338,12 +1354,12 @@ def agent_projects(
                 project["metro_station"] = stations[project["id"]]
     # Count after eligibility, before excluding previously displayed projects.
     total = len(projects)
-    if fetch_limit is not None and len(rows) == fetch_limit:
+    if fetch_limit is not None and fetched == fetch_limit:
         count = fetch(
             f"select count(distinct {distinct_project})::int as n from {_UNIFIED_CATALOG_FROM} {band_join} where {where}",
             tuple([*band_params, *params]),
         )
-        total = count[0]["n"] if count else total
+        total = count[0]["n"] - repeats if count else total
     for project in projects:
         for key in ("bedroom_min", "bedroom_max"):
             if project.get(key) is not None:
@@ -1450,7 +1466,7 @@ def recent_sales(name, limit: int = 8, per_project: int = 5, offset: int = 0, *,
                    sale_price::bigint as price,
                    bedrooms,
                    round(procedure_area_sqft)::int as size_sqft,
-                   property_type_en as property_type,
+                   {SALE_TYPE_LABEL} as property_type,
                    row_number() over (
                        partition by upper(project_name_prop_ai)
                        order by instance_date desc nulls last
@@ -1773,7 +1789,7 @@ def latest_sales(
                sale_price::bigint as price,
                bedrooms,
                procedure_area_sqft as size_sqft,
-               property_type_en as property_type{identity}
+               {SALE_TYPE_LABEL} as property_type{identity}
         from propai_sales
         where {' and '.join(parts)}
         order by {price_order}instance_date desc nulls last, transaction_id desc nulls last,
@@ -2261,7 +2277,8 @@ def developer_inventory_evidence(developers, bedrooms, budget, *, inclusive=Fals
               and s.num_times_sold >= 2 and s.last_sale_date < s.instance_date
               and s.instance_date >= current_date - interval '12 months'
               and s.bedrooms = %s and s.sale_price {ceiling} %s
-              and (%s::text is null or lower(s.property_sub_type_en) = %s)
+              and (%s::text is null or lower(case when s.property_type = 'Villa' and s.property_type_en = 'Land'
+                                                  then 'Villa' else s.property_sub_type_en end) = %s)
             order by s.instance_date desc, s.transaction_id desc, s.source limit 5
         )
         select * from (

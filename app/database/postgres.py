@@ -108,6 +108,15 @@ def scalar(sql: str, params: tuple = ()):
 # Under AED 100k, or AED 150/sq ft (non-land), is a partial transfer or a typo, not a market sale.
 DUBAI_TODAY_SQL = "(now() at time zone 'Asia/Dubai')::date"
 
+# DLD registers most detached villas as Land (the plot with the home on it). Recorded bedrooms tell the home from a bare plot.
+LAND_VILLA = "(property_type = 'Villa' and property_type_en = 'Land' and bedrooms is not null)"
+# The one definition of a villa sale, for prices, searches and recommendations alike. Many are registered as Building.
+VILLA_SALE = ("(property_sub_type_en = 'Villa' or "
+              "(property_type_en = 'Villa' and nullif(btrim(property_sub_type_en), '') is null)"
+              f" or {LAND_VILLA})")
+# Registration type to show a buyer: "Villa", not "Land", for those homes.
+SALE_TYPE_LABEL = f"(case when {LAND_VILLA} then 'Villa' else property_type_en end)"
+
 CLEAN_SALE = (
     "deleted_at is null and coalesce(outlier_flag, '') <> 'True' and sale_price >= 100000 "
     f"and instance_date <= {DUBAI_TODAY_SQL} "

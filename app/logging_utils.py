@@ -14,7 +14,7 @@ global state per request: every print() is forwarded to a logger, and the
 active request is identified from a ContextVar so concurrent lines stay
 attributable.
 """
-
+ 
 import sys
 from contextvars import ContextVar
 from typing import Optional

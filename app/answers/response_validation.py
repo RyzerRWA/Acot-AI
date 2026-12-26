@@ -166,7 +166,11 @@ def writer_market_evidence(receipts):
 def conversation_context(memory):
     turns = (getattr(memory, "turns", None) or [])[-6:]
     fields = ("user_question", "answer", "intent_attempt", "buyer_statements")
+    from app.answers.conversation_recall import buyer_messages
+
+    earlier = list(buyer_messages(memory).values())[:-len(turns) or None]
     return {
+        **({"earlier_buyer_messages": {str(i): text[:300] for i, text in enumerate(earlier, 1)}} if earlier else {}),
         "recent_turns_order": "newest_first",
         **({"confirmed_shortlist": shortlist} if (shortlist := next((
             t["intent_attempt"] for t in reversed(turns)
@@ -311,7 +315,7 @@ def evaluation_payload(question, prior, prepared, answer, language):
                 prior = {**prior, "state": state}
         if receipt.get("source") == "recommendation_project_cohorts":
             cap = _decimal((data.get("scope") or {}).get("budget_aed"))
-            if cap and cap > 0:
+            if cap and cap > 0 and (data.get("scope") or {}).get("search_budget_operator") not in {"gt", "gte"}:
                 gaps = []
                 for project in (data.get("projects") or [])[:12]:
                     sales = project.get("sales") or {}
@@ -338,6 +342,11 @@ def evaluation_payload(question, prior, prepared, answer, language):
         prior = {**prior, "state": state}
     checks["conflicts"] = deterministic_conflicts(
         {**prepared, "question": question}, answer, requirements=requirements, checks=checks)
+    earlier = None
+    if isinstance(prior, dict) and prior.get("earlier_buyer_messages"):
+        # Its own section, so a long chat never crowds out the recent turns.
+        prior = dict(prior)
+        earlier = prior.pop("earlier_buyer_messages")
     router = prepared.get("response_judge_router") or {}
     if any(item.get("_budget_span") for item in router.get("actions") or () if isinstance(item, dict)):
         # Prioritize the verified independent filters within the existing field
@@ -346,6 +355,7 @@ def evaluation_payload(question, prior, prepared, answer, language):
     return {
         "question": _bounded(question, length=7000),
         "conversation": _section(prior, 7400, length=1400)[0],
+        **({"earlier_buyer_messages_oldest_first": _section(earlier, 5000, length=300)[0]} if earlier else {}),
         "router": _bounded(router, length=1100, items=20),
         "handler": prepared.get("advice_kind") or prepared.get("question_type"),
         "evidence": {

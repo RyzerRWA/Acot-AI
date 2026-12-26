@@ -32,7 +32,9 @@ def norm(s):
 
 
 def references_buyer_requirements(question):
-    return bool(re.search(r'\b(?:my|our)\s+(?:current\s+)?(?:requirements|preferences|criteria|needs)\b', question or '', re.I))
+    return bool(re.search(r"\b(?:my|our)\s+(?:current\s+)?(?:requirements|preferences|criteria|needs)\b"
+                          r"|\bwhat\s+(?:i|we)(?:['’]ve|\s+have)?\s+(?:already\s+)?(?:told\s+you|said|shared|mentioned)\b",
+                          question or '', re.I))
 
 
 def contains_span(text, span):
@@ -310,7 +312,7 @@ def confirmed_preference_update(memory, question):
 
 def remember_stated_purchase_brief(memory, question):
     """Save a stated personal purchase budget even when the turn also asks for help."""
-    from app.answers.intent_route import _property_type_from_text, parse_budget_aed
+    from app.answers.intent_route import _property_type_from_text, parse_bedrooms, parse_budget_aed
 
     if getattr(memory, 'buyer_brief', None) or re.search(r'\b(?:if|hypothetical|rent|rental|per month|per year)\b', question, re.I):
         return
@@ -324,6 +326,8 @@ def remember_stated_purchase_brief(memory, question):
     current = {**previous, 'purpose': {'value': purpose[0], 'quote': purpose[0]},
                'budget_aed': {'value': amount, 'quote': budget_clause[0]},
                'property_type': {'value': home, 'quote': question}}
+    if len(beds := parse_bedrooms(question)) == 1:
+        current['bedrooms'] = {'value': beds[0], 'quote': question}
     if basis := re.search(r'\b(?:all[- ]?in|(?:including|excluding)\s+(?:all\s+)?(?:fees|closing costs))\b', question, re.I):
         current['budget_basis'] = {'value': basis[0], 'quote': basis[0]}
     memory.buyer_context = current
