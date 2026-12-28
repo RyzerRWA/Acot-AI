@@ -9,7 +9,7 @@ Code runs the tools, does every calculation, and checks the final answer:
   * public search only after a database tool came back empty or partial (enforced in tools.run_tool)
   * at most MAX_ROUNDS rounds of tool calls (MAX_CALLS calls in all)
 
-Switch: ACOT_AGENT=1 turns it on. Any failure returns None and the existing pipeline answers.
+The agent always answers chat (ACOT_AGENT defaults to on). A failure returns None and the user gets a short retry note.
 """
 
 from __future__ import annotations
@@ -29,9 +29,14 @@ log = logging.getLogger("acot.agent")
 RECENT_CHARS = 9000  # cap for the recent turns' text (with the older lines and facts: about 6,000 tokens)
 MAX_ROUNDS = 4
 MAX_CALLS = 8
-TIMEOUT_SECONDS = 75     # safety net only; the budgets below normally end the turn well before it
-GATHER_SECONDS = 30      # after this, no more tool rounds: the answer is written from what was gathered
-TOOL_SECONDS = 15        # one tool that takes longer is skipped; the answer uses the others
+# Complete data over speed: under load a lookup waits its turn (and is tried again after an error) rather than
+# being dropped. The whole turn stays inside the backend's 110 s chat limit.
+TIMEOUT_SECONDS = 95     # safety net only; the budgets below normally end the turn well before it
+GATHER_SECONDS = 50      # after this, no more tool rounds: the answer is written from what was gathered
+TOOL_SECONDS = 40        # one lookup's limit; one that does not finish is named in the answer, never guessed
+STATEMENT_LIMIT = "38s"  # the database ends a query the agent stopped waiting for, freeing its connection
+UNFINISHED_NOTE = ("_Some figures for this question are still loading. Ask again in a minute for the complete "
+                   "picture._")
 
 SYSTEM = """You are ACOT, a Dubai real-estate assistant. Today is {today}.
 
@@ -52,7 +57,7 @@ Data rules:
   "(public sources)". Typical cases: floor plans, unit sizes, brochures, amenities, schools, parks, family
   suitability, upcoming launches, waterfront or new projects across Dubai, regulations, fees, visa rules, market
   news, or a project / unit type with under 8 records. Never tell the user we lack something you can search.
-- Default period: the last 12 months. Use another period only when the user asks for one.
+- Default period: the last 12 months. Use another period only when the user asks for one. "All time", "entire data", "full history", "ever" or "since records began" mean every recorded year: date_from 1998-01-01; label it "All recorded years".
 - Never calculate yourself: use the calculate tool for yields, % changes, differences, comparisons, rankings and
   purchase scenarios. Rankings only count items with at least 8 sales (and 8 rent contracts for rent or yield);
   mention items with less as limited data, never as cheapest or best.
@@ -71,9 +76,15 @@ Data rules:
   real data in our records: the same place without the bedroom or type filter (group by bedrooms to show what
   exists), and similar stored places from find_name (e.g. "Damac Hills 2" for "Damac Hills"). Offer that alternative
   with its figures.
+- A result with did_you_mean (or find_name's closest_unconfirmed): the name the user typed is not in our records and
+  the closest stored name may be a different place. Ask "Did you mean <closest>?" and give no figures for it yet.
+- A result with name_matched: say which stored name the figures are for ("Figures for Dubai Hills Estate").
+- A lookup that did not finish: never estimate or fill in its figures. Answer the other parts.
 - Listing ("show me", "projects in"): show every match returned (with its sales count); the 8-sales minimum never
   hides a project from a list, it only decides which projects may be called cheapest / best / top.
 - "Average", "typical", "औसत", "متوسط" mean the median unless the user explicitly says mean; call it the median.
+- A typical range is always p10 to p90 (market_summary's typical_low / typical_high, "the middle 80%"). Ask for p10 and
+  p90 with every median. Min and max are only for "cheapest" / "most expensive" and are never called typical.
   AED amounts without decimals.
 - "Compared with last year", "year on year": the last 12 months against the 12 months before them (two periods in
   one records_query, or two calls), not calendar years, unless the user names years.
@@ -564,11 +575,29 @@ async def run_agent(question: str, memory, llm, *, today=None) -> dict | None:
                 async def run(call, args, allowed):
                     if not allowed:
                         return {"ok": False, "error": "tool call limit reached; answer with what you have"}
-                    try:
-                        return await asyncio.wait_for(run_tool(call.function.name, args, ctx), TOOL_SECONDS)
-                    except TimeoutError:
-                        log.warning("agent tool %s skipped after %ss", call.function.name, TOOL_SECONDS)
-                        return {"ok": False, "error": "this lookup is still running; answer from the other results"}
+                    from app.database.postgres import statement_limit
+
+                    name = call.function.name
+                    statement_limit.set(STATEMENT_LIMIT)  # this task's lookups only (copied into their threads)
+                    unfinished = {"ok": False, "error": "this lookup did not finish; never estimate its figures, "
+                                                        "answer the other parts"}
+                    for attempt in (1, 2):
+                        try:
+                            result = await asyncio.wait_for(run_tool(name, args, ctx), TOOL_SECONDS)
+                        except TimeoutError:
+                            log.warning("agent tool %s did not finish in %ss", name, TOOL_SECONDS)
+                            result = None  # it already waited its full limit: no second try
+                            break
+                        if not result.get("retryable"):
+                            return result
+                        if attempt == 1 and time.monotonic() - started < GATHER_SECONDS:
+                            log.warning("agent tool %s failed; trying once more", name)
+                            await asyncio.sleep(1)
+                            continue
+                        break
+                    if name not in {"remember", "calculate", "shown_list"}:
+                        ctx.setdefault("unfinished", []).append(name)
+                    return unfinished
 
                 if web and database_first:
                     # A web search asked in the same round as database tools runs alongside them; it only
@@ -607,6 +636,10 @@ async def run_agent(question: str, memory, llm, *, today=None) -> dict | None:
     except Exception:
         log.warning("agent ran out of time or failed; answering from what it found", exc_info=True)
         answer = await _closing_answer(llm, messages, ctx)
+    if ctx.get("unfinished") and answer and answer != WAIT_REPLY:
+        # Never a silent gap: the user is told part of the data is still on its way.
+        log.warning("agent answered with unfinished lookups=%s", ctx["unfinished"])
+        answer = answer.rstrip() + "\n\n" + UNFINISHED_NOTE
     # Records queries become the shared search state, like the query-engine path.
     for item in reversed(used):
         if item["tool"] == "records_query" and item["ok"] and not item["empty"]:
@@ -633,4 +666,4 @@ async def run_agent(question: str, memory, llm, *, today=None) -> dict | None:
 
 
 def enabled() -> bool:
-    return os.getenv("ACOT_AGENT", "0").strip().lower() in {"1", "true", "yes", "on"}
+    return os.getenv("ACOT_AGENT", "1").strip().lower() in {"1", "true", "yes", "on"}

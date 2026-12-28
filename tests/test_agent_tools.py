@@ -231,3 +231,13 @@ def test_a_named_project_cluster_shows_its_projects_cards(monkeypatch):
     monkeypatch.setattr(catalog, "agent_projects", lambda args, limit: (rows, len(rows)))
     cards = loop._shown_projects("**Creek Beach offers a walkable lifestyle.**", {"place_names": ["Creek Beach"]})
     assert [c["key"] for c in cards] == ["B", "S"] and all("_at" not in c for c in cards)
+
+
+def test_a_community_named_as_a_records_filter_counts_as_a_place():
+    import app.agent.tools as tools
+
+    ctx = {}
+    tools._note_places(ctx, {"places": [], "filters": [
+        {"field": "community", "op": "in", "value": "Dubai Hills Estate, Arabian Ranches"},
+        {"field": "community", "op": "ne", "value": "JVC"}, {"field": "bedrooms", "op": "eq", "value": "4"}]}, {})
+    assert ctx["place_names"] == ["Dubai Hills Estate", "Arabian Ranches"]

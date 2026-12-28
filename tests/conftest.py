@@ -1,6 +1,11 @@
 import json
+import os
 
 import pytest
+
+# The live service always uses the agent. Tests that predate it check the old pipeline, so the suite runs with the
+# agent off unless the shell sets ACOT_AGENT (set here, before the app loads .env); agent tests set it themselves.
+os.environ.setdefault("ACOT_AGENT", "0")
 
 
 @pytest.fixture(autouse=True)

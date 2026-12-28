@@ -214,9 +214,10 @@ def _places_clause(places: list[str], table: dict, start: str, end: str) -> tupl
             continue
         raw = raw.strip()
         try:  # a misspelt name ("Dubai Hils Estate") becomes its stored label first: pgvector, checked by spelling
-            from app.retrieval.name_resolver import resolve
+            from app.retrieval.name_resolver import is_sure, resolve
 
-            raw = (resolve(raw) or {}).get("name") or raw
+            found = resolve(raw)
+            raw = found["name"] if is_sure(found) else raw  # a weaker match is never used without asking
         except Exception:
             pass
         known = _names_in_window(table["from"], table["date"], start, end)

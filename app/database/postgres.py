@@ -11,7 +11,14 @@ from app.retrieval.evidence_capture import record_property_rows
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
 _pool: ConnectionPool | None = None
-_READ_POOL_TIMEOUT_SECONDS = 5
+# Under load every connection can be busy: a read waits its turn for one instead of failing after a few seconds.
+_READ_POOL_TIMEOUT_SECONDS = float(os.getenv("DB_POOL_WAIT_SECONDS", "30"))
+# A time limit for one query, set by the chat agent's tools (see statement_limit): a lookup the agent stops waiting
+# for is ended by the database too, so it never keeps a connection from the next user. Scripts and the market
+# refresh set none.
+from contextvars import ContextVar
+
+statement_limit: ContextVar[str | None] = ContextVar("statement_limit", default=None)
 
 
 def _get_pool() -> ConnectionPool:
@@ -62,6 +69,8 @@ def fetch(sql: str, params: tuple = ()) -> list[dict]:
                 "select set_config('lock_timeout', '4s', true), "
                 "set_config('idle_in_transaction_session_timeout', '30s', true)"
             )
+            if (limit := statement_limit.get()):
+                conn.execute("select set_config('statement_timeout', %s, true)", (limit,))
             rows = conn.execute(f"select to_jsonb(r) - 'embedding' from ({sql}) r", params or None)
             return [row[0] for row in rows]
     try:

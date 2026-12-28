@@ -194,6 +194,38 @@ async def _summary_result(task) -> dict | None:
         return None
 
 
+# A bedroom count describes a home. DLD records offices, shops and warehouses with 0 bedrooms, so a "studio" without
+# a property type counted them too (Business Bay studio rent: 1,176 offices and 227 shops among 6,154 contracts).
+HOME_TYPES = "Apartment,Villa,Hotel Apartment,Stacked Townhouse"
+
+
+def _homes_only(spec: dict) -> bool:
+    """A query about bedrooms with no property type counts homes only. True when the filter was added."""
+    filters = spec.setdefault("filters", [])
+    fields = {f.get("field") for f in filters if isinstance(f, dict)}
+    if "property_type" in fields or not ("bedrooms" in fields or "bedrooms" in (spec.get("group_by") or [])):
+        return False
+    filters.append({"field": "property_type", "op": "in", "value": HOME_TYPES})
+    return True
+
+
+_ASK_ABOUT_NAME = ("This name is not in our records. The closest stored name may be a different place: ask the user "
+                   "whether they mean it, and give no figures for either name until they confirm.")
+
+
+async def _check_name(name: str) -> tuple[str | None, str | None]:
+    """(stored name to use, None) for an exact or near-certain match; (None, closest name) when the closest stored
+    name is too different to use without asking; (None, None) when nothing is close."""
+    from app.retrieval.name_resolver import _display, is_sure, resolve
+
+    found = await asyncio.to_thread(resolve, name)
+    if not found:
+        return None, None
+    if is_sure(found):
+        return found["name"], None
+    return None, _display(found["name"])
+
+
 async def _records_query(args: dict, ctx: dict) -> dict:
     from app.retrieval import dld_query as engine
     from app.database.postgres import fetch
@@ -203,6 +235,19 @@ async def _records_query(args: dict, ctx: dict) -> dict:
     if spec.get("answerable") is False:
         return {"ok": False, "reason": "not a DLD records question"}
     spec["answerable"] = True
+    places, matched, unsure = [], [], []
+    for raw in spec.get("places") or []:
+        stored, closest = await _check_name(str(raw))
+        if closest:
+            unsure.append({"asked": raw, "closest_in_records": closest})
+        places.append(stored or raw)
+        if stored and stored != raw:
+            matched.append({"asked": raw, "stored": stored})
+    if unsure:
+        return {"ok": True, "empty": True, "did_you_mean": unsure, "note": _ASK_ABOUT_NAME}
+    if spec.get("places"):
+        spec["places"] = places
+    homes_only = _homes_only(spec)
     if not spec.get("date_from") and not spec.get("period"):
         spec["date_from"] = (today.replace(year=today.year - 1) if not (today.month == 2 and today.day == 29)
                              else today.replace(year=today.year - 1, day=28)).isoformat()
@@ -237,12 +282,18 @@ async def _records_query(args: dict, ctx: dict) -> dict:
         if counting is not None:
             total = int((await counting)[0]["metric_1_count_none"])
     plain_rows = [_plain(r) for r in (rows or [])[:ROW_CAP]]
+    if matched:
+        ctx.setdefault("name_matches", []).extend(matched)
     _flag_outliers(plain_rows)
     _note_names(ctx, plain_rows)
     result = {"ok": True, "scope": engine.describe(spec, today), "spec": spec,
               "rows": plain_rows, "row_count": len(rows or [])}
     if total is not None:
         result["total_matching"] = total
+    if matched:
+        result["name_matched"] = matched
+    if homes_only:
+        result["homes_only"] = "Homes only (apartments, villas, hotel apartments, townhouses); offices and shops left out."
     if rows and (found := await _summary_result(summary)):
         result["market_summary"] = found
     if not rows:
@@ -399,8 +450,11 @@ async def _search_projects(args: dict, ctx: dict) -> dict:
     filters: dict[str, Any] = {}
     place = str(args.get("place") or "").strip()
     if place and place.lower() != "dubai":
-        fixed = await asyncio.to_thread(resolve, place)
-        filters["communities"] = [fixed["name"] if fixed else place]
+        fixed, closest = await _check_name(place)
+        if closest:
+            return {"ok": True, "empty": True, "did_you_mean": [{"asked": place, "closest_in_records": closest}],
+                    "note": _ASK_ABOUT_NAME}
+        filters["communities"] = [fixed or place]
     for key in ("bedrooms", "min_price", "max_price"):
         if args.get(key) is not None:
             filters[key] = args[key]
@@ -508,9 +562,14 @@ async def _project_details(args: dict, ctx: dict) -> dict:
         return {"ok": False, "reason": "no project name"}
     matches = await asyncio.to_thread(exact_project_candidates, name)
     asked = name
-    if not matches and (fixed := await asyncio.to_thread(resolve, name)):
-        name = fixed["name"]
-        matches = await asyncio.to_thread(exact_project_candidates, name)
+    if not matches:
+        fixed, closest = await _check_name(name)
+        if closest:
+            return {"ok": True, "empty": True, "did_you_mean": [{"asked": name, "closest_in_records": closest}],
+                    "note": _ASK_ABOUT_NAME}
+        if fixed:
+            name = fixed
+            matches = await asyncio.to_thread(exact_project_candidates, name)
     if not matches:
         return {"ok": True, "empty": True, "asked": asked}
     keys = [m["key"] for m in matches[:3]]
@@ -585,9 +644,10 @@ async def _find_name(args: dict, ctx: dict) -> dict:
     if not text:
         return {"ok": False, "reason": "no name"}
     exact = await asyncio.to_thread(is_exact, text)
-    fixed = None if exact else await asyncio.to_thread(resolve, text)
+    fixed, closest = (None, None) if exact else await _check_name(text)
     near = await asyncio.to_thread(search_propai, text, "places", 8)
-    return {"ok": True, "exact": exact, "best_match": text if exact else (fixed and fixed["name"]),
+    return {"ok": True, "exact": exact, "best_match": text if exact else fixed,
+            **({"closest_unconfirmed": closest, "note_on_closest": _ASK_ABOUT_NAME} if closest else {}),
             "note": "nearest_stored_names also shows similar real places (e.g. a phase 2) to offer as alternatives",
             "nearest_stored_names": [{"name": r.get("label"), "level": r.get("level"), "score": r.get("score")}
                                      for r in near]}
@@ -827,6 +887,9 @@ def _note_places(ctx: dict, args: dict, result: dict) -> None:
     """Community / area names a tool was asked about or returned; shown as cards only if the answer names them."""
     names = ctx.setdefault("place_names", [])
     found = [args.get("place"), args.get("community"), *(args.get("places") or []), *(args.get("areas") or [])]
+    for item in args.get("filters") or ():  # a records query can name the community as a filter instead
+        if isinstance(item, dict) and item.get("field") in {"community", "dld_area"} and item.get("op") in {"eq", "in"}:
+            found.extend(str(item.get("value") or "").split(","))
     for row in (result.get("areas") or []) if isinstance(result, dict) else []:
         if isinstance(row, dict):
             found.append(row.get("place") or row.get("area"))
@@ -852,9 +915,14 @@ async def run_tool(name: str, args: dict, ctx: dict) -> dict:
     try:
         result = await tool.run(args or {}, ctx)
         logging.getLogger("acot.agent").info("agent tool %s seconds=%.2f", name, time.monotonic() - started)
+        if name in {"records_query", "search_projects", "area_ranking"}:  # market filters only, no personal data
+            import json as _json
+
+            logging.getLogger("acot.agent").info("agent tool %s args=%s", name,
+                                                 _json.dumps(args, ensure_ascii=False, default=str)[:900])
     except Exception as exc:
         logging.getLogger("acot.agent").warning("tool %s failed", name, exc_info=True)
-        return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+        return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:200]}", "retryable": True}
     _note_places(ctx, args or {}, result)
     if name not in {"public_search", "remember", "calculate", "shown_list"}:
         ctx["database_checked"] = True

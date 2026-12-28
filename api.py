@@ -78,6 +78,12 @@ async def lifespan(_app: FastAPI):
             format="%(asctime)s %(levelname)s %(name)s %(message)s",
         )
         install_stdout_logger(logging.getLogger("acot.pipeline"))
+        # Database lookups run on background threads. Python sizes the default pool from the CPU count (5 threads on
+        # a 1-CPU server), which queued lookups under load; a fixed pool keeps them running.
+        from concurrent.futures import ThreadPoolExecutor
+
+        asyncio.get_running_loop().set_default_executor(
+            ThreadPoolExecutor(max_workers=int(os.getenv("ACOT_THREADS", "32")), thread_name_prefix="acot"))
 
         market_refresh.start_schedule()  # sales / rents / projects refresh every 2 days (MARKET_REFRESH_ENABLED=false to stop)
         get_api_components()

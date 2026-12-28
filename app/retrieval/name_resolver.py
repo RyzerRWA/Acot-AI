@@ -22,6 +22,14 @@ _SKIP = {"dubai", "uae", "all dubai", "united arab emirates"}
 _MIN_SPELLING = 0.72   # spelling similarity a correction needs on its own
 _MIN_VECTOR = 0.55     # the vector score a candidate needs at all
 _CLEAR_MARGIN = 0.03   # the winner must beat the next different label by this much
+# A correction used without asking: real typos ("Dubai Hils Estate", "Palm Jumeria", "Business bey") score 0.88 and
+# above. Below this the match may be a different place ("Zzyzx Gardens" -> Zazen Gardens, 0.77): ask the user.
+SURE_SPELLING = 0.85
+
+
+def is_sure(found: dict | None) -> bool:
+    """A resolve() result close enough in spelling to use without asking the user."""
+    return bool(found) and float(found.get("spelling") or 0) >= SURE_SPELLING
 
 
 def _norm(text: str) -> str:

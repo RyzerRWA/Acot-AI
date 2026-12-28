@@ -8302,6 +8302,7 @@ async def _prepare_acot_turn(question, components, *, semantic_decision=None, in
     # A broker's Ask ACOT turn carries their CRM (leads, pipeline, the lead on screen) in profile.companion. The
     # market agent has no CRM tools: the CRM companion answers lead / pipeline questions, and only a market
     # question (or the market half of a mixed one) goes on to the agent.
+    market_half = None
     if crm_companion and agent.enabled() and components.get("conversation_memory") is not None:
         from app.answers.broker_companion import prepare_companion_turn
 
@@ -8312,12 +8313,14 @@ async def _prepare_acot_turn(question, components, *, semantic_decision=None, in
         profile.pop("companion", None)
         if part.get("alsoMarket") and not part.get("market"):
             components["_carry_companion"] = part
+            # The agent gets only the market half; the leads half is answered by the companion below it.
+            market_half = part.get("marketQuestion")
         crm_companion = False
     if not crm_companion and agent.enabled() and (memory := components.get("conversation_memory")) is not None:
-        # The reasoning agent (ACOT_AGENT=1): tools, code-checked numbers; None falls back to the pipeline below.
+        # The reasoning agent answers every chat turn: tools, code-checked numbers; None gives a short retry note.
         llm = _llm_client_from(memory, components)
         if llm is not None and hasattr(llm, "client"):
-            done = await agent.run_agent(input_question or question, memory, llm)
+            done = await agent.run_agent(market_half or input_question or question, memory, llm)
             if not done:  # the chatbot never uses the old pipeline
                 return _fast_answer(question, agent.WAIT_REPLY)
             if done:
@@ -15018,6 +15021,16 @@ async def _prepare_chat_turn(question, components, language, *, repair_decision=
     return await _prepare_chat_turn_once(question, components, language, repair_decision=repair_decision)
 
 
+def _agent_answers(components) -> bool:
+    """The reasoning agent answers this turn (a broker CRM turn goes to the CRM companion first)."""
+    from app.agent import loop as agent
+
+    profile = components.get("profile") or {}
+    crm = ((components.get("audience") or "buyer") == "broker" and isinstance(profile, dict)
+           and isinstance(profile.get("companion"), dict) and profile["companion"].get("kind"))
+    return agent.enabled() and not crm
+
+
 async def _prepare_chat_turn_once(question, components, language, *, repair_decision=None):
     from app.answers.chat_language import simple_search_question, uses_hindi, validated_english_question
     from app.answers.response_validation import writer_market_evidence
@@ -15028,7 +15041,9 @@ async def _prepare_chat_turn_once(question, components, language, *, repair_deci
     generate = _llm_generate_from(memory, components)
     decision = repair_decision
     canonical = None
-    if uses_hindi(question) and generate and simple_search_question(question) is None:
+    if _agent_answers(components):
+        canonical = question  # the agent reads the user's own words: no planner or translation call first
+    elif uses_hindi(question) and generate and simple_search_question(question) is None:
         if decision is None:
             decision = await resolve_contextual_turn(question, memory, generate)
         canonical = validated_english_question(question, (decision or {}).get("canonical_question"))
@@ -15975,9 +15990,14 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
     async with lock:
         memory = components.get("conversation_memory")
         reported = None
-        if (reported := await _metro_turn(question, memory, language)):  # metro distance from a named place
+        from app.agent import loop as agent
+
+        # With the agent on, the chatbot never uses the old pipeline: metro and report questions go to the agent,
+        # which has the same records and public search.
+        old_shortcuts = not agent.enabled()  # old-pipeline shortcuts and recovery: only with the agent switched off
+        if old_shortcuts and (reported := await _metro_turn(question, memory, language)):  # metro distance
             working = _stage_judged_turn(components, memory)
-        elif (_REPORT_ASK.search(question) and not _pending_project_information(memory)
+        elif (old_shortcuts and _REPORT_ASK.search(question) and not _pending_project_information(memory)
               and not await asyncio.to_thread(looks_like_comparison, question)):
             working = _stage_judged_turn(components, memory)
             reported = await _dld_query_rescue(question, memory, working, language, {"verdict": "UNAVAILABLE"}, None,
@@ -16018,7 +16038,7 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
                                  or status.get("initial") == "UNAVAILABLE")
             searched = None
             public_tried = False
-            if partial and not judge_unavailable and not crm_turn:
+            if partial and old_shortcuts and not judge_unavailable and not crm_turn:
                 kept_prepared, kept_answer, kept_working, gaps = partial
                 completed = await _public_search_turn(
                     question, memory, kept_working, language, {**status, "public_gaps": gaps}, kept_answer, kept_prepared)
@@ -16029,7 +16049,8 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
             contract = prepared.get("_turn_contract")
             if contract and contract.requires_displayed_projects and prepared.get("action_status") == "clarification":
                 preserve_answer = True
-            if not input_only and not preserve_answer and not ours and not crm_turn and not judge_unavailable and working:
+            if (old_shortcuts and not input_only and not preserve_answer and not ours and not crm_turn
+                    and not judge_unavailable and working):
                 # Missing evidence can warrant another lookup. A missing verdict cannot.
                 plan = prepared.get("response_judge_router") or getattr(
                     working.get("conversation_memory"), "last_understanding", None) or {}
@@ -16062,7 +16083,8 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
             # An accepted answer can still leave parts open (amenities, schools, no matching project). The
             # reviewed gaps are typed, so registered market figures never reach the web whatever the plan.
             if (not searched and not public_tried and answer and status.get("public_gaps")
-                    and status.get("verdict") in validation.ACCEPTED and not judge_unavailable and not crm_turn):
+                    and status.get("verdict") in validation.ACCEPTED and not judge_unavailable and not crm_turn
+                    and old_shortcuts):
                 searched = await _public_search_turn(question, memory, working, language, status, answer, prepared)
             if searched:
                 identity = ((prepared or {}).get("retrieval_result") or {}).get("_project_identity")
