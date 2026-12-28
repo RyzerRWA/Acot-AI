@@ -284,6 +284,10 @@ def evaluation_payload(question, prior, prepared, answer, language):
         "verified_handler_evidence": _section(handler_evidence, 9200, depth=8 if official or has_fact_sheet else 7,
                                               length=2600, items=12),
     }
+    broker = (prepared.get("broker_companion") or {}).get("evidence")
+    if broker:
+        # The answer was written from every lead, so the check needs them all, not a sample.
+        evidence_sections["broker_crm"] = _section(broker, 60_000, length=600, items=60)
     checks = {"requirements": requirements}
     # The search cursor is bookkeeping, not a buyer's rejection of these homes.
     # Only relabel it in the judge's copy when the executor confirms a reset.
@@ -692,6 +696,8 @@ def verified_template_verdict(prepared, answer, payload, reviewed):
         cap = proof.get("all_in_budget_aed")
         if type(cap) is int and cap > 0 and proof.get("provisional_purchase_ceiling_aed") == cap * 100 // 102:
             return "VALID_LIMITATION"
+    if handler == "buying_costs" and proof and proof.get("total_on_top_aed"):
+        return "PASS"
     if handler == "appreciation_comparison" and isinstance(proof, list) and len(proof) == 2:
         if all(row.get("lookup") == "completed" for row in proof):
             return "VALID_LIMITATION"
@@ -725,6 +731,10 @@ Do not confuse a user-supplied hypothetical, an explanation, or a requested clar
 Check the text and all displayed records/documents. Detect invented figures, evidence substitutions, wrong
 record type, wrong dates, incorrect calculations, stale or unjustified repeats, and omitted available details.
 Equivalent requests can legitimately reuse evidence and similar answers. Prefer correctness over style.
+When a broker_crm section is present, the person asking is a broker and it holds their own leads, tasks, deals and
+projects. Treat it as verified records for lead names, scores, stages, budgets, areas and next steps. "wants" and
+"summary" are what the buyer told ACOT, and introStatus "accepted" means the broker can contact that buyer now.
+Which lead to call first is advice: accept it when the stated reasons match the records.
 Recent conversation turns are newest first. An evidence receipt may be a sample or a single-row probe.
 Match each claim against all evidence sections, including nested fact sheets and displayed rows. A probe with
 one row does not disprove other recorded rows. Requirement hints marked unverified are not proof of omission.
@@ -895,6 +905,13 @@ def public_gaps(grade, partial=False):
 
 
 def limitation(prepared, stage, language):
+    broker = prepared.get("broker_companion") or {}
+    if broker.get("alsoMarket"):
+        return ("मैं इसकी जाँच नहीं कर सका। कृपया बाज़ार और अपनी लीड्स के बारे में अलग-अलग पूछें।" if language == "hi" else
+                "I couldn’t check that answer just now. Please ask about the market and your leads separately.")
+    if broker:
+        return ("मैं इसे आपकी लीड्स से जाँच नहीं सका। कृपया फिर से पूछें या किसी एक लीड का नाम बताएँ।" if language == "hi" else
+                "I couldn’t check that answer against your leads just now. Please ask again, or name one lead.")
     plan = prepared.get("response_judge_router") or {}
     metric = plan.get("requested_metric") or plan.get("metric")
     action = plan.get("requested_action")

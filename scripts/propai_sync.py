@@ -6,6 +6,7 @@ trends are computed from the mirrored rows in SQL instead of spending requests o
 
     python scripts/propai_sync.py --probe            # 1 request per stream, prints a sample row's keys
     python scripts/propai_sync.py [projects rents sales brokers]   # resumable; re-run to continue / refresh
+    python scripts/propai_sync.py communities         # asking prices, yields and service charges, at most weekly
 
 Env: PROPAI_API_KEY, PROPAI_BASE_URL (default dev), PROPAI_REQUEST_BUDGET (default 1000, counted in the DB).
 """
@@ -125,6 +126,80 @@ def run(job, client, probe=False):
         cursor, page = nxt, page + 1
 
 
+def run_status(client):
+    """DLD progress and inspections for new and unfinished projects, longest-unchecked first, 20 per request.
+    False when the budget or a rate limit stopped it; the next run carries on with the rest."""
+    pool = _get_pool()
+    with pool.connection() as conn:
+        used = state(conn, "_budget")[4]
+        nums = [r[0] for r in conn.execute(
+            "select p.project_number from propai_projects p left join propai_project_status s using (project_number) "
+            "where coalesce(p.project_number, '') <> '' "
+            "and coalesce(s.payload->>'development_status', '') not in ('Finished', 'Cancelled') "
+            "group by 1 order by min(s.fetched_at) nulls first, 1")]
+    for i in range(0, len(nums), 20):
+        if used >= BUDGET:
+            print(f"status: request budget {BUDGET} reached, stopping (re-run to resume)")
+            return False
+        chunk = nums[i:i + 20]
+        resp = client.get("/data/projects/status", params={"project_number": ",".join(chunk), "page_size": 20})
+        used += 1
+        if resp.status_code != 429:
+            resp.raise_for_status()
+        with pool.connection() as conn:
+            conn.execute("update propai_sync_state set requests_used=%s, updated_at=now() where job='_budget'", (used,))
+            if resp.status_code == 429:
+                print("status: rate limited (429), stopping; re-run later")
+                return False
+            conn.cursor().executemany(
+                "insert into propai_project_status(project_number, payload) values (%s, %s) "
+                "on conflict (project_number) do update set payload=excluded.payload, fetched_at=now()",
+                [(str(r["project_number"]), json.dumps(r, default=str)) for r in rows_of(resp.json())])
+    return True
+
+
+
+# Asking prices, rental yields and service charges per community. By home size, because the figures over all homes together
+# are far from a typical home (AED 2.2M in Jumeirah Village Circle, where the median sale is 1M).
+COMMUNITY_HOMES = [("All", "All")] + [("Apartment", str(n)) for n in range(5)] + [("Villa", str(n)) for n in (2, 3, 4)]
+COMMUNITY_DAYS = 6  # market medians move slowly: about 17 requests a week, not on every refresh
+
+
+def run_communities(client):
+    """False when the budget or a rate limit stopped it; the next run starts it again."""
+    pool = _get_pool()
+    with pool.connection() as conn:
+        if conn.execute("select 1 from propai_sync_state where job='communities' and done and updated_at > now() - make_interval(days => %s)",
+                        (COMMUNITY_DAYS,)).fetchone():
+            return True
+        state(conn, "communities")
+        used = state(conn, "_budget")[4]
+    for kind, beds in COMMUNITY_HOMES:
+        page, more = 1, True
+        while more:
+            if used >= BUDGET:
+                print(f"communities: request budget {BUDGET} reached, stopping (re-run to resume)")
+                return False
+            resp = client.get("/data/masterprojects", params={"property_type": kind, "number_of_bedrooms": beds, "page_size": 100, "page": page})
+            used += 1
+            if resp.status_code != 429:
+                resp.raise_for_status()
+            body = {} if resp.status_code == 429 else resp.json()
+            with pool.connection() as conn:
+                conn.execute("update propai_sync_state set requests_used=%s, updated_at=now() where job='_budget'", (used,))
+                if resp.status_code == 429:
+                    print("communities: rate limited (429), stopping; re-run later")
+                    return False
+                conn.cursor().executemany(
+                    "insert into propai_raw(dataset,row_key,payload) values ('communities',%s,%s) "
+                    "on conflict (dataset,row_key) do update set payload=excluded.payload, fetched_at=now()",
+                    [("|".join((r["area_name_prop_ai"] or "", r["master_project_prop_ai"] or "", kind, beds)),
+                      json.dumps({**r, "property_type": kind, "number_of_bedrooms": beds}, default=str)) for r in rows_of(body)])
+            more = bool((body.get("pagination") or {}).get("has_next"))
+            page += 1
+    with pool.connection() as conn:
+        conn.execute("update propai_sync_state set done=true, updated_at=now() where job='communities'")
+    return True
 
 
 if __name__ == "__main__":
@@ -134,6 +209,9 @@ if __name__ == "__main__":
     with httpx.Client(base_url=os.getenv("PROPAI_BASE_URL", "https://dev-api.prop-ai.de"), timeout=120,
                       headers={"x-api-key": os.environ["PROPAI_API_KEY"], "Accept": "application/json"}) as cl:
         for j in args:
+            if j == "communities":
+                print("communities:", "up to date" if run_communities(cl) else "unfinished")
+                continue
             run(j, cl, probe="--probe" in sys.argv)
             if j == "brokers" and "--probe" not in sys.argv:   # idempotent, so safe after a partial run too
                 with _get_pool().connection() as c:

@@ -1600,7 +1600,7 @@ def _is_project_browse_question(question: str | None) -> bool:
 def _filter_aware_browse_intro(question, projects, structured_summary) -> str | None:
     """Open with matching count (ready / beds / place / budget) — no Understood line."""
     from app.answers.intent_route import parse_bedrooms, parse_budget_aed, extract_place
-    from app.answers.query_rewrite import has_exclusive_price_cap
+    from app.answers.query_rewrite import PRICE_ABOVE, has_exclusive_price_cap
 
     text = question or ""
     place = (
@@ -1621,7 +1621,7 @@ def _filter_aware_browse_intro(question, projects, structured_summary) -> str | 
     if cap_label is None and asked_max is not None:
         if has_exclusive_price_cap(text):
             cap_label = f"under AED {int(asked_max):,}"
-        elif not structured_summary.get("budget_miss") and re.search(r"\b(?:above|over|starting)\b", text, re.I):
+        elif not structured_summary.get("budget_miss") and PRICE_ABOVE.search(text):
             cap_label = f"from AED {int(asked_max):,}"
         else:
             cap_label = f"at or below AED {int(asked_max):,}"

@@ -1083,10 +1083,14 @@ def agent_projects(
             parts.append(f"key in ({waterfront_keys})")
         if filters.get("offplan_only") and not prefer_waterfront:
             parts.append("end_date >= current_date")
-    for key, op in (("handover_year_min", ">="), ("handover_year_max", "<=")):
-        if filters.get(key) is not None:  # end_date 0001-01-01 is a placeholder, not a handover
-            parts.append(f"end_date >= date '1990-01-01' and extract(year from end_date) {op} %s")
-            params.append(int(filters[key]))
+    first, last = filters.get("handover_year_min"), filters.get("handover_year_max")
+    if first is not None or last is not None:
+        # end_date 0001-01-01 is a placeholder, not a handover.
+        parts.append("end_date >= make_date(%s, 1, 1)")
+        params.append(int(first) if first is not None else 1990)
+        if last is not None:
+            parts.append("end_date < make_date(%s, 1, 1)")
+            params.append(int(last) + 1)
     if filters.get("ready_only") and verify_scope:
         parts.append(
             "(status_group = 'Completed' or development_status = 'FINISHED' "
@@ -1159,8 +1163,9 @@ def agent_projects(
         # the eligibility join, count and displayed sale facts.
         band_having = f"having {' and '.join(having)}" if having else ""
         band_join = (
-            f"join (select upper(location_key_project) as band_key, {median} as band_price from propai_sales "
-            f"where {' and '.join(band_where)} group by 1 {band_having}) band "
+            # materialized: otherwise a narrow project filter (one handover year) recomputes these medians per project, for minutes
+            f"join (with b as materialized (select upper(location_key_project) as band_key, {median} as band_price from propai_sales "
+            f"where {' and '.join(band_where)} group by 1 {band_having}) select * from b) band "
             "on band.band_key = upper(propai_projects.location_key)"
         )
         band_select = ", band_price"
@@ -1653,8 +1658,8 @@ def latest_sales(
         # community's namesake, not one building: the sales wanted are the whole community's.
         project_row = None
     if project_key:
-        parts.append("location_key_project = %s")
-        params.append(project_key)
+        parts.extend(["location_key_project = %s", _SITE_LAND])
+        params.extend([project_key, project_key])
         building_name = building_name or (sales_scope or {}).get("building_name")
         if building_name:
             parts.append("upper(btrim(building_name_prop_ai)) = %s")
@@ -3508,7 +3513,8 @@ def _live_project_details(key: str) -> dict:
 
         execute(
             "insert into propai_project_details(location_key, payload) values (%s, %s) "
-            "on conflict (location_key) do update set payload = excluded.payload, fetched_at = now()",
+            "on conflict (location_key) do update set payload = excluded.payload, fetched_at = now() "
+            "where excluded.payload <> '{}'::jsonb",  # an empty answer never wipes the details already saved
             (key, json.dumps(data)),
         )
     except Exception as exc:
@@ -3548,6 +3554,13 @@ def _numbered(payload: dict, prefix: str) -> list[str]:
         if value and value.lower() not in ("none", "null", "not found"):
             items.append(value)
     return items
+
+
+# A few Land sales among a project's unit sales are the developer buying the site, not homes sold (same rule as its page).
+# Takes the project key as its one parameter.
+_SITE_LAND = """(property_type is distinct from 'Land' or (
+    select count(*) filter (where x.property_type = 'Land') > count(*) filter (where x.property_type is distinct from 'Land')
+    from propai_sales x where x.location_key_project = %s and x.deleted_at is null))"""
 
 
 def project_fact_sheet(key: str) -> dict:
@@ -3611,7 +3624,10 @@ def project_fact_sheet(key: str) -> dict:
     try:
         sales = fetch(
             f"""
-            select count(*)::int as all_time,
+            select count(*)::int as all_time, min(instance_date) as first_sale,
+                   percentile_cont(0.5) within group (order by sale_price)::bigint as median_all_time,
+                   min(sale_price)::bigint as min_all_time, max(sale_price)::bigint as max_all_time,
+                   round(percentile_cont(0.5) within group (order by price_per_sqft))::int as median_psf_all_time,
                    count(*) filter (where instance_date >= now() - interval '12 months')::int as last_12m,
                    percentile_cont(0.5) within group (order by sale_price)
                        filter (where instance_date >= now() - interval '12 months')::bigint as median_12m,
@@ -3622,10 +3638,21 @@ def project_fact_sheet(key: str) -> dict:
                    max(round(procedure_area_sqft)) filter (where procedure_area_sqft > 0)::int as max_sqft,
                    max(instance_date) as latest
             from propai_sales
-            where deleted_at is null and sale_price > 0 and location_key_project = %s and {CLEAN_SALE}
+            where deleted_at is null and sale_price > 0 and location_key_project = %s and {CLEAN_SALE} and {_SITE_LAND}
             """,
-            (key,),
+            (key, key),
         )[0]
+        by_year = fetch(
+            f"""
+            select extract(year from instance_date)::int as year, count(*)::int as n,
+                   percentile_cont(0.5) within group (order by sale_price)::bigint as median,
+                   round(percentile_cont(0.5) within group (order by price_per_sqft))::int as median_psf
+            from propai_sales
+            where deleted_at is null and sale_price > 0 and location_key_project = %s and {CLEAN_SALE} and {_SITE_LAND}
+            group by 1 order by 1
+            """,
+            (key, key),
+        )
         by_beds = fetch(
             f"""
             select bedrooms, count(*)::int as n,
@@ -3638,11 +3665,11 @@ def project_fact_sheet(key: str) -> dict:
                    round(percentile_cont(0.5) within group (order by procedure_area_sqft)
                        filter (where procedure_area_sqft > 0))::int as median_sqft
             from propai_sales
-            where deleted_at is null and sale_price > 0 and location_key_project = %s and {CLEAN_SALE}
+            where deleted_at is null and sale_price > 0 and location_key_project = %s and {CLEAN_SALE} and {_SITE_LAND}
               and instance_date >= now() - interval '12 months'
             group by bedrooms order by bedrooms nulls last
             """,
-            (key,),
+            (key, key),
         )
         by_beds_all = fetch(
             f"""
@@ -3653,25 +3680,33 @@ def project_fact_sheet(key: str) -> dict:
                    min(round(procedure_area_sqft)) filter (where procedure_area_sqft > 0)::int as min_sqft,
                    max(round(procedure_area_sqft)) filter (where procedure_area_sqft > 0)::int as max_sqft
             from propai_sales
-            where deleted_at is null and sale_price > 0 and location_key_project = %s and {CLEAN_SALE}
+            where deleted_at is null and sale_price > 0 and location_key_project = %s and {CLEAN_SALE} and {_SITE_LAND}
             group by bedrooms order by bedrooms nulls last
             """,
-            (key,),
+            (key, key),
         )
         recent = fetch(
             f"""
             select instance_date as date, sale_price::bigint as price, bedrooms,
                    round(procedure_area_sqft)::int as size_sqft, trans_group_en as type
             from propai_sales
-            where location_key_project = %s and {CLEAN_SALE}
+            where location_key_project = %s and {CLEAN_SALE} and {_SITE_LAND}
             order by instance_date desc nulls last limit 6
             """,
-            (key,),
+            (key, key),
         )
     except Exception as exc:
         print(f"project sales facts failed: {exc}")
-        sales, by_beds, by_beds_all, recent = {}, [], [], []
+        sales, by_year, by_beds, by_beds_all, recent = {}, [], [], [], []
     try:
+        rents_all = fetch(
+            """
+            select count(*)::int as contracts, min(contract_start_date) as first_contract,
+                   percentile_cont(0.5) within group (order by annual_amount)::bigint as median_annual
+            from propai_rents where deleted_at is null and annual_amount > 0 and location_key_project = %s
+            """,
+            (key,),
+        )[0]
         rents = fetch(
             """
             select count(*)::int as contracts,
@@ -3697,14 +3732,15 @@ def project_fact_sheet(key: str) -> dict:
         )
     except Exception as exc:
         print(f"project rent facts failed: {exc}")
-        rents, rent_beds = {}, []
+        rents, rents_all, rent_beds = {}, {}, []
     facts["sales"] = {
         **(sales or {}),
         "by_bedrooms_12m": by_beds,
         "by_bedrooms_all_time": by_beds_all,
+        "by_year": by_year,
         "most_recent": recent,
     }
-    facts["rents"] = {**(rents or {}), "by_bedrooms_12m": rent_beds}
+    facts["rents"] = {**(rents or {}), "by_bedrooms_12m": rent_beds, "all_time": rents_all}
     return {k: v for k, v in facts.items() if v not in (None, "", [], {})}
 
 
@@ -3775,6 +3811,32 @@ def project_documents_for_question(question: str | None, *, exact_name: str | No
     return {"project": row["name"], "community": row.get("master_project") or row.get("area"),
             "developer": row.get("developer"), "status": details.get("offplan_status"),
             "completion": details.get("offplan_completion_year"), "documents": docs}
+
+
+def _link_still_works(url: str) -> bool:
+    """Whether a signed Prop-AI link has more than five minutes left."""
+    from datetime import datetime, timedelta, timezone
+
+    signed, lasts = re.search(r"X-Amz-Date=(\d{8}T\d{6}Z)", url), re.search(r"X-Amz-Expires=(\d+)", url)
+    if not (signed and lasts):
+        return False
+    start = datetime.strptime(signed[1], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) < start + timedelta(seconds=int(lasts[1]) - 300)
+
+
+def project_document_link(key: str, file: str) -> str | None:
+    """A working link to one of a project's files. Prop-AI is asked (one metered request) only for a file on record
+    whose saved link has run out; its answer is saved, so the project's other files then open without asking again."""
+    def find(details: dict) -> str | None:
+        links = (u for field in ("docs_brochure", "docs_floorplans", "docs_payment_plan", "docs_masterplan", "dosc_masterplan")
+                 for u in _doc_links(details.get(field)))
+        return next((u for u in links if u.split("?")[0].rsplit("/", 1)[-1] == file), None)
+
+    rows = fetch("select payload from propai_project_details where location_key = %s", (key,))
+    saved = find((rows[0].get("payload") if rows else None) or {})
+    if not saved or _link_still_works(saved):
+        return saved
+    return find(_live_project_details(key))
 
 
 def latest_sale_record(project_name: str | None) -> dict | None:

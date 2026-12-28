@@ -211,8 +211,10 @@ def public_answer(question: str, known: str | None = None) -> dict | None:
     text = re.sub(r"[^a-z0-9 ]+", "", str(question or "").lower()).strip()
     if not text:
         return None
-    prompt = _PUBLIC_PROMPT.format(question=question)
-    key = f"P4:{' '.join(text.split())}"
+    from app.answers.regulations import facts_block, relevant_facts
+
+    prompt = facts_block(relevant_facts(question)) + _PUBLIC_PROMPT.format(question=question)
+    key = f"P5:{' '.join(text.split())}"
     if known and known.strip():
         prompt += _KNOWN_PROMPT.format(known=known.strip())
         key += f"|{hashlib.sha256(known.strip().encode()).hexdigest()[:16]}"

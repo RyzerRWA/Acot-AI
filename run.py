@@ -31,6 +31,7 @@ from app.answers.intent_route import (
 )
 from app.listings.agent import EARLIER_NAME, ListingAgent, ListingsUnavailable, _ID_TAG as _AGENT_TAG
 from app.llm.client import LLMQueueTimeoutError
+from app.answers.query_rewrite import OVER
 from app.answers.spoken import start_spoken_reply
 from app.answers.public_language import PublicAnswerStream, public_answer_text, public_summary_text, review_text
 from app.answers.chat_language import HINDI_CLARIFY, english_search_question, hindi_answer, reply_language
@@ -450,8 +451,12 @@ _READY_ONLY_ASK = re.compile(
     re.I,
 )
 _PRICE_FLOOR_ASK = re.compile(
-    r"\b(?:above|over|starting\s+(?:above|from|at)|greater\s+than|more\s+than)\b",
+    rf"\b(?:above|{OVER}|starting\s+(?:above|from|at)|greater\s+than|more\s+than)\b",
     re.I,
+)
+# "near that budget", "around AED 1M": show prices closest to the cap first, not the cheapest.
+_NEAR_BUDGET_ASK = re.compile(
+    r"\b(?:near|around|close to|about)\s+(?:(?:that|this|my|the|a)\s+)?(?:budget|price|(?:aed\s*)?\d[\d,.]*\s*(?:k|m|million)\b)", re.I,
 )
 _PRICE_CEILING_ASK = re.compile(
     r"\b(?:under|below|up\s+to|max(?:imum)?|no\s+more\s+than|less\s+than)\b",
@@ -679,8 +684,12 @@ def _sale_line(sale) -> str:
     if sale.get("price") is not None:
         parts.append(f"AED {int(sale['price']):,}")
     beds = sale.get("bedrooms")
+    if sale.get("property_type") == "Building":
+        parts.append("whole building")
     if beds == 0:
         parts.append("studio")
+    elif beds == 99:  # DLD's code for a penthouse
+        parts.append("penthouse")
     elif beds is not None:
         parts.append("1 bedroom" if int(beds) == 1 else f"{int(beds)} bedrooms")
     if sale.get("size_sqft"):
@@ -715,8 +724,9 @@ def _sale_entries(sales) -> str:
             project = str(sale.get("project") or "Project name unavailable").replace("|", "/")
             price = f"**AED {int(sale['price']):,}**" if sale.get("price") is not None else "Not recorded"
             beds = sale.get("bedrooms")
-            bedroom_type = ("Studio" if beds == 0 else "1 bedroom" if beds == 1 else f"{int(beds)} bedrooms"
-                            if beds is not None else "Not recorded")
+            bedroom_type = ("Studio" if beds == 0 else "Penthouse" if beds == 99 else "1 bedroom" if beds == 1
+                            else f"{int(beds)} bedrooms" if beds is not None
+                            else "Whole building" if sale.get("property_type") == "Building" else "Not recorded")
             size = f"{int(sale['size_sqft']):,}" if sale.get("size_sqft") else "Not recorded"
             price_per_sqft = sale.get("price_per_sqft")
             cells = [date, f"**{project}**", price, bedroom_type, size]
@@ -828,6 +838,8 @@ def _bed_label(bed) -> str:
         return "studio"
     if bed is None:
         return "homes"
+    if int(bed) == 99:  # DLD's code for a penthouse
+        return "penthouse"
     return "1-bedroom" if int(bed) == 1 else f"{int(bed)}-bedroom"
 
 
@@ -1333,7 +1345,14 @@ def _applied_filters(payload, beds, place):
         f"in {place}" if place and str(place).strip().lower() != "dubai" else None,
         f"{'under' if payload.get('exclusive_max_price') else 'at or below'} AED {int(payload['max_price']):,}" if payload.get("max_price") is not None else None,
         f"above AED {int(payload['min_price']):,}" if payload.get("min_price") is not None else None,
+        _handover_label(payload.get("handover_year_min"), payload.get("handover_year_max")),
     ) if b]
+
+
+def _handover_label(first, last):
+    if first and last:
+        return f"handover in {first}" if first == last else f"handover {first} to {last}"
+    return f"handover from {first}" if first else f"handover by {last}" if last else None
 
 
 def _all_in_budget_turn(question, memory=None, decision=None):
@@ -1475,6 +1494,11 @@ def _relax_offer(payload, beds, place):
 _HANDOVER_BOUND = re.compile(
     r"\b(?:hand(?:ing|s|ed)?\s*over|handovers?|complet(?:es|ing|ion)|deliver(?:y|s|ed|ing))\b[^.?!\d]{0,25}?"
     r"\b(no later than|on or before|in or before|later than|earlier than|after|beyond|before|by|until|from|in|during)\s+(20\d\d)\b", re.I)
+# One year, "hand over in 2027" or "2027 handover". Ranges ("2027 or 2028", "2027 onwards") are left alone.
+_HANDOVER_YEAR = re.compile(
+    r"\b(?:hand(?:ing|s|ed)?[\s-]*over|handovers?|complet(?:e|es|ing|ion)|deliver(?:y|s|ed|ing)?)"
+    r"(?:\s+(?:dates?|year|is|are|due|expected|planned|scheduled|in|during|of|for|early|mid|late))*\s+(20\d\d)\b"
+    r"(?!\s*(?:or|and|to|-|–|onwards?|\+))|\b(?<!or )(?<!and )(?<!to )(?<!-)(20\d\d)\s+(?:handovers?|completion|delivery)\b", re.I)
 _REMOVE_ASK = re.compile(r"\b(?:remove|exclude|drop|hide|without|filter out|take out|skip|get rid of)\b", re.I)
 
 
@@ -1482,13 +1506,20 @@ def _handover_bound(text: str) -> dict | None:
     """Handover-year range a search follow-up asks for: "remove the ones handing over after 2027" -> {"max": 2027}."""
     match = _HANDOVER_BOUND.search(text or "")
     if not match:
-        return None
+        exact = _HANDOVER_YEAR.search(text or "")
+        if not exact or _REMOVE_ASK.search(text[:exact.start()]) or re.search(r"\bnot\s+$", text[:exact.start()], re.I):
+            return None
+        year = int(exact.group(1) or exact.group(2))
+        return {"min": year, "max": year}
     word, year = match.group(1).lower(), int(match.group(2))
     later = word in {"after", "later than", "beyond"}
     from_year = word == "from"
     before = word in {"before", "earlier than"}
-    if word in {"in", "during"}:  # "handing over in 2027": that year only
-        return None if _REMOVE_ASK.search(text[:match.start()]) else {"min": year, "max": year}
+    if word in {"in", "during"}:  # "handing over in 2027": that year only, never a range or a negation
+        if (_REMOVE_ASK.search(text[:match.start()]) or re.search(r"\bnot\s+(?:\S+\s+){0,2}$", text[:match.start()], re.I)
+                or re.match(r"\s*(?:or|and|to|-|–|onwards?|\+)", text[match.end():], re.I)):
+            return None
+        return {"min": year, "max": year}
     if _REMOVE_ASK.search(text[:match.start()]):  # removing a range keeps its complement
         return {"max": year} if later else {"max": year - 1} if from_year else {"min": year} if before else {"min": year + 1}
     return {"min": year + 1} if later else {"min": year} if from_year else {"max": year - 1} if before else {"max": year}
@@ -1528,7 +1559,9 @@ def _villa_community_alternatives(payload, place):
 def _execute_search_from_state(question, conversation_memory, *, more: bool = False, constraint_note=None,
                                page_size=None, preserve_browse=False):
     """Re-run project browse from dialogue_state slots."""
-    from app.answers.query_rewrite import has_exclusive_price_cap, is_fresh_filtered_browse, requires_developer_match
+    from app.answers.query_rewrite import (
+        PRICE_ABOVE, has_exclusive_price_cap, is_fresh_filtered_browse, requires_developer_match,
+    )
     from app.retrieval.propai_catalog import RECENT_SALE_MONTHS, browse_projects_near_budget
 
     if hasattr(conversation_memory, "get_dialogue_state"):
@@ -1568,6 +1601,8 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
     from app.retrieval.propai_catalog import developers_in_question
 
     source = state.get("source_question") or question
+    if not state.get("handover_years") and (years := _handover_bound(source)):
+        state = {**state, "handover_years": years}  # saved with the search, so later pages keep it
     filters_question = source if more else question
     preferences = state.get("search_preferences") or {}
     for key in ("waterfront", "metro", "near_area"):
@@ -1607,8 +1642,8 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
             exclusive_cap = state["search_budget_operator"] == "lt"
         if state.get("search_budget_operator") in {"gt", "gte"}:
             payload["min_price"] = budget
-        elif exclusive_cap or state.get("strict_budget") or state.get("prefer_cheaper") or not re.search(
-            r"\b(?:above|over|starting)\b", str(state.get("source_question") or ""), re.I
+        elif exclusive_cap or state.get("strict_budget") or state.get("prefer_cheaper") or not PRICE_ABOVE.search(
+            str(state.get("source_question") or "")
         ):
             payload["max_price"] = budget
             if state.get("strict_budget"):
@@ -1640,7 +1675,8 @@ def _execute_search_from_state(question, conversation_memory, *, more: bool = Fa
             if isinstance(item, dict) and str(item.get("name") or "").strip()
         ]))
     sort = (
-        "cheapest" if payload.get("max_price") is not None or state.get("prefer_cheaper")
+        "priciest" if payload.get("max_price") is not None and _NEAR_BUDGET_ASK.search(source)
+        else "cheapest" if payload.get("max_price") is not None or state.get("prefer_cheaper")
         else "priciest" if payload.get("min_price") is not None
         else "latest_handover"
     )
@@ -2230,6 +2266,8 @@ rent registrations).
 - "Starting price" means the lowest layout starting_price_from (developer price). Also give the 12-month median recorded sale when present, labelled as recorded sales.
 - Payment plans: list `payment_plans` if present; if absent for a Completed / Secondary Ready project, state that no developer payment plan is on record because the project is completed / secondary ready, and give the recorded price & rent summary instead.
 - Floors, building structure, features or amenities: check `building_description`, `floors`, `amenities`, `highlights`, and `project_details`.
+- Codes such as "2B+G+M+3P+18+R" describe the building, never bedrooms: B basement levels, G ground floor, P podium levels, a plain number or F upper floors, R roof; M is a mezzanine when it comes before the upper floors and a mechanical floor after them. Write them out in words.
+- Period: use the last 12 months unless the buyer asks for all time, the full history or a year; then use `sales.all_time`, `sales.median_all_time`, `sales.by_year`, `sales.by_bedrooms_all_time` or `rents.all_time`. Always say which period a figure covers. When it helps, give both.
 - Sales or rent questions: use the sales and rents sections (AED, newest first). Keep the day when an exact date is available, and use Month YYYY when only the month is known.
 - If a specific requested field is not in the facts, say that detail is not on record while still sharing the relevant verified project facts you do have. Never invent figures.
 - For detailed replies, use short Markdown headings only where they help, such as Project Overview, Sales Performance, Rental Performance or Payment Plans. Under each heading, use short bullets with bold fact labels. Skip empty sections and avoid repeating figures.
@@ -7433,7 +7471,7 @@ def _latest_sale_turn(question):
     r, latest_any = rows[0], (feed[0]["d"] if feed else None)
     when = r["instance_date"]
     beds = r.get("bedrooms")
-    beds_text = "studio" if beds == 0 else (f"{int(beds)}-bed" if beds is not None else "bedrooms not recorded")
+    beds_text = "studio" if beds == 0 else "penthouse" if beds == 99 else (f"{int(beds)}-bed" if beds is not None else "bedrooms not recorded")
     size = f", {int(r['procedure_area_sqft']):,} sq ft" if r.get("procedure_area_sqft") else ""
     today = date.today()
     lag = (today - date.fromisoformat(str(latest_any)[:10])).days if latest_any else None
@@ -8251,7 +8289,6 @@ async def _attach_search_leases(question, decision, prepared, memory, *, linked_
 
 async def _prepare_acot_turn(question, components, *, semantic_decision=None, input_question=None):
     """Prepare a turn; a broker's CRM/claim part carried from a mixed question rides along with the market answer."""
-    components.pop("_carry_companion", None)
     components.pop("_resolved_action", None)  # set per turn by the understanding step
     from app.agent import loop as agent
 
@@ -8314,8 +8351,14 @@ async def _prepare_acot_turn(question, components, *, semantic_decision=None, in
 
         semantic_decision = normalize_buyer_route(input_question or question, semantic_decision)
     coverage_context = {"decision": semantic_decision, "input_question": input_question}
-    prepared = await _prepare_acot_turn_inner(request, components, original_question=question,
-                                             coverage_context=coverage_context)
+    profile = components.get("profile")
+    companion = profile.get("companion") if isinstance(profile, dict) else None
+    try:
+        prepared = await _prepare_acot_turn_inner(request, components, original_question=question,
+                                                 coverage_context=coverage_context)
+    finally:
+        if companion:  # the broker step takes it so sub-turns don't ask twice; a retry of this question needs it back
+            profile["companion"] = companion
     decision = coverage_context.get("decision") or {}
     from app.answers.semantic_contract import TurnContract, execution_summary
 
@@ -8421,7 +8464,7 @@ async def _prepare_acot_turn(question, components, *, semantic_decision=None, in
         recall = render_recall(components.get("conversation_memory"), decision)
         prepared["companion_suffix"] = "\n\n".join(filter(None, (prepared.get("companion_suffix"), recall)))
     prepared["question"] = question
-    carry = components.pop("_carry_companion", None)
+    carry = coverage_context.get("carry_companion")
     if carry and not prepared.get("broker_companion"):
         prepared["broker_companion"] = carry
         prepared["companion_suffix"] = f"**For you:** {carry['answer']}" if carry.get("answer") else ""
@@ -9779,7 +9822,7 @@ async def _scoped_project_market_comparison(question, memory, decision, *, pendi
     from calendar import monthrange
     from datetime import date, timedelta
 
-    from app.answers.plan_scope import date_scope, normalize_scope_slots
+    from app.answers.plan_scope import date_scope, normalize_scope_slots, period_label
     from app.answers.analytical_context import RENT_COMPARISON_FIELDS, SALE_COMPARISON_FIELDS, _sale_amount, comparison_bedrooms
     from app.answers.sales_window import sales_window
     from app.answers.turn_resolve import market_today
@@ -10249,7 +10292,7 @@ async def _scoped_project_market_comparison(question, memory, decision, *, pendi
     scope += f"{home}, " if home else ""
     if sales and sale_segment.get("status"):
         scope += f"{sale_segment['status']} sales, "
-    period = f"{start} to {(date.fromisoformat(end) - timedelta(days=1)).isoformat()}"
+    period = period_label(start, (date.fromisoformat(end) - timedelta(days=1)).isoformat())
     yield_leader = None
     if len(projects) == 1 and leases and not income and not sales:
         name = projects[0]["name"]
@@ -10508,8 +10551,9 @@ def _recommend_from_buyer_requirements(question, memory, decision):
 
 
 async def _displayed_space_value(question, memory, decision):
-    from app.answers.plan_scope import date_scope
+    from app.answers.plan_scope import ALL_TIME_START, date_scope, period_label
     from app.answers.sales_window import sales_window
+    from app.answers.turn_resolve import market_today
     from app.retrieval.propai_catalog import exact_project_candidates, latest_sales
 
     projects = _referenced_project_rows(memory, decision, question)
@@ -10527,7 +10571,8 @@ async def _displayed_space_value(question, memory, decision):
     if saved.get("ready_only"):
         scope["status"] = "Existing"
     if bounds:
-        label = f"{bounds['date_from']} to {bounds['date_to']} (end excluded)"
+        label = (period_label(bounds["date_from"], market_today().isoformat()) if bounds["date_from"] == ALL_TIME_START.isoformat()
+                 else f"{bounds['date_from']} to {bounds['date_to']} (end excluded)")
         period = {}
     elif period.get("year"):
         label = f"{period['year']}-{period['month']:02d}" if period.get("month") else str(period["year"])
@@ -11284,9 +11329,9 @@ async def _execute_plan_action_inner(question, components, decision, *, input_qu
         if (not any(decision.get(key) is not None for key in ("month", "year", "months"))
                 and not any(edit.get("field") in {"month", "year", "months", "from_date", "to_date"} for edit in edits)
                 and any(row.get("median_rent_aed") for row in _active_projects(memory))):
-            from app.answers.sales_window import sales_window
+            from app.answers.sales_window import asks_all_time, sales_window
 
-            if not sales_window(raw_request, default_recent=False):
+            if not sales_window(raw_request, default_recent=False) and not asks_all_time(raw_request):
                 decision["months"] = RECOMMENDATION_RENT_MONTHS
     one_latest_record = (action == "data_freshness" and (decision.get("project") or decision.get("place"))
                          and _LATEST_SALE_ASK.search(raw_request) and _SHOW_SALE_RECORD_ASK.search(raw_request)
@@ -12120,6 +12165,8 @@ async def _execute_plan_action_inner(question, components, decision, *, input_qu
         bound = _handover_bound(raw_request) or _handover_bound(decision.get("canonical_question") or "")
         if bound:
             updates["handover_years"] = bound
+        elif carry:
+            updates["handover_years"] = previous.get("handover_years")
     same_area = str(previous.get("place") or "").casefold() == area[0].casefold()
     if not same_area or action != previous.get("action"):
         # Recent transactions change the task, while the cards previously
@@ -12445,7 +12492,7 @@ async def _compare_search_results(question, decision, search_result):
         return limitation("The linked results don’t verify the comparison’s requested page or filters.")
     scope_fields = {"place": "place", "beds": "beds", "home_type": "search_property_type",
                     "budget_aed": "budget_aed", "ready": "ready_only"}
-    if any(decision.get(field) is not None and decision[field] != scope.get(saved_field)
+    if any(decision.get(field) not in (None, "any") and decision[field] != scope.get(saved_field)
            for field, saved_field in scope_fields.items()):
         return limitation("The linked results don’t verify the comparison’s requested property scope.")
     from app.retrieval.propai_catalog import RECENT_SALE_MONTHS
@@ -12493,6 +12540,18 @@ async def _compare_search_results(question, decision, search_result):
             turn["action_status"] = "verified" if complete else "unverified"
             return turn
         return limitation("Please confirm the lease period for the selected projects.")
+    if ({decision.get("requested_metric"), *(decision.get("requested_metrics") or ())}
+            & (RENT_COMPARISON_FIELDS | {"gross_yield", "gross_rental_yield"})):
+        # Rent and yield the page-exact lookup above can't serve (e.g. gross yield): the filters were checked
+        # above, so only the projects carry over.
+        turn = await _scoped_project_market_comparison(
+            question, ConversationMemory(None),
+            {**decision, "requested_action": "project_comparison", "subject": "shown_projects", "constraints": [],
+             "entities": [], "result_positions": [], "result_page": None, "record_limit": len(projects),
+             "beds": scope.get("beds"), "home_type": scope.get("search_property_type")},
+            pending={"question": question, "options": projects, "missing": None},
+        )
+        return turn or limitation("The linked search doesn’t include comparable evidence for the requested measure.")
     if len(projects) < 2:
         return limitation("Only one project matched. A comparison needs another eligible project.")
     if ((attribute in size_metrics or requested_metrics & (size_metrics | {value_metric}))
@@ -12917,6 +12976,7 @@ async def _execute_compound_plan(question, components, actions, *, original_ques
                 else:
                     prepared = await _compare_search_results(action_question, item, linked)
             elif action_index in dependency_sources:
+                from app.answers.area_comparison import areas_in
                 from app.answers.plan_scope import explicit_date_range
                 from app.answers.semantic_contract import buyer_search_scope
                 from app.answers.sales_window import sales_window
@@ -12935,6 +12995,10 @@ async def _execute_compound_plan(question, components, actions, *, original_ques
                     prepared = _fast_answer(action_question, "I couldn’t verify project matches for the requested search dates.")
                     prepared["action_status"] = "unverified"
                 else:
+                    if (item["requested_action"] == "search" and item.get("task_relation") == "new" and not item.get("place")
+                            and not any(e.get("kind") in {"area", "project"} for e in item.get("entities") or ())
+                            and not await asyncio.to_thread(areas_in, original_question)):
+                        item["place"] = "Dubai"  # no area named anywhere: search the whole city
                     prepared = await _execute_plan_action(action_question, components, item, input_question=label)
                     if prepared is None:
                         prepared = _fast_answer(action_question, "I couldn’t verify project matches with all the requested search filters.")
@@ -13098,6 +13162,12 @@ async def _whole_request_turn(question, memory):
         elif text := whole.fee_premise(question):
             family = "fee_premise"
             evidence = {"basis": "existing ACOT DLD sale-registration fee reference", "current_schedule_independently_verified": False}
+        elif costs := whole.buying_costs(question):
+            from app.answers.regulations import record_facts
+
+            family = "buying_costs"
+            text, evidence = costs
+            record_facts("dld fee and broker commission")
         elif (shown := whole.pulse_request(question)) is not None:
             from app.answers.area_comparison import areas_in
             from app.retrieval.propai_catalog import exact_catalog_area, latest_sales
@@ -13341,6 +13411,35 @@ def _forget_previous_task(memory):
     memory.project_browse = None
 
 
+_OWN_LEADS = re.compile(r"\b(?:leads?|buyers?|clients?|customers?|investors?|pipeline|crm|introductions?|intros?|claims?|claimed)\b", re.I)
+
+
+async def _broker_companion_turn(question, components, coverage_context, timing_ms, ask_started):
+    """Answer from the CRM data Nest sent in profile.companion (this question only). None means the market answers;
+    a mixed question's broker part waits in coverage_context for _prepare_acot_turn to add."""
+    profile = components.get("profile") or {}
+    companion = profile.get("companion") if isinstance(profile, dict) else None
+    if ((components.get("audience") or "buyer") != "broker" or not isinstance(companion, dict)
+            or not companion.get("kind")):
+        return None
+    from app.answers.broker_companion import prepare_companion_turn
+
+    try:
+        prepared = await prepare_companion_turn(question, components, companion)
+    except Exception:  # a market question must still get its answer
+        logging.getLogger("acot.chat").exception("Broker companion step failed")
+        return None
+    prepared["timing_ms"] = timing_ms
+    prepared["ask_started"] = ask_started
+    broker_part = prepared.get("broker_companion") or {}
+    if not broker_part.get("market") and not broker_part.get("alsoMarket"):
+        return prepared
+    profile.pop("companion", None)
+    if not broker_part.get("market"):
+        coverage_context["carry_companion"] = broker_part
+    return None
+
+
 async def _prepare_acot_turn_inner(
     question,
     components,
@@ -13452,6 +13551,20 @@ async def _prepare_acot_turn_inner(
             sales.update(timing_ms=timing_ms, ask_started=ask_started, rag_chain=rag_chain,
                          conversation_memory=conversation_memory)
             return sales
+
+    # The broker's own leads come first: the market planner below can't see them, so it asks which part of a question
+    # like "which leads can I contact, with what budget?" to answer. Without a word about leads, a reply to a pending
+    # market question and a repair whose first answer was rejected go to the market first.
+    market_first = (pending_project_sales or getattr(conversation_memory, "pending_project_comparison", None)
+                    or state.get("pending_action") or components.get("_reviewed_route"))
+    if _OWN_LEADS.search(question) or not market_first:
+        broker_turn = await _broker_companion_turn(question, components, coverage_context, timing_ms, ask_started)
+        if broker_turn is not None:
+            return broker_turn
+        if market_part := (coverage_context.get("carry_companion") or {}).get("marketQuestion"):
+            # Plan only the market half: the planner rejects a question whose other half is about leads it can't see.
+            question = original_question = market_part
+            coverage_context.update(decision=None, input_question=market_part)
 
     from app.answers.turn_resolve import coalesce_shown_comparison, requested_actions, resolve_contextual_turn, single_action_decision
 
@@ -13813,26 +13926,10 @@ async def _prepare_acot_turn_inner(
             "audience": components.get("audience") or "buyer",
         }
 
-    # Nest agent Ask ACOT: CRM / claim / intro data in profile.companion (this question only).
-    profile = components.get("profile") or {}
-    companion = profile.get("companion") if isinstance(profile, dict) else None
-    if (
-        (components.get("audience") or "buyer") == "broker"
-        and isinstance(companion, dict)
-        and companion.get("kind")
-    ):
-        from app.answers.broker_companion import prepare_companion_turn
-
-        prepared = await prepare_companion_turn(question, components, companion)
-        prepared["timing_ms"] = timing_ms
-        prepared["ask_started"] = ask_started
-        broker_part = prepared.get("broker_companion") or {}
-        if not broker_part.get("market") and not broker_part.get("alsoMarket"):
-            return prepared
-        components.setdefault("profile", {}).pop("companion", None)
-        # Mixed question: run the market answer below, then add the broker's own part after it.
-        if broker_part.get("alsoMarket") and not broker_part.get("market"):
-            components["_carry_companion"] = broker_part
+    # A reply to a pending market question skipped the broker step above; it still gets it when no plan answered.
+    broker_turn = await _broker_companion_turn(question, components, coverage_context, timing_ms, ask_started)
+    if broker_turn is not None:
+        return broker_turn
 
     # Calculations on the buyer's own numbers, laws, privacy/trust worries, "check your math" and "what have I
     # told you" are questions to answer, not searches: before every search path (ACOT QA R03/R04/R08-R10/R25).
@@ -15718,11 +15815,6 @@ async def _grade_and_correct_once(question, components, original_context, prepar
     if prepared.get("advice_kind") in {"shown_results", "agent"}:
         prepared.setdefault("timing_ms", {})["judge_review"] = 0
         return prepared, answer, working, {"verdict": "PASS", "resolution": "shown_results"}
-    if _crm_companion_answer(prepared):
-        # Written from the broker's own CRM (leads, messages, pipeline), which the judge never sees: judging it
-        # would reject every real lead detail as invented.
-        prepared.setdefault("timing_ms", {})["judge_review"] = 0
-        return prepared, answer, working, {"verdict": "PASS", "resolution": "crm_companion"}
     if validation.is_verified_area_browse(question, prepared, answer, language):
         prepared.setdefault("timing_ms", {})["judge_review"] = 0
         return prepared, answer, working, {"verdict": "PASS", "resolution": "verified_catalog_page"}
@@ -15908,20 +16000,25 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
                     memory, prepared.get("response_judge_router") or {}, question):
                 status["preserve_recommendation"] = True
             preserve_answer = answer and (
-                prepared.get("advice_kind") == "project_information_clarification"
+                prepared.get("advice_kind") in {"project_information_clarification", "buying_costs"}
                 or status["verdict"] == "KEPT_WITH_CAVEAT"
                 or status["verdict"] == "VALID_LIMITATION" and _has_reviewed_results(prepared)
                 or prepared.get("comparison_has_internal_evidence") and status["verdict"] in {"PASS", "VALID_LIMITATION"}
             )
+            # A broker's question about their own leads has no answer in DLD records or on the web.
+            broker_part = prepared.get("broker_companion") or {}
+            crm_turn = bool(broker_part) and not broker_part.get("alsoMarket")
             # An answer carrying our own brochure / floor-plan cards is never swapped for a web or DLD answer.
             ours = any(d.get("document_type") == "official_document" for d in (prepared or {}).get("documents") or [])
+            # A mixed question's fallback can only answer the market half, so it is asked that half and says so.
+            market_half = broker_part.get("alsoMarket") and broker_part.get("marketQuestion")
             deadline = status.pop("_review_deadline", None)
             partial = status.pop("partial_supplement", None)
             judge_unavailable = (status.get("reason") in {"review_timeout", "review_unavailable"}
                                  or status.get("initial") == "UNAVAILABLE")
             searched = None
             public_tried = False
-            if partial and not judge_unavailable:
+            if partial and not judge_unavailable and not crm_turn:
                 kept_prepared, kept_answer, kept_working, gaps = partial
                 completed = await _public_search_turn(
                     question, memory, kept_working, language, {**status, "public_gaps": gaps}, kept_answer, kept_prepared)
@@ -15932,7 +16029,7 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
             contract = prepared.get("_turn_contract")
             if contract and contract.requires_displayed_projects and prepared.get("action_status") == "clarification":
                 preserve_answer = True
-            if not input_only and not preserve_answer and not ours and not judge_unavailable and working:
+            if not input_only and not preserve_answer and not ours and not crm_turn and not judge_unavailable and working:
                 # Missing evidence can warrant another lookup. A missing verdict cannot.
                 plan = prepared.get("response_judge_router") or getattr(
                     working.get("conversation_memory"), "last_understanding", None) or {}
@@ -15948,9 +16045,13 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
                 try:
                     async with asyncio.timeout_at(deadline):
                         if loop.time() < deadline:
-                            rescued = await _dld_query_rescue(question, memory, working, language, status, answer)
+                            rescued = await _dld_query_rescue(market_half or question, memory, working, language,
+                                                              status, answer)
                             if rescued:
                                 prepared, answer, status = rescued
+                                if market_half:
+                                    answer += ("\n\nआपकी लीड्स वाला हिस्सा मैं जाँच नहीं सका। कृपया उसे अलग से पूछें।" if language == "hi" else
+                                               "\n\nI couldn’t check the part about your leads. Please ask that on its own.")
                         if (loop.time() < deadline and not lookup_failed and not status.get("reason")
                                 and status.get("resolution") != "dld_query" and not _requires_registered_records(plan)):
                             searched = await _public_search_turn(question, memory, working, language, status, answer,
@@ -15961,7 +16062,7 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
             # An accepted answer can still leave parts open (amenities, schools, no matching project). The
             # reviewed gaps are typed, so registered market figures never reach the web whatever the plan.
             if (not searched and not public_tried and answer and status.get("public_gaps")
-                    and status.get("verdict") in validation.ACCEPTED and not judge_unavailable):
+                    and status.get("verdict") in validation.ACCEPTED and not judge_unavailable and not crm_turn):
                 searched = await _public_search_turn(question, memory, working, language, status, answer, prepared)
             if searched:
                 identity = ((prepared or {}).get("retrieval_result") or {}).get("_project_identity")
@@ -16029,6 +16130,7 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
             prior = getattr(memory, "finance_scenario", None) or {}
             pending_purchase = _pending_purchase_filters(question, prepared)
             identity = (prepared.get("retrieval_result") or {}).get("_project_identity") or {}
+            broker_part = prepared.get("broker_companion") or {}
             prepared = _fast_answer(question, answer)
             # A rejected overview must not commit unverified prose or project
             # facts. Keep only the exact database identity the user named.
@@ -16050,6 +16152,8 @@ async def _validated_chat_turn(question, components, language, *, streaming=Fals
                     and prior.get("strategy_inputs") and plan.get("calculation") == prior.get("kind")):
                 prepared["_keep_strategy"] = True
             prepared["timing_ms"] = timings
+            if broker_part and not broker_part.get("alsoMarket"):
+                prepared["broker_companion"] = {"source": broker_part.get("source")}  # not a market answer
             prepared["advice_kind"] = "shown_results" if shown_reply else "validation_limitation"
         prepared.update(question=question, conversation_memory=memory, fast_answer=answer, use_fast=True)
         prepared["response_judge_status"] = status
