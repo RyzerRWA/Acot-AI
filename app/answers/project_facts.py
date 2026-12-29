@@ -364,6 +364,10 @@ def verified_fact_answer(question: str, project: dict, sheet: dict) -> str | Non
 
 
 def has_unverified_numbers(answer: str, facts: str, question: str = "") -> bool:
+    return bool(find_unverified_numbers(answer, facts, question))
+
+
+def find_unverified_numbers(answer: str, facts: str, question: str = "") -> list[str]:
     """Reject newly invented numbers while permitting user-provided values and rounded renderings of verified figures."""
     def numbers(text: str, allow_budget_scale: bool = False) -> set[Decimal]:
         text = re.sub(r"https?://[^\s<>()\"]+", "", text)
@@ -406,6 +410,7 @@ def has_unverified_numbers(answer: str, facts: str, question: str = "") -> bool:
         verified.add(Decimal(24))
     has_rents_and_sales = '"rents"' in facts and '"sales"' in facts
     prose = re.sub(r"https?://[^\s<>()\"]+", "", re.sub(r"(?m)^\s*\d+[.)]\s+", "", answer))
+    unsupported = []
     for match in _NUMBERS.finditer(prose):
         number, _, unit = re.match(r"([\d,.]+)(\s*)(\w*)", match[0]).groups()
         try:
@@ -415,5 +420,5 @@ def has_unverified_numbers(answer: str, facts: str, question: str = "") -> bool:
         scale = {"million": 1_000_000, "m": 1_000_000, "thousand": 1_000, "k": 1_000}.get(unit.lower(), 1)
         val = raw_val * scale
         if not is_verified(val, match.end(), prose, verified, has_rents_and_sales):
-            return True
-    return False
+            unsupported.append(match[0].strip())
+    return list(dict.fromkeys(unsupported))

@@ -1,6 +1,6 @@
 """Distinguish observed rental contracts from current listings and viewings."""
 import re
-from datetime import date
+from datetime import date, timedelta
 
 from app.answers.intent_route import extract_place, parse_bedrooms, parse_budget_aed
 from app.answers.query_rewrite import has_exclusive_price_cap, named_location
@@ -54,7 +54,7 @@ def rental_evidence_answer(question, memory, *, registered_rents=False, include_
     )
     if not (current or signed):
         return None
-    prior = state if state.get("action") in {"rental_evidence", "availability", "search"} and _INHERIT.search(question) else {}
+    prior = state if not selection and state.get("action") in {"rental_evidence", "availability", "search"} and _INHERIT.search(question) else {}
     place = selection.get("place") or extract_place(question) or prior.get("place")
     location = named_location(question)
     if location and re.search(r"\b(?:phase|district|cluster)\b", location, re.I):
@@ -74,16 +74,24 @@ def rental_evidence_answer(question, memory, *, registered_rents=False, include_
     limit = selection.get("limit") or 5
     year, month = selection.get("year"), selection.get("month")
     date_filters = {}
-    if type(year) is int and 1900 <= year < 2100:
+    exact = selection.get("sales_scope")
+    if exact:
+        date_filters = {"contract_from": date.fromisoformat(exact["date_from"]),
+                        "contract_before": date.fromisoformat(exact["date_to"])}
+    elif type(year) is int and 1900 <= year < 2100:
         if type(month) is int and 1 <= month <= 12:
             date_filters = {"contract_from": date(year, month, 1),
                             "contract_before": date(year + (month == 12), month % 12 + 1, 1)}
         else:
             date_filters = {"contract_from": date(year, 1, 1), "contract_before": date(year + 1, 1, 1)}
+    home = selection.get("home_type")
+    if registered_rents and bed == 0 and not home:
+        home = "apartment"
     memory.set_dialogue_state({
         "action": "rental_evidence", "place": place, "beds": bed,
+        "sale_property_type": home,
         "budget_aed": budget, "source_question": question, "limit": selection.get("limit"),
-        "year": year, "month": month,
+        "year": year, "month": month, "sales_scope": exact,
     })
     unit = "studio " if bed == 0 else f"{bed}-bedroom " if bed is not None else ""
     availability = ""
@@ -96,29 +104,49 @@ def rental_evidence_answer(question, memory, *, registered_rents=False, include_
         )
         if not signed:
             return availability
+    coverage = date.fromisoformat(propai_catalog.REGISTERED_RENT_START)
+    limited = date_filters and date_filters["contract_from"] < coverage
+    if limited:
+        record_evidence("registered_rent_coverage", [{"coverage_start": coverage.isoformat(),
+                         "place": place, "bedrooms": bed, "property_type": home,
+                         **{k: v.isoformat() for k, v in date_filters.items()}}])
+        if date_filters["contract_before"] <= coverage:
+            end = date_filters["contract_before"] - timedelta(days=1)
+            return (f"Registered lease coverage starts on **{coverage:%d %B %Y}**. "
+                    f"The requested {unit}rents in **{place}** from {date_filters['contract_from']} "
+                    f"to {end} fall before that date. This leaves the lease count and rents unknown.")
     try:
         data = propai_catalog.list_rents(
             [place], bed, bed, limit=limit, annual_max=budget,
             exclusive_max=exclusive_cap, raise_on_error=True, include_median=include_typical,
+            exact_location=registered_rents,
+            property_types=["apartment", "flat"] if home == "apartment" else [home] if home else None,
             **date_filters,
         )
     except Exception:
         return f"I couldn’t check signed rents for **{place}** right now. Please try again."
     rows = data.get("listings") or []
+    period = ""
+    if exact:
+        period = f" from {date_filters['contract_from']} to {date_filters['contract_before'] - timedelta(days=1)}"
+    elif date_filters:
+        period = f" during {date_filters['contract_from']:%B %Y}" if month else f" in {year}"
+    if limited:
+        period += f" (partial coverage from {coverage:%d %B %Y})"
     record_evidence("registered_rent_cohort", [
-        {key: row[key] for key in ("building", "project", "bedrooms", "annual_rent_aed", "contract_start")
+        {key: row[key] for key in ("building", "project", "community", "sub_community", "property_type",
+                                   "beds", "bedrooms", "annual_rent_aed", "contract_start")
          if key in row} for row in rows
     ])
     if not rows:
-        period = f" during {date_filters['contract_from']:%B %Y}" if date_filters and month else f" during {year}" if date_filters else ""
         return f"I found no matching registered {unit}rental contracts for **{place}**{period} in the available coverage."
     lines = [availability, ""] if availability else []
     median = data.get("median_annual_rent_aed")
-    if median is not None and not date_filters:
+    if median is not None:
         cap = f" {'below' if exclusive_cap else 'up to'} AED {budget:,}" if budget else ""
         lines += [f"The median in **{place}** is **AED {median:,} per year** across "
-                  f"{data['matching_listings']:,} matching registered {unit}leases{cap} since {data['coverage_start']}.", ""]
-    period = f" in {date_filters['contract_from']:%B %Y}" if date_filters and month else f" in {year}" if date_filters else ""
+                  f"{data['matching_listings']:,} matching registered {unit}leases{cap}"
+                  + (period or f" since {data['coverage_start']}") + ".", ""]
     lines += [f"**Recent registered {unit}rents in {place}{period}**", ""]
     for row in rows:
         name = row.get("building") or row.get("project") or row["title"]

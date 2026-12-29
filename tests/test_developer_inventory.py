@@ -35,7 +35,7 @@ def test_new_inventory_request_beats_previous_sales_and_project_cards(monkeypatc
     assert "KHK 24" not in answer and "Modelux Tower" not in answer
     assert "Golf Hills** · Dubai South · from AED 1,510,000 · layout price captured 2026-11-27" in answer
     assert "Confirm today’s unit availability" in answer
-    assert "### Active resale inventory" in answer and "couldn’t verify any active listings" in answer
+    assert "### Active resale inventory" in answer and "Active listings matching these filters still need confirmation" in answer
     assert "Recent completed resales" in answer and "sale recorded 2026-11-23" in answer
     assert answer.index("### Active resale inventory") < answer.index("Collective 2.0")
     assert not result["data"]["projects"]
@@ -52,7 +52,8 @@ def test_inventory_route_uses_asked_area_and_inclusive_budget(monkeypatch):
     assert calls == [((["DAMAC"], 3, 2_500_000), {
         "place": ("Business Bay", "master"), "inclusive": True, "home_type": "apartment",
     })]
-    assert "no matching dated layout prices" in answer and "couldn’t verify any active listings" in answer
+    assert "Matching layout prices still need a dated price sheet" in answer
+    assert "Active listings matching these filters still need confirmation" in answer
 
 
 @pytest.mark.parametrize(("inclusive", "comparison"), [(False, "<"), (True, "<=")])

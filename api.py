@@ -78,6 +78,12 @@ async def lifespan(_app: FastAPI):
             format="%(asctime)s %(levelname)s %(name)s %(message)s",
         )
         install_stdout_logger(logging.getLogger("acot.pipeline"))
+        # Database lookups run on background threads. Python sizes the default pool from the CPU count (5 threads on
+        # a 1-CPU server), which queued lookups under load; a fixed pool keeps them running.
+        from concurrent.futures import ThreadPoolExecutor
+
+        asyncio.get_running_loop().set_default_executor(
+            ThreadPoolExecutor(max_workers=int(os.getenv("ACOT_THREADS", "32")), thread_name_prefix="acot"))
 
         market_refresh.start_schedule()  # sales / rents / projects refresh every 2 days (MARKET_REFRESH_ENABLED=false to stop)
         get_api_components()
@@ -253,7 +259,11 @@ def get_session_components(session_id: str):
         _api_sessions.move_to_end(session_id)
         _evict_sessions_locked(now)
 
-        return session_components
+    # A new memory for an existing chat (after a restart or idle cleanup): reload what was said, read-only.
+    from app.memory.chat_history import seed
+
+    seed(session_components["conversation_memory"], session_id)
+    return session_components
 
 
 def drop_session(session_id: str) -> bool:
@@ -293,38 +303,6 @@ def session_cache_stats() -> dict:
 # ============================================================
 # AI ANALYSIS SUMMARY
 # ============================================================
-
-def _normalize_analysis_data(data):
-    """Normalize retriever project fields for AIAnalysisEngine scoring."""
-    if not isinstance(data, dict):
-        return {}
-
-    normalized = dict(data)
-
-    projects = []
-    for project in data.get("projects", []) or []:
-        if not isinstance(project, dict):
-            continue
-
-        item = dict(project)
-
-        # AIAnalysisEngine expects developer_name, while the retriever may
-        # return developer. Preserve the original field as well.
-        if item.get("developer_name") is None and item.get("developer") is not None:
-            item["developer_name"] = item.get("developer")
-
-        # AIAnalysisEngine expects bedroom_min / bedroom_max.
-        bedrooms = item.get("bedrooms")
-        if isinstance(bedrooms, dict):
-            if item.get("bedroom_min") is None:
-                item["bedroom_min"] = bedrooms.get("min")
-            if item.get("bedroom_max") is None:
-                item["bedroom_max"] = bedrooms.get("max")
-
-        projects.append(item)
-
-    normalized["projects"] = projects
-    return normalized
 
 
 async def build_ai_summary(question, response, ai_analysis_engine):

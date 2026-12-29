@@ -225,7 +225,15 @@ def _plain_spoken_text(text):
     cleaned = re.sub(r"https?://\S+", " ", cleaned)
     cleaned = re.sub(r"^\s{0,3}(?:#{1,6}|>|[-*+•]|\d+[.)])\s+", "", cleaned, flags=re.MULTILINE)
     cleaned = re.sub(r"[*_`~#|]+", "", cleaned)
-    return re.sub(r"\s+", " ", cleaned).strip()
+    lines = []
+    for line in cleaned.splitlines():
+        # "Last 12 months · DLD sales": the dot separator is read as a pause.
+        line = line.strip().replace(" · ", ", ")
+        if not line:
+            continue
+        # Each line of a written answer (heading, bullet) is its own sentence when spoken, never a run-on.
+        lines.append(line if re.search(r"[.!?:;,।؟]$", line) else line + ".")
+    return re.sub(r"\s+", " ", " ".join(lines)).strip()
 
 
 def deterministic_spoken_reply(answer, max_sentences=3, max_chars=360):

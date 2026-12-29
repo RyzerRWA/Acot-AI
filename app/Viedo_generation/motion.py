@@ -10,7 +10,7 @@ TRANSITION_FRAMES = 25
 MIN_PHOTO_FRAMES = 6 * FPS
 # Each slide (except the last) runs this much longer so the next one can dissolve over it.
 SLIDE_FADE_FRAMES = 20
-LUMA_FRAMES = 5 * FPS
+SHOT_FRAMES = 5 * FPS
 
 
 def shot_timing(total_frames: int, count: int, *, moving: set[int] | None = None) -> tuple[list[int], list[int]]:
@@ -56,8 +56,8 @@ def motion_filter(index: int, frames: int, width: int, height: int, *, cinematic
 
 
 def shot_filter(frames: int, width: int, height: int, *, full_bleed: bool = False) -> str:
-    """Fit a 5 s Luma clip to its slot by slowing it down smoothly, never freezing on the last frame."""
-    stretch = max(1.0, frames / LUMA_FRAMES)
+    """Fit a 5 s clip to its slot by slowing it down smoothly, never freezing on the last frame."""
+    stretch = max(1.0, frames / SHOT_FRAMES)
     if height > width and not full_bleed:
         framing = (
             f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,"
@@ -320,7 +320,7 @@ def render_slides(slides: list[dict[str, Any]], pack: dict[str, Any], work: Path
     from app.Viedo_generation.presenter import build_presenter_sequence, presenter_enabled
 
     from app.Viedo_generation import storage
-    from app.Viedo_generation.luma import animate_photos
+    from app.Viedo_generation.grok import animate_photos
 
     cinematic = bool(broker_card)
     width, height = frame_size
@@ -376,9 +376,9 @@ def render_slides(slides: list[dict[str, Any]], pack: dict[str, Any], work: Path
         interior = next((url for url in ordered if url in interiors), None)
         ordered = amenities + [url for url in (exterior, interior) if url] + ordered
     shots = animate_photos(
-        ordered, storage.DEFAULT_OUT_DIR / "luma", frame_size=frame_size,
+        ordered, storage.DEFAULT_OUT_DIR / "grok", frame_size=frame_size,
         flythrough=cinematic, interior_urls=interiors, amenity_urls=set(amenities),
-        prepared_photos=cache if cinematic else None,
+        prepared_photos=cache,  # Grok follows the first frame's aspect ratio.
     )
     clips = []
     for slide_index, (slide, duration, total_frames, sources) in enumerate(plans):

@@ -227,18 +227,3 @@ class DocumentIngestionPipeline:
 # SIMPLE URL FUNCTION
 # =============================================================
 
-def ingest_url(
-    document_id: str,
-    document_title: str,
-    document_url: str,
-    publisher: str = None
-):
-
-    pipeline = DocumentIngestionPipeline()
-
-    return pipeline.process_url(
-        document_id=document_id,
-        document_title=document_title,
-        document_url=document_url,
-        publisher=publisher
-    )

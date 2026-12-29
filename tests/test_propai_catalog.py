@@ -16,6 +16,49 @@ from app.retrieval.propai_catalog import (
 )
 
 
+def test_live_project_documents_survive_read_only_cache(monkeypatch):
+    import httpx
+    from app.database import postgres
+    from app.retrieval.propai_catalog import _live_project_details
+
+    details = {"docs_floorplans": ["https://example.org/layout.pdf"]}
+    monkeypatch.setattr(httpx, "get", lambda *a, **kw: httpx.Response(200, json={"data": details}))
+
+    def read_only(*args):
+        raise RuntimeError("read-only transaction")
+
+    monkeypatch.setattr(postgres, "execute", read_only)
+    assert _live_project_details("example") == details
+    monkeypatch.setattr(httpx, "get", lambda *a, **kw: httpx.Response(503))
+    assert _live_project_details("example") == {}
+
+
+def test_official_area_lookup_only_when_it_can_resolve_a_conflict(monkeypatch):
+    from app.retrieval import propai_catalog as catalog
+
+    records = []
+    lookups = []
+    monkeypatch.setattr(catalog, "fetch", lambda *args: records)
+    monkeypatch.setattr(catalog, "_static_dubai_names", lambda: {"rival": "Other Development"})
+    monkeypatch.setattr(catalog, "_official_areas", lambda places: lookups.append(places) or ["Registry District"])
+    for fn in ("_add_sale_facts", "_add_rent_yield", "_attach_photos", "_attach_brochures"):
+        monkeypatch.setattr(catalog, fn, lambda *a, **kw: None)
+
+    def names():
+        rows, n = catalog.agent_projects({"communities": ["Market District"], "catalog_place_level": "master"})
+        assert len(rows) == n
+        return {row["name"] for row in rows}
+
+    records.extend([dict(key="a", name="Lake", area="Market District"),
+                    dict(key="b", name="Creek", area="Neutral label")])
+    assert names() == {"Lake", "Creek"} and not lookups
+    records.extend([dict(key="c", name="Other Development One", area="Registry District"),
+                    dict(key="d", name="Other Development Two", area="Unrelated District"),
+                    dict(key="e", name="Other Development Three", area="Registry District")])
+    assert names() == {"Lake", "Creek", "Other Development One", "Other Development Three"}
+    assert len(lookups) == 1
+
+
 def test_focus_uses_the_alias_before_the_rest_of_the_sentence():
     assert _focus("Show me properties in Dubai Marina") == "Dubai Marina"
     assert _focus("projects in jvc") == "Jumeirah Village Circle"

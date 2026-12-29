@@ -1,0 +1,48 @@
+{
+  "question": "Show me projects in JVC",
+  "conversation": {
+    "state": {},
+    "buyer_brief": null,
+    "recent_turns": []
+  },
+  "router": {},
+  "handler": "browse",
+  "evidence": {
+    "displayed_and_structured": {
+      "projects": [
+        {
+          "name": "Binghatti Corner",
+          "price": null,
+          "last_sold_on": null,
+          "last_sale": null
+        },
+        {
+          "name": "Belgravia Heights",
+          "price": null,
+          "last_sold_on": null,
+          "last_sale": null
+        }
+      ],
+      "listings": []
+    },
+    "database": {
+      "community": [],
+      "projects": [],
+      "sub_communities": []
+    },
+    "documents": [],
+    "verified_handler_evidence": {
+      "retrieval_receipts": []
+    },
+    "bounded_sections": [],
+    "retrieved_passages": "Some context",
+    "lookup_error": false
+  },
+  "deterministic": {
+    "requirements": [],
+    "conflicts": []
+  },
+  "candidate": "Here are 2 projects in JVC.",
+  "language": "en",
+  "one_sentence_requested": false
+}
