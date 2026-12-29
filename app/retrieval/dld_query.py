@@ -369,65 +369,265 @@ WRITE_PROMPT = """You are ACOT, a Dubai property assistant. Answer the question 
 - {presentation} AED with thousands separators; round psf to whole AED; dates as given.
 - Use only numbers in the result. Do not add causes, forecasts or advice. If the result is empty, say no records \
 matched that scope and name the scope.
-- Sales are DLD-registered transactions; rents are registered Ejari contracts. A Villa filter asked as townhouses: say "villa/townhouse (DLD registers townhouses as villas)". Gross yield compares median annual rent \
-with median sale price for the same unit type, weighted by sales; typical_price and typical_annual_rent are \
-sales-weighted. Say it is gross (before costs) when giving a yield. Under 170 words.
+- Sales are DLD-registered transactions; rents are registered Ejari contracts. A Villa filter asked as townhouses: say "villa/townhouse (DLD registers townhouses as villas)". Gross yield is median rent per sq ft \
+divided by median price per sq ft, ready homes only, with part-share sales left out. typical_price and typical_annual_rent are context only: do not divide them. Say it is gross (before costs) when giving a yield. Under 170 words.
 
 Question: {question}
 Scope: {scope}
 Result ({count}): {rows}"""
 
 
+# A sale smaller than this share of the normal full size is a part-share transfer, not a whole home.
+_FULL_SIZE_SHARE = 0.75
+_SALE_PSF = "coalesce(price_per_sqft, sale_price / nullif(procedure_area_sqft, 0))"
+_RENT_PSF = "coalesce(nullif(rent_per_sqft, 0), annual_amount / nullif(actual_area_sqft, 0))"
+
+
+def yield_from_rates(rent_psf, price_psf):
+    """Gross yield is the yearly rent rate divided by the sale rate, so size cancels out."""
+    rent_psf, price_psf = float(rent_psf or 0), float(price_psf or 0)
+    if rent_psf <= 0 or price_psf <= 0:
+        return None
+    return round(100.0 * rent_psf / price_psf, 2)
+
+
+def _yield_group_sql(groups: list[str], table: str) -> tuple[list[str], list[str]]:
+    """Select and group expressions for one yield row. place and community both mean the master community."""
+    columns = {
+        "community": "master_project_prop_ai",
+        "place": "master_project_prop_ai",
+        "project": "project_name_prop_ai",
+        "bedrooms": "coalesce(bedrooms, -1)" if table == "rents" else "bedrooms",
+        "property_type": "property_type",
+    }
+    selects, group_sql = [], []
+    for name in groups:
+        expr = columns[name]
+        selects.append(f"{expr} as {name}")
+        group_sql.append(expr)
+    return selects, group_sql
+
+
 def _yield_rows(spec: dict, today: date, floor: int = 10, *, screen_bedrooms=False) -> tuple[list[dict], str]:
-    """Gross yield = median annual rent / median sale price, like for like: per bedroom count and property type
-    within each group, then combined per group weighted by sales. Homes only unless a type is asked for.
-    A budget keeps groups whose median sale price fits it."""
-    shared = [f for f in spec.get("filters") or [] if f["field"] in {"bedrooms", "property_type"}]
-    if not any(f["field"] == "property_type" for f in shared):  # warehouse rents are not a buyer's yield
-        shared.append({"field": "property_type", "op": "in", "value": "Apartment,Villa"})
+    """Gross yield = median rent per sq ft / median price per sq ft.
+
+    Ready homes only, same property type, part-share sales left out. An area row needs more than one
+    project, so one building cannot set the area yield. typical_price and typical_annual_rent are shown
+    for context; the yield is not those two totals divided.
+    """
+    start = spec.get("date_from") or (today - timedelta(days=365)).isoformat()
+    end = min(spec.get("date_to") or "9999", (today + timedelta(days=1)).isoformat())
+    groups = [g for g in spec.get("group_by") or [] if g in {"community", "project", "bedrooms", "property_type", "place"}]
+    if not groups:
+        groups = ["community"] if not (spec.get("places") or []) else []
+    sale_selects, sale_groups = _yield_group_sql(groups, "sales")
+    rent_selects, rent_groups = _yield_group_sql(groups, "rents")
+
+    sale_place, sale_place_params, _ = _places_clause(spec.get("places") or [], TABLES["sales"], start, end)
+    rent_place, rent_place_params, _ = _places_clause(spec.get("places") or [], TABLES["rents"], start, end)
+
+    type_values, bed_eq, bed_cmp = [], [], []
+    for item in spec.get("filters") or []:
+        if item.get("field") == "property_type" and item.get("value"):
+            type_values.extend(v.strip() for v in str(item["value"]).split(",") if v.strip())
+        if item.get("field") == "bedrooms" and str(item.get("value") or "").strip():
+            if item.get("op") in {"eq", "in", None}:
+                bed_eq.extend(v.strip() for v in str(item["value"]).split(",") if v.strip())
+            elif item.get("op") in _OPS:
+                number = re.search(r"-?\d+(?:\.\d+)?", str(item["value"]).replace(",", ""))
+                if number:
+                    bed_cmp.append((item["op"], float(number.group())))
+    if not type_values:
+        type_values = ["Apartment", "Villa"]
+    type_keys = [v.lower() for v in type_values]
+
+    sale_where = [CLEAN_SALE, "development_status = 'Existing'",
+                  "instance_date >= %s::date", "instance_date < %s::date",
+                  "procedure_area_sqft > 0", f"{_SALE_PSF} > 0",
+                  "nullif(btrim(coalesce(project_name_prop_ai, master_project_prop_ai)), '') is not null",
+                  "(lower(btrim(property_type)) = any(%s)"
+                  " or (lower(btrim(coalesce(property_sub_type_en, ''))) = 'flat' and 'apartment' = any(%s))"
+                  " or (lower(btrim(coalesce(property_sub_type_en, ''))) = 'villa' and 'villa' = any(%s)))"]
+    sale_params: list = [start, end, type_keys, type_keys, type_keys]
+    if sale_place:
+        sale_where.append(sale_place)
+        sale_params += sale_place_params
+    if bed_eq:
+        sale_where.append("bedrooms::text = any(%s)")
+        sale_params.append(bed_eq)
+    for op, number in bed_cmp:
+        sale_where.append(f"bedrooms {_OPS[op]} %s")
+        sale_params.append(number)
+
+    rent_where = ["deleted_at is null", "annual_amount > 0",
+                  "lower(coalesce(outlier_flag, '')) not in ('1', 'true')",
+                  "contract_start_date >= %s::date", "contract_start_date < %s::date",
+                  "contract_months between 11 and 13", "units_in_contract = 1",
+                  f"{_RENT_PSF} > 0",
+                  "nullif(btrim(coalesce(project_name_prop_ai, master_project_prop_ai)), '') is not null",
+                  "lower(btrim(property_type)) = any(%s)"]
+    rent_params: list = [start, end, type_keys]
+    if rent_place:
+        rent_where.append(rent_place)
+        rent_params += rent_place_params
+    if bed_eq:
+        rent_where.append("bedrooms::text = any(%s)")
+        rent_params.append(bed_eq)
+    for op, number in bed_cmp:
+        rent_where.append(f"bedrooms {_OPS[op]} %s")
+        rent_params.append(number)
+
     budget = [f for f in spec.get("filters") or [] if f["field"] == "price" and f["op"] in {"lt", "lte"}]
+    cell_mode = screen_bedrooms or bool(budget)
+    query_groups = list(groups)
+    if cell_mode:
+        query_groups += [g for g in ("bedrooms", "property_type") if g not in query_groups]
+    sale_selects, sale_groups = _yield_group_sql(query_groups, "sales")
+    rent_selects, rent_groups = _yield_group_sql(query_groups, "rents")
+    sale_cols = (", " + ", ".join(sale_selects)) if sale_selects else ""
+    rent_cols = (", " + ", ".join(rent_selects)) if rent_selects else ""
+    join_on = " and ".join(f"s.{g} is not distinct from r.{g}" for g in query_groups) if query_groups else "true"
+    named = [p for p in (spec.get("places") or []) if str(p).strip().lower() not in {"dubai", "uae", "all dubai"}]
+    area_row = (not named) and "project" not in groups and (not groups or any(g in {"community", "place"} for g in groups))
+    project_floor = "and s.projects >= 2 and r.projects >= 2" if area_row and not cell_mode else ""
+
+    sql = f"""
+        with sale_rows as (
+            select master_project_prop_ai,
+                   coalesce(nullif(btrim(project_name_prop_ai), ''), master_project_prop_ai) as project_name_prop_ai,
+                   coalesce(bedrooms, -1) as bedrooms, property_type,
+                   sale_price, procedure_area_sqft, {_SALE_PSF} as price_psf
+            from propai_sales
+            where {' and '.join(sale_where)}
+        ), size_ref as (
+            select project_name_prop_ai, bedrooms, property_type,
+                   percentile_cont(0.5) within group (order by procedure_area_sqft) as typical_size,
+                   count(*) as n
+            from sale_rows
+            group by 1, 2, 3
+        ), community_ref as (
+            select master_project_prop_ai, bedrooms, property_type,
+                   percentile_cont(0.5) within group (order by procedure_area_sqft) as typical_size,
+                   count(*) as n
+            from sale_rows
+            group by 1, 2, 3
+        ), full_sales as (
+            select s.*
+            from sale_rows s
+            join size_ref z using (project_name_prop_ai, bedrooms, property_type)
+            left join community_ref c using (master_project_prop_ai, bedrooms, property_type)
+            where s.procedure_area_sqft >= {_FULL_SIZE_SHARE} * coalesce(
+                case when z.n >= 5 then z.typical_size end,
+                case when c.n >= 5 then c.typical_size end,
+                s.procedure_area_sqft)
+        ), sales as (
+            select count(*)::int as sales,
+                   count(distinct project_name_prop_ai)::int as projects,
+                   percentile_cont(0.5) within group (order by sale_price) as price,
+                   percentile_cont(0.5) within group (order by price_psf) as price_psf
+                   {sale_cols}
+            from full_sales
+            {('group by ' + ', '.join(sale_groups)) if sale_groups else ''}
+            having count(*) >= %s
+        ), rents as (
+            select count(*)::int as rents,
+                   count(distinct project_name_prop_ai)::int as projects,
+                   percentile_cont(0.5) within group (order by annual_amount) as rent,
+                   percentile_cont(0.5) within group (order by {_RENT_PSF}) as rent_psf
+                   {rent_cols}
+            from propai_rents
+            where {' and '.join(rent_where)}
+            {('group by ' + ', '.join(rent_groups)) if rent_groups else ''}
+            having count(*) >= %s
+        )
+        select s.sales, r.rents, s.projects,
+               round(s.price)::bigint as typical_price,
+               round(r.rent)::bigint as typical_annual_rent,
+               round(s.price_psf::numeric, 1) as price_per_sqft,
+               round(r.rent_psf::numeric, 1) as rent_per_sqft,
+               round((100.0 * r.rent_psf / s.price_psf)::numeric, 2) as gross_yield_pct
+               {''.join(', s.' + g for g in query_groups)}
+        from sales s
+        join rents r on {join_on}
+        where s.price_psf > 0 and r.rent_psf > 0 {project_floor}
+        order by gross_yield_pct {'asc' if spec.get('order_dir') == 'asc' else 'desc'}
+        limit %s
+    """
+    limit = max(1, min(int(spec.get("limit") or 10), 25))
+    fetch_limit = 5000 if cell_mode else limit
+    params = tuple([*sale_params, floor, *rent_params, floor, fetch_limit])
+
     def within_budget(price):
-        for f in budget:
-            cap = float(re.sub(r"[^0-9.]", "", f["value"]) or 0)
-            if price > cap or (f["op"] == "lt" and price == cap):
+        for item in budget:
+            cap = float(re.sub(r"[^0-9.]", "", item["value"]) or 0)
+            if price > cap or (item["op"] == "lt" and price == cap):
                 return False
         return True
-    groups = [g for g in spec.get("group_by") or [] if g in {"community", "project", "bedrooms", "property_type", "place"}]
-    cells = groups + [g for g in ("bedrooms", "property_type") if g not in groups]
-    base = {**spec, "mode": "aggregate", "group_by": cells, "order_by": "", "filters": shared, "limit": 5000}
-    sales_sql, sales_params = compile_spec({**base, "table": "sales", "metrics": [
-        {"fn": "median", "field": "price"}, {"fn": "count", "field": "none"}]}, today, cap=5000)
-    rents_sql, rents_params = compile_spec({**base, "table": "rents", "metrics": [
-        {"fn": "median", "field": "annual_rent"}, {"fn": "count", "field": "none"}]}, today, cap=5000)
-    key = lambda row, names: tuple(str(row.get(g)).lower() for g in names)
-    rents = {key(r, cells): r for r in fetch(rents_sql, rents_params)}
-    totals: dict[tuple, dict] = {}
-    for sale in fetch(sales_sql, sales_params):
-        rent = rents.get(key(sale, cells))
-        price, n = float(sale.get("metric_1_median_price") or 0), int(sale.get("metric_2_count_none") or 0)
-        annual, rn = (float(rent.get("metric_1_median_annual_rent") or 0), int(rent.get("metric_2_count_none") or 0)) if rent else (0, 0)
-        if price <= 0 or annual <= 0 or n < floor or rn < floor:  # ponytail: fixed sample floor per cell
-            continue
-        # For a budgeted apartment shortlist, an inexpensive studio must not
-        # make a higher-priced bedroom category eligible in the same area.
-        if screen_bedrooms and (not str(sale.get("community") or "").strip()
-                                or sale.get("bedrooms") is None or not within_budget(price)):
-            continue
-        t = totals.setdefault(key(sale, groups), {**{g: sale.get(g) for g in groups}, "w": 0, "y": 0.0, "p": 0.0, "r": 0.0, "rents": 0})
-        t["w"] += n; t["rents"] += rn; t["y"] += n * annual / price; t["p"] += n * price; t["r"] += n * annual
+
+    method = ("median rent per sq ft / median price per sq ft; ready homes; "
+              "part-share sales left out")
+    fetched = list(fetch(sql, params))
+    if cell_mode:
+        totals = {}
+        for raw in fetched:
+            price = float(raw.get("typical_price") or 0)
+            rent = float(raw.get("typical_annual_rent") or 0)
+            yielded = raw.get("gross_yield_pct")
+            sales_n, rents_n = int(raw.get("sales") or 0), int(raw.get("rents") or 0)
+            if yielded is None or price <= 0 or sales_n < floor or rents_n < floor:
+                continue
+            if screen_bedrooms and (not str(raw.get("community") or "").strip()
+                                    or raw.get("bedrooms") in (None, -1)):
+                continue
+            if not within_budget(price):
+                continue
+            key = tuple(raw.get(g) for g in groups)
+            total = totals.setdefault(key, {**{g: raw.get(g) for g in groups}, "w": 0, "y": 0.0,
+                                            "p": 0.0, "r": 0.0, "sales": 0, "rents": 0, "projects": 0,
+                                            "price_psf": 0.0, "rent_psf": 0.0})
+            total["w"] += sales_n
+            total["sales"] += sales_n
+            total["rents"] += rents_n
+            total["y"] += sales_n * float(yielded)
+            total["p"] += sales_n * price
+            total["r"] += sales_n * rent
+            total["price_psf"] += sales_n * float(raw.get("price_per_sqft") or 0)
+            total["rent_psf"] += sales_n * float(raw.get("rent_per_sqft") or 0)
+            total["projects"] = max(total["projects"], int(raw.get("projects") or 0))
+        rows = []
+        for total in totals.values():
+            if total["w"] < (20 if floor >= 10 else floor):
+                continue
+            if area_row and total["projects"] < 2:
+                continue
+            if not within_budget(total["p"] / total["w"]):
+                continue
+            row = {**{g: total[g] for g in groups},
+                   "gross_yield_pct": round(total["y"] / total["w"], 2),
+                   "typical_price": round(total["p"] / total["w"]),
+                   "typical_annual_rent": round(total["r"] / total["w"]),
+                   "price_per_sqft": round(total["price_psf"] / total["w"], 1),
+                   "rent_per_sqft": round(total["rent_psf"] / total["w"], 1),
+                   "sales": total["sales"], "rents": total["rents"], "projects": total["projects"],
+                   "yield_method": method}
+            if floor < 10:
+                row["small_sample"] = "fewer than 10 sales or rents behind this figure: indicative only"
+            rows.append(row)
+        rows.sort(key=lambda r: r["gross_yield_pct"], reverse=spec.get("order_dir") != "asc")
+        return rows[:limit], sql
+
     rows = []
-    for t in totals.values():
-        if t["w"] < (20 if floor >= 10 else floor):
+    for raw in fetched:
+        price = float(raw.get("typical_price") or 0)
+        if raw.get("gross_yield_pct") is None or not within_budget(price):
             continue
-        row = {**{g: t[g] for g in groups}, "gross_yield_pct": round(t["y"] / t["w"] * 100, 2),
-               "typical_price": round(t["p"] / t["w"]), "typical_annual_rent": round(t["r"] / t["w"]),
-               "sales": t["w"], "rents": t["rents"]}
+        row = {k: raw.get(k) for k in (*groups, "gross_yield_pct", "typical_price", "typical_annual_rent",
+                                       "price_per_sqft", "rent_per_sqft", "sales", "rents", "projects")}
+        row["yield_method"] = method
         if floor < 10:
             row["small_sample"] = "fewer than 10 sales or rents behind this figure: indicative only"
-        if within_budget(t["p"] / t["w"]):
-            rows.append(row)
-    rows.sort(key=lambda r: r["gross_yield_pct"], reverse=spec.get("order_dir") != "asc")
-    return rows[:max(1, min(int(spec.get("limit") or 10), 25))], f"{sales_sql} || {rents_sql}"
+        rows.append(row)
+    return rows, sql
 
 
 def _with_other_table(spec: dict, today: date, rows: list[dict], sql: str) -> tuple[list[dict], str]:
@@ -679,11 +879,10 @@ async def answer(question: str, structured, generate, today: date | None = None,
         "sold). DLD has no townhouse type: townhouses are registered as Villa, so a townhouse question uses Villa. "
         "Sales exclude records DLD flags as outliers, sales under AED 100,000, and non-land sales under AED 150 per sq ft "
         "(likely data errors), so a highest/lowest figure is among these cleaned records: say so. "
-        "Each rents row is one Ejari-registered rent contract. Gross yield = median annual rent / median sale "
-        "price for the same unit type, before costs. In a yield result, gross_yield_pct is the sales-weighted average "
-        "of those like-for-like yields per bedroom count and property type; typical_price and typical_annual_rent are "
-        "sales-weighted averages shown for context, so typical_annual_rent / typical_price is not expected to equal "
-        "gross_yield_pct: if both are shown, say the yield is calculated per unit type, not from these two averages."), "sql": " ".join(sql.split()),
+        "Each rents row is one Ejari-registered rent contract. Gross yield = median rent per sq ft / median sale "
+        "price per sq ft, ready homes only, before costs. Part-share sales, whose sold size is below 75% of the "
+        "normal full size for that project, type and bedrooms, are left out. typical_price and typical_annual_rent "
+        "are shown for context, so typical_annual_rent / typical_price is not the yield."), "sql": " ".join(sql.split()),
                                   "rows_returned": len(rows), "total_matching_records": total,
                                   "rows": evidence_rows})
     _LOG.info("dld_query spec=%s rows=%d first=%s", json.dumps(spec)[:600], len(rows), json.dumps(rows[:2], default=str)[:300])

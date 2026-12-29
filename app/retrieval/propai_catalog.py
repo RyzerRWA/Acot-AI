@@ -215,42 +215,86 @@ def _fallback_photos(projects: list[dict]) -> None:
             project["area_photo"] = True
 
 
-def _add_rent_yield(projects: list[dict], bedrooms=None, *, property_type=None) -> None:
-    """Gross rental yield per project: the median yearly rent of its recent contracts over its median recent sale price.
+_SALE_PSF = "coalesce(price_per_sqft, sale_price / nullif(procedure_area_sqft, 0))"
+_RENT_PSF = "coalesce(nullif(rent_per_sqft, 0), annual_amount / nullif(actual_area_sqft, 0))"
+_FULL_SIZE_SHARE = 0.75
 
-    Needs at least 5 recent contracts and a sale price; otherwise the project simply has no yield (never a guess).
-    With a bedroom filter both sides use that bedroom count, so it compares like with like."""
+
+def _add_rent_yield(projects: list[dict], bedrooms=None, *, property_type=None) -> None:
+    """Gross rental yield per project: median rent per sq ft over median ready-home price per sq ft.
+
+    Needs at least 5 recent single-unit annual contracts and ready full-size sales; otherwise the project
+    simply has no yield (never a guess). With a bedroom filter both sides use that bedroom count."""
     keys = [str(p["id"]) for p in projects if p.get("id") and p.get("price")]
     if not keys:
         return
     parts = [
         "location_key_project = any(%s)", "deleted_at is null", "annual_amount > 0", "coalesce(outlier_flag, '') <> '1'",
+        "contract_months between 11 and 13", "units_in_contract = 1", f"{_RENT_PSF} > 0",
         f"contract_start_date between current_date - interval '{RECOMMENDATION_RENT_MONTHS} months' and current_date",
     ]
     params: list = [keys]
+    sale_parts = [
+        "location_key_project = any(%s)", CLEAN_SALE, "development_status = 'Existing'",
+        "procedure_area_sqft > 0", f"{_SALE_PSF} > 0",
+        "instance_date between current_date - interval '12 months' and current_date",
+    ]
+    sale_params: list = [keys]
     if property_type:
         townhouse = (f" or (lower(btrim(property_type)) = 'villa' and {_named_townhouse_development('propai_rents')})"
                      if property_type == "townhouse" else "")
         parts.append(f"(lower(btrim(property_type)) = %s{townhouse})")
         params.append(property_type)
+        if property_type == "townhouse":
+            sale_parts.append(f"({townhouse_sale_sql('propai_sales')})")
+        elif property_type == "apartment":
+            sale_parts.append("(property_sub_type_en = 'Flat' or lower(btrim(property_type)) = 'apartment')")
+        elif property_type == "villa":
+            sale_parts.append(VILLA_SALE_SQL)
+        else:
+            sale_parts.append("lower(btrim(property_type)) = %s")
+            sale_params.append(property_type)
     try:
         if bedrooms is not None and bedrooms != "":
             parts.append("bedrooms = %s")
             params.append(int(float(bedrooms)))
+            sale_parts.append("bedrooms = %s")
+            sale_params.append(int(float(bedrooms)))
         rows = fetch(
             "select location_key_project as k, count(*)::int as n, "
-            "percentile_cont(0.5) within group (order by annual_amount)::float8 as rent "
+            "percentile_cont(0.5) within group (order by annual_amount)::float8 as rent, "
+            f"percentile_cont(0.5) within group (order by {_RENT_PSF})::float8 as rent_psf "
             f"from propai_rents where {' and '.join(parts)} group by 1",
             tuple(params),
+        )
+        sales = fetch(
+            f"""
+            with sale_rows as (
+              select location_key_project as k, coalesce(bedrooms, -1) as bedrooms, procedure_area_sqft, {_SALE_PSF} as price_psf
+              from propai_sales where {' and '.join(sale_parts)}
+            ), sized as (
+              select k, bedrooms, count(*) as n,
+                     percentile_cont(0.5) within group (order by procedure_area_sqft) as typical_size
+              from sale_rows group by 1, 2
+            )
+            select s.k, count(*)::int as n,
+                   percentile_cont(0.5) within group (order by s.price_psf)::float8 as price_psf
+            from sale_rows s join sized z using (k, bedrooms)
+            where z.n < 5 or s.procedure_area_sqft >= {_FULL_SIZE_SHARE} * z.typical_size
+            group by 1
+            """,
+            tuple(sale_params),
         )
     except Exception:
         return
     by_key = {r["k"]: r for r in rows}
+    sale_by_key = {r["k"]: r for r in sales}
     for project in projects:
         stat = by_key.get(str(project.get("id")))
-        if not stat or stat["n"] < 5 or not project.get("price"):
+        sale = sale_by_key.get(str(project.get("id")))
+        if not stat or stat["n"] < 5 or not sale or not sale.get("price_psf") or not stat.get("rent_psf"):
             continue
-        gross = stat["rent"] / float(project["price"]) * 100
+        gross = float(stat["rent_psf"]) / float(sale["price_psf"]) * 100
         if 1 <= gross <= 20:  # outside this the rent or the price is a data slip, not a yield
             project["gross_yield_pct"] = round(gross, 1)
             project["median_rent_aed"] = int(round(stat["rent"]))
@@ -258,9 +302,10 @@ def _add_rent_yield(projects: list[dict], bedrooms=None, *, property_type=None) 
 
 
 def top_yield_projects(max_price=None, min_price=None, place=None, bedrooms=None, limit: int = 8) -> tuple[list[dict], int]:
-    """Residential projects ranked by gross rental yield: median yearly rent of contracts from the last 24 months over the
-    median sale price of the last 12 months. Needs 10+ sales and 20+ contracts, and the yield must be between 2% and 12%
-    (outside that the rents and prices describe different kinds of unit, not a real return). With a bedroom count, rents and sales are both for that count."""
+    """Residential projects ranked by gross rental yield: median rent per sq ft over median ready-home price per sq ft.
+
+    Needs 10+ ready full-size sales and 20+ single-unit annual contracts, and the yield must be between 2% and 12%.
+    With a bedroom count, rents and sales are both for that count."""
     cache_key = (max_price, min_price, str(place or "").lower(), str(bedrooms), int(limit))
     cached = _YIELD_CACHE.get(cache_key)
     if cached and time.time() - cached[0] < 1800:
@@ -269,7 +314,7 @@ def top_yield_projects(max_price=None, min_price=None, place=None, bedrooms=None
     if bedrooms is not None and bedrooms != "":
         bed_sql, bed_params = " and bedrooms = %s", [int(float(bedrooms))]
     where = ["not p.is_plot", "coalesce(p.development_status, '') <> 'CANCELLED'", "lower(coalesce(p.usage, '')) = 'residential'",
-             "r.rent / s.price * 100 between 2 and 12"]
+             "r.rent_psf / s.price_psf * 100 between 2 and 12"]
     wparams: list = []
     if min_price is not None:
         where.append("s.price >= %s")
@@ -283,21 +328,35 @@ def top_yield_projects(max_price=None, min_price=None, place=None, bedrooms=None
         wparams.extend(extra)
     rows = fetch(
         f"""
-        with s as (
-          select location_key_project as k, count(*)::int as n, percentile_cont(0.5) within group (order by sale_price)::float8 as price,
-                 max(instance_date) as last_sale
+        with sale_rows as (
+          select location_key_project as k, coalesce(bedrooms, -1) as bedrooms, sale_price, procedure_area_sqft, instance_date,
+                 {_SALE_PSF} as price_psf
           from propai_sales
           where location_key_project is not null and {CLEAN_SALE} and sale_price <= 2000000000
-            and instance_date between current_date - interval '12 months' and current_date{bed_sql}
+            and development_status = 'Existing' and procedure_area_sqft > 0 and {_SALE_PSF} > 0
+            and instance_date between current_date - interval '12 months' and current_date{bed_sql}),
+        sized as (
+          select k, bedrooms, count(*) as n,
+                 percentile_cont(0.5) within group (order by procedure_area_sqft) as typical_size
+          from sale_rows group by 1, 2),
+        s as (
+          select r.k, count(*)::int as n, percentile_cont(0.5) within group (order by r.sale_price)::float8 as price,
+                 percentile_cont(0.5) within group (order by r.price_psf)::float8 as price_psf,
+                 max(r.instance_date) as last_sale
+          from sale_rows r join sized z using (k, bedrooms)
+          where z.n < 5 or r.procedure_area_sqft >= {_FULL_SIZE_SHARE} * z.typical_size
           group by 1 having count(*) >= 10),
         r as (
-          select location_key_project as k, count(*)::int as n, percentile_cont(0.5) within group (order by annual_amount)::float8 as rent
+          select location_key_project as k, count(*)::int as n,
+                 percentile_cont(0.5) within group (order by annual_amount)::float8 as rent,
+                 percentile_cont(0.5) within group (order by {_RENT_PSF})::float8 as rent_psf
           from propai_rents
           where location_key_project is not null and deleted_at is null and annual_amount > 0 and coalesce(outlier_flag, '') <> '1'
+            and contract_months between 11 and 13 and units_in_contract = 1 and {_RENT_PSF} > 0
             and contract_start_date between current_date - interval '24 months' and current_date{bed_sql}
           group by 1 having count(*) >= 20)
         select p.key, p.name, p.developer, p.area, p.master_project, p.offplan_status, p.end_date,
-               s.price, s.n as sales, s.last_sale, r.rent, r.n as contracts, r.rent / s.price * 100 as gross,
+               s.price, s.n as sales, s.last_sale, r.rent, r.n as contracts, r.rent_psf / s.price_psf * 100 as gross,
                count(*) over () as total
         from s join r on r.k = s.k join propai_projects p on p.location_key = s.k
         where {' and '.join(where)}
@@ -2386,20 +2445,32 @@ def area_ranking(metric: str, beds: int | None = None, limit: int = 8, *,
         # Same matching and minimum group size as _matched_yield_evidence, in
         # one citywide query. Apply the existing area floors after matching.
         sql = f"""
-            with ready as (
-                select {place} as place, location_key_project, bedrooms, count(*) as sales,
-                       percentile_cont(0.5) within group (order by sale_price) as price
+            with sale_rows as (
+                select {place} as place, location_key_project, bedrooms, sale_price, procedure_area_sqft,
+                       {_SALE_PSF} as price_psf
                 from propai_sales
                 where {CLEAN_SALE} and property_sub_type_en = 'Flat' and development_status = 'Existing'
                   and instance_date between current_date - 365 and current_date
+                  and procedure_area_sqft > 0 and {_SALE_PSF} > 0
                   and bedrooms is not null and nullif(btrim(location_key_project), '') is not null {bed_sql}
+            ), sized as (
+                select location_key_project, bedrooms, count(*) as n,
+                       percentile_cont(0.5) within group (order by procedure_area_sqft) as typical_size
+                from sale_rows group by 1, 2
+            ), ready as (
+                select s.place, s.location_key_project, s.bedrooms, count(*) as sales,
+                       percentile_cont(0.5) within group (order by s.sale_price) as price,
+                       percentile_cont(0.5) within group (order by s.price_psf) as price_psf
+                from sale_rows s join sized z using (location_key_project, bedrooms)
+                where z.n < 5 or s.procedure_area_sqft >= {_FULL_SIZE_SHARE} * z.typical_size
                 group by 1, 2, 3 having count(*) >= 3
             ), leases as (
                 select {place} as place, location_key_project, bedrooms, count(*) as rents,
-                       percentile_cont(0.5) within group (order by annual_amount) as rent
+                       percentile_cont(0.5) within group (order by annual_amount) as rent,
+                       percentile_cont(0.5) within group (order by {_RENT_PSF}) as rent_psf
                 from propai_rents
                 where deleted_at is null and lower(coalesce(outlier_flag, '')) not in ('true','1')
-                  and property_type = 'Apartment' and annual_amount > 0
+                  and property_type = 'Apartment' and annual_amount > 0 and {_RENT_PSF} > 0
                   and contract_months between 11 and 13 and units_in_contract = 1
                   and contract_start_date between current_date - 365 and current_date
                   and bedrooms is not null and nullif(btrim(location_key_project), '') is not null {bed_sql}
@@ -2409,10 +2480,11 @@ def area_ranking(metric: str, beds: int | None = None, limit: int = 8, *,
                    count(distinct location_key_project)::int as projects,
                    percentile_cont(0.5) within group (order by price)::bigint as price,
                    percentile_cont(0.5) within group (order by rent)::bigint as rent,
-                   round((percentile_cont(0.5) within group (order by 100.0 * rent / price))::numeric, 2) as yield_pct
+                   round((percentile_cont(0.5) within group (order by 100.0 * rent_psf / price_psf))::numeric, 2) as yield_pct
             from ready join leases using (place, location_key_project, bedrooms)
             where btrim(place) <> '' and place !~* 'industrial' {cap_sql}
             group by place having sum(sales) >= 100 and sum(rents) >= 200
+               and count(distinct location_key_project) >= 2
             order by yield_pct desc, place limit %s"""
         params = (*bed_params, *bed_params, *cap_params, max(1, min(int(limit), 15)))
         return [{**row, "place": _place_label(row["place"])} for row in fetch(sql, params)]
@@ -2433,9 +2505,11 @@ def area_ranking(metric: str, beds: int | None = None, limit: int = 8, *,
             price_params = [purchase_scope["budget_aed"]]
     rents = f"""
         select {place} as place, count(*) as rents,
-               percentile_cont(0.5) within group (order by annual_amount) as rent
+               percentile_cont(0.5) within group (order by annual_amount) as rent,
+               percentile_cont(0.5) within group (order by {_RENT_PSF}) as rent_psf
         from propai_rents
         where deleted_at is null and coalesce(outlier_flag, '') <> 'True' and annual_amount > 0
+          and {_RENT_PSF} > 0
           and {rent_type} and contract_start_date between current_date - 365 and current_date
           {bed_sql}
         group by 1 having count(*) >= 200"""
@@ -2447,9 +2521,11 @@ def area_ranking(metric: str, beds: int | None = None, limit: int = 8, *,
         ready_sql += " and instance_date <= current_date"
     sales = f"""
         select {place} as place, count(*) as sales,
-               percentile_cont(0.5) within group (order by sale_price) as price
+               percentile_cont(0.5) within group (order by sale_price) as price,
+               percentile_cont(0.5) within group (order by {_SALE_PSF}) as price_psf
         from propai_sales
         where {CLEAN_SALE} and {sale_type} and instance_date >= current_date - 365
+          and procedure_area_sqft > 0 and {_SALE_PSF} > 0
           {ready_sql} {bed_sql}
         group by 1 having count(*) >= 100"""
     sales = f"select * from ({sales}) all_sales where place !~* 'industrial'"
@@ -2466,7 +2542,7 @@ def area_ranking(metric: str, beds: int | None = None, limit: int = 8, *,
         params = (*bed_params, cap)
     else:
         sql = f"""select r.place, r.rents, s.sales, r.rent::bigint as rent, s.price::bigint as price,
-                         round((100 * r.rent / s.price)::numeric, 1)::float as yield_pct
+                         round((100 * r.rent_psf / s.price_psf)::numeric, 1)::float as yield_pct
                   from ({rents}) r join ({sales}) s using (place)
                   {price_filter} order by yield_pct desc{', r.place' if purchase_scope is not None else ''} limit %s"""
         params = (*rent_params, *bed_params, *bed_params, *price_params, cap)

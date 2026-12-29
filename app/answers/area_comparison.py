@@ -193,12 +193,23 @@ def market_signals(official: str | tuple[str, str] | None) -> dict | None:
             (select percentile_cont(0.5) within group (order by sale_price)::float8 from recent
              where property_sub_type_en = 'Flat' and development_status = 'Existing'
              having count(*) >= 30) as median_price,
+            (select percentile_cont(0.5) within group (order by price_per_sqft)::float8 from recent
+             where property_sub_type_en = 'Flat' and development_status = 'Existing' and price_per_sqft > 0
+             having count(*) >= 30) as median_price_psf,
             (select percentile_cont(0.5) within group (order by annual_amount)::float8
              from public.propai_rents
              where upper({column}) {_match(label, level)} and property_type = 'Apartment'
                and deleted_at is null and coalesce(outlier_flag, '') <> 'True' and annual_amount > 0
                and contract_start_date between current_date - interval '12 months' and current_date
              having count(*) >= 30) as median_rent,
+            (select percentile_cont(0.5) within group (order by rent_per_sqft)::float8
+             from public.propai_rents
+             where upper({column}) {_match(label, level)} and property_type = 'Apartment'
+               and deleted_at is null and coalesce(outlier_flag, '') <> 'True' and annual_amount > 0
+               and rent_per_sqft > 0
+               and contract_months between 11 and 13 and units_in_contract = 1
+               and contract_start_date between current_date - interval '12 months' and current_date
+             having count(*) >= 30) as median_rent_psf,
             (select percentile_cont(0.5) within group (order by price_per_sqft)::float8
              from growth_sample where current_window having count(*) >= 30) as current_flat_psf,
             (select percentile_cont(0.5) within group (order by price_per_sqft)::float8
@@ -215,6 +226,7 @@ def market_signals(official: str | tuple[str, str] | None) -> dict | None:
         return round(100 * (now / before - 1), 1) if now and before else None
 
     rent, price = row.get("median_rent"), row.get("median_price")
+    rent_psf, price_psf = row.get("median_rent_psf"), row.get("median_price_psf")
     current, old = row.get("current_flat_psf"), row.get("old_flat_psf")
     growth = round(100 * ((current / old) ** (1 / 3) - 1), 1) if current and old else None
     year = row["current_year"]
@@ -223,7 +235,7 @@ def market_signals(official: str | tuple[str, str] | None) -> dict | None:
         "price_psf_change_pct": change(row.get("psf"), row.get("prev_psf")),
         "sales_12m": row["sales"],
         "sales_change_pct": change(row["sales"], row.get("prev_sales")),
-        "gross_yield_pct": round(100 * rent / price, 1) if rent and price else None,
+        "gross_yield_pct": round(100 * rent_psf / price_psf, 1) if rent_psf and price_psf else None,
         "growth_3y_pct": growth,
         "growth_years": (year - 3, year) if growth is not None else None,
     }

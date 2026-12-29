@@ -661,9 +661,13 @@ def test_portfolio_rental_scope_is_opt_in_and_preserves_studio(monkeypatch):
     catalog._add_rent_yield(rows, bedrooms=0)
     catalog._add_rent_yield(rows, bedrooms=0, property_type="apartment")
     catalog._add_rent_yield(rows, bedrooms=3, property_type="townhouse")
-    assert queries[0][1] == (["example"], 0) and "btrim(property_type)" not in queries[0][0]
-    assert queries[1][1] == (["example"], "apartment", 0) and "btrim(property_type)" in queries[1][0]
-    assert queries[2][1] == (["example"], "townhouse", 3) and "townhouse.location_key" in queries[2][0]
+    rent_queries = [q for q in queries if "from propai_rents" in q[0]]
+    sale_queries = [q for q in queries if "from propai_sales" in q[0]]
+    assert rent_queries[0][1] == (["example"], 0) and "btrim(property_type)" not in rent_queries[0][0]
+    assert rent_queries[1][1] == (["example"], "apartment", 0) and "btrim(property_type)" in rent_queries[1][0]
+    assert rent_queries[2][1] == (["example"], "townhouse", 3) and "townhouse.location_key" in rent_queries[2][0]
+    assert all("rent_psf" in q[0] or "price_psf" in q[0] for q in rent_queries + sale_queries)
+    assert all("development_status = 'Existing'" in q[0] for q in sale_queries)
 
 
 def test_parallel_portfolio_preserves_order_evidence_and_session_context(monkeypatch):

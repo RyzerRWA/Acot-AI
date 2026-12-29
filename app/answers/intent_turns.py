@@ -395,7 +395,7 @@ def _open_best_turn(question: str, route: dict | None = None, conversation_memor
                              f"across {row['sales']:,} sales.{reason}")
             lines.extend(["", "These are recorded prices. Check current asking prices and availability for the specific home."])
             if investing:
-                lines.append("Yield compares area median annual rent with median sale price. The homes may differ. "
+                lines.append("Yield is median rent per sq ft divided by median ready-home price per sq ft. "
                              "Vacancy, maintenance and service charges reduce your return.")
             elif route.get("goal") == "family":
                 lines.append("More sales give you more price comparisons. For family fit, check school access, "

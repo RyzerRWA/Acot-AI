@@ -331,6 +331,11 @@ async def _records_query(args: dict, ctx: dict) -> dict:
     try:
         if mode == "yield":
             rows, _ = await asyncio.to_thread(engine._yield_rows, spec, today)
+            if not rows and spec.get("places"):
+                rows, _ = await asyncio.to_thread(engine._yield_rows, spec, today, 3)
+            if summary is not None:
+                summary.cancel()
+                summary = None
         else:
             # Compiling matches place names against the database: never on the event loop, which would stall
             # every other request and every time limit.
@@ -368,6 +373,10 @@ async def _records_query(args: dict, ctx: dict) -> dict:
         result["homes_only"] = "Homes only (apartments, villas, hotel apartments, townhouses); offices and shops left out."
     if dropped:
         result["note"] = ((result.get("note") + " ") if result.get("note") else "") + dropped
+    if mode == "yield":
+        result["note"] = ((result.get("note") + " ") if result.get("note") else "") + (
+            "gross_yield_pct is median rent per sq ft divided by median price per sq ft, ready homes only, "
+            "part-share sales left out. Quote that percentage. Do not divide typical_annual_rent by typical_price.")
     if rows and (found := await _summary_result(summary)):
         result["market_summary"] = found
     if not rows:
@@ -595,7 +604,7 @@ async def _search_projects(args: dict, ctx: dict) -> dict:
               "projects": projects,
               "note": "Each project's price is its median recorded DLD sale over the last 12 months (for the requested "
                       "bedrooms when bedrooms is set); sales_count counts those sales; median_rent_aed / rent_contracts "
-                      "are Ejari rents; gross_yield_pct = rent / price; handover_time is the completion or expected "
+                      "are Ejari rents; gross_yield_pct = rent per sq ft / price per sq ft; handover_time is the completion or expected "
                       "handover date. These are verified figures: no extra records_query is needed for them."}
     if sort in _SORTS and unusual:
         result["not_ranked_unusual_yield"] = [{"name": r.get("name"), "gross_yield_pct": r.get("gross_yield_pct")}
@@ -759,8 +768,12 @@ async def _area_ranking(args: dict, ctx: dict) -> dict:
 
     metric = args.get("metric")
     rows = await asyncio.to_thread(area_ranking, metric, args.get("bedrooms"), max(1, min(int(args.get("limit") or 8), 15)))
-    return {"ok": True, "metric": metric, "period": "last 12 months", "areas": [_plain(r) for r in rows],
-            "empty": not rows}
+    result = {"ok": True, "metric": metric, "period": "last 12 months", "areas": [_plain(r) for r in rows],
+              "empty": not rows}
+    if metric == "best_yield":
+        result["note"] = ("yield_pct is median rent per sq ft divided by median price per sq ft, ready homes, "
+                          "part-share sales left out. Quote yield_pct. Do not divide rent by price.")
+    return result
 
 
 # --- public_search: the web, only when our records have a gap ----------------------------------------------------
@@ -871,9 +884,9 @@ TOOLS: dict[str, Tool] = {tool.name: tool for tool in (
          "trends and comparisons by place, project, type, bedrooms, status and period. Fill the spec; leave the "
          "period empty for the default last 12 months. Sale status values: 'ready' or 'off-plan'. Status is recorded "
          "on sales only: never filter or group rents by status. For any rental "
-         "yield of an area or project use mode 'yield' (median rent / median sale price, like for like by bedrooms "
-         "and type, ready homes) with the places and bedrooms in one call; never build a yield from separate rent and "
-         "sale queries.",
+         "yield of an area or project use mode 'yield' (median rent per sq ft / median price per sq ft, ready homes, "
+         "same type, part-share sales left out) with the places and bedrooms in one call; never build a yield by "
+         "dividing median rent by median sale price, and never from separate rent and sale queries.",
          _records_parameters(), _records_query),
     Tool("search_projects",
          "Find projects by place, bedrooms, budget, type, ready/off-plan, developer or handover year, with each "
@@ -898,7 +911,9 @@ TOOLS: dict[str, Tool] = {tool.name: tool for tool in (
                                            "brn": {"type": "string"}, "limit": {"type": "integer"}},
           "additionalProperties": False}, _find_agents),
     Tool("area_ranking",
-         "Dubai areas ranked over the last 12 months by median rent, median sale price or rental yield.",
+         "Dubai areas ranked over the last 12 months by median rent, median sale price or rental yield. "
+         "best_yield is median rent per sq ft / median price per sq ft for ready homes, part-share sales left out. "
+         "Quote yield_pct. Do not divide rent by price.",
          {"type": "object", "properties": {
              "metric": {"type": "string", "enum": ["cheapest_rent", "priciest_rent", "cheapest_buy", "priciest_buy",
                                                    "best_yield"]},
@@ -948,10 +963,11 @@ def _register_calculate():
 
     TOOLS["calculate"] = Tool(
         "calculate",
-        "Compute every derived number: gross/net yield, % change, differences, comparison with an average, rankings "
+        "Compute derived numbers: % change, differences, comparison with an average, rankings "
         "(only items with at least 8 sales, and 8 rent contracts for rent or yield) and purchase scenarios (cash "
-        "needed, mortgage, cash flow, what-ifs). Inputs must come from tool results, the question or stated "
-        "assumptions. Never calculate yourself.",
+        "needed, mortgage, cash flow, what-ifs). Use yield only when the price and yearly rent were both given. "
+        "Area and project yields come from records_query mode yield. Inputs must come from tool results, the question "
+        "or stated assumptions. Never calculate yourself.",
         PARAMETERS, calculate)
 
 

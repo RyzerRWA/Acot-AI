@@ -19,7 +19,9 @@ def test_uncapped_area_ranking_matches_project_and_bedroom_before_thresholds(mon
     assert "contract_months between 11 and 13 and units_in_contract = 1" in sql
     assert sql.count("having count(*) >= 3") == 2
     assert "having sum(sales) >= 100 and sum(rents) >= 200" in sql
-    assert "percentile_cont(0.5) within group (order by 100.0 * rent / price)" in sql
+    assert "percentile_cont(0.5) within group (order by 100.0 * rent_psf / price_psf)" in sql
+    assert "development_status = 'Existing'" in sql
+    assert "0.75" in sql
 
 
 @pytest.mark.parametrize("metric, kind, constraints, expected_beds", [
@@ -81,10 +83,11 @@ def test_budgeted_yield_uses_matched_affordable_bedroom_groups(monkeypatch, op, 
 
     def fetch(sql, params):
         queries.append((sql, params))
-        sales = "propai_sales" in sql
         return [{"community": place, "bedrooms": beds, "property_type": "Apartment",
-                 "metric_2_count_none": 25,
-                 **({"metric_1_median_price": price} if sales else {"metric_1_median_annual_rent": rent})}
+                 "typical_price": price, "typical_annual_rent": rent, "sales": 25, "rents": 25,
+                 "projects": 3, "price_per_sqft": 1000,
+                 "rent_per_sqft": 70 if place == "A" else 90,
+                 "gross_yield_pct": 7.0 if place == "A" else 9.0}
                 for place, beds, price, rent in cells]
 
     monkeypatch.setattr(dld_query, "fetch", fetch)
@@ -93,8 +96,9 @@ def test_budgeted_yield_uses_matched_affordable_bedroom_groups(monkeypatch, op, 
                 "constraints": [{"field": "budget_aed", "operation": op, "value": "1000000"}]}
     with capture_evidence() as receipts:
         turn = asyncio.run(run._execute_plan_action("Rank by apartment yield", {"conversation_memory": None}, decision))
-    assert len(queries) == 2 and queries[0][1] == queries[1][1]
-    assert queries[0][1][-1] == "Apartment"
+    assert len(queries) == 1
+    assert "apartment" in str(queries[0][1]).lower()
+    assert "1000000" not in str(queries[0][1])
     data = receipts[0]["data"]
     assert [row["community"] for row in data["rows"]] == expected
     assert data["rows"][-1]["sales"] == 25
@@ -107,18 +111,21 @@ def test_studio_yield_preserves_strict_wording_and_both_filters(monkeypatch, ent
     from app.retrieval import dld_query
 
     queries = []
-    monkeypatch.setattr(dld_query, "fetch", lambda sql, params: queries.append(params) or [])
+    monkeypatch.setattr(dld_query, "fetch", lambda sql, params: queries.append((sql, params)) or [])
     decision = {"requested_action": "area_rank", "kind": "best_yield", "beds": 0,
                 "entities": [{"kind": "property_type", "name": entity, "role": "target"}],
                 "budget_aed": 850000, "home_type": "apartment"}
     with capture_evidence() as receipts:
         turn = asyncio.run(run._execute_plan_action(
             "Rank studios under AED 850,000 by yield", {"conversation_memory": None}, decision))
-    assert len(queries) == 2 and all(values[-2:] == ["Apartment", 0] for values in queries)
+    assert len(queries) == 1
+    sql, values = queries[0]
+    assert "apartment" in str(values).lower() and "0" in str(values)
+    assert "bedrooms" in sql
     scope = receipts[0]["data"]["scope"]
     assert scope["median_sale_price_aed"] == {"operator": "lt", "value": 850000}
     assert "filters" not in scope and scope["bedrooms"] == 0
-    assert 850000 not in queries[0]
+    assert 850000 not in values and "850000" not in str(values)
     assert "enough matching records" in turn["fast_answer"]
     assert "studio" in turn["fast_answer"]
 

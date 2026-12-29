@@ -900,9 +900,11 @@ def _strategy_example(values, options, *, results=None, prior_examples=None):
                          "sales": row["sales_count"], "lease_rows": row["rent_contracts"]})
         totals = (f"\n- **Combined for {units} homes** — {_aed(price * units)} to buy and "
                   f"**{_aed(rent * units)}** in annual rent before expenses." if units > 1 else "")
+        yield_pct = row.get("gross_yield_pct")
+        yield_text = f" ({float(yield_pct):.2f}% gross yield)" if yield_pct else ""
         lines.append(f"**{row['name']}** ({label})\n"
                      f"- Median sale price per home — **{_aed(price)}**\n"
-                     f"- Median annual rent per home — **{_aed(rent)}** ({rent / price:.2%} gross yield){totals}")
+                     f"- Median annual rent per home — **{_aed(rent)}**{yield_text}{totals}")
     if examples:
         if results is not None:
             results["historical_examples"] = json.loads(json.dumps(

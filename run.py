@@ -5519,11 +5519,8 @@ def _area_rank_turn(question, resolution):
         spec = {"group_by": ["community"], "filters": filters, "limit": limit,
                 "order_dir": "desc", "date_from": start, "date_to": end}
         rows, _ = _yield_rows(spec, today, screen_bedrooms=True)
-        method = ("Gross yield is median annual registered rent divided by median recorded sale price "
-                  "for the same bedroom type.")
-        if beds is None:
-            method += (" We average the eligible bedroom types by sales count, so dividing the two "
-                       "displayed averages can give a different percentage.")
+        method = ("Gross yield is median rent per sq ft divided by median ready-home price per sq ft. "
+                  "Part-share sales are left out. The typical sale and yearly rent are shown for context.")
         # The DLD spec uses "price" for both sales queries and yield screens.
         # Report the actual aggregation stage, not a row-level SQL price filter.
         record_evidence("area_yield_ranking", {
@@ -5567,8 +5564,9 @@ def _area_rank_turn(question, resolution):
                           "operator": "lt" if cap[1] else "lte", "value": budget}} if cap else {})},
             "method": "Match ready apartment sales to single-unit 11–13 month leases in the same area, "
                       "project and bedroom category. At least 3 sales and 3 leases per group. Report the "
-                      "median of group yields, each median annual rent / median sale price. Price and rent "
-                      "are separate medians of group medians. Require 200 matched leases and 100 sales per area.",
+                      "median of group yields, each median rent per sq ft / median price per sq ft. "
+                      "Part-share sales are left out. Price and rent are separate medians of group medians. "
+                      "Require 200 matched leases, 100 sales and at least 2 projects per area.",
             "rows": rows,
         })
     word, _, measure = _AREA_RANK_TEXT[kind]
@@ -5590,9 +5588,9 @@ def _area_rank_turn(question, resolution):
     title = {"best_yield": f"Dubai areas with the **best gross rental yield** for {homes}",
              }.get(kind, f"Dubai areas with the **{word} {measure}** for {homes}")
     note = ("We compare different homes in the **same project and bedroom category**. For each group, "
-            "we divide median annual rent by median ready-home sale price. The area's yield is the middle "
-            "of those percentages, so it can differ from dividing the two typical amounts shown.\n\n"
-            "Each area needs at least 100 matched sales and 200 leases. Service charges and vacancy reduce your return."
+            "we divide median rent per sq ft by median price per sq ft. Part-share sales are left out. "
+            "The area's yield is the middle of those percentages, so it can differ from dividing the two typical amounts shown.\n\n"
+            "Each area needs at least 100 matched sales, 200 leases and 2 projects. Service charges and vacancy reduce your return."
             if kind == "best_yield" else "Areas need enough contracts and sales to be ranked, so one odd building can't top the list.")
     if kind == "best_yield" and (takeaway := _yield_tradeoff(rows, capped=False)):
         note = takeaway + "\n\n" + note
@@ -7590,22 +7588,34 @@ def _matched_yield_evidence(clause, params, start, end, bed, *, property_type="a
               property_type, start, end, *building_values)
     rows = fetch(
         f"""
-        with sales as (
-            select location_key_project, bedrooms, count(*) as n,
-                   percentile_cont(0.5) within group (order by sale_price) as median_price
+        with sale_rows as (
+            select location_key_project, bedrooms, sale_price, procedure_area_sqft,
+                   coalesce(price_per_sqft, sale_price / nullif(procedure_area_sqft, 0)) as price_psf
             from propai_sales
             where {CLEAN_SALE} and {clause}
               and instance_date >= %s and instance_date < %s
               and development_status = 'Existing' and {type_clause}
+              and procedure_area_sqft > 0
+              and coalesce(price_per_sqft, sale_price / nullif(procedure_area_sqft, 0)) > 0
               and bedrooms is not null and nullif(location_key_project, '') is not null{bedroom_clause}{building_clause}
+        ), sized as (
+            select location_key_project, bedrooms, count(*) as n,
+                   percentile_cont(0.5) within group (order by procedure_area_sqft) as typical_size
+            from sale_rows group by 1, 2
+        ), sales as (
+            select s.location_key_project, s.bedrooms, count(*) as n,
+                   percentile_cont(0.5) within group (order by s.price_psf) as median_price_psf
+            from sale_rows s join sized z using (location_key_project, bedrooms)
+            where z.n < 5 or s.procedure_area_sqft >= 0.75 * z.typical_size
             group by 1, 2
             having count(*) >= 3
         ), rents as (
             select r.location_key_project, r.bedrooms, count(*) as n,
-                   percentile_cont(0.5) within group (order by r.annual_amount) as median_rent
+                   percentile_cont(0.5) within group (order by coalesce(nullif(r.rent_per_sqft, 0), r.annual_amount / nullif(r.actual_area_sqft, 0))) as median_rent_psf
             from propai_rents r join sales s using (location_key_project, bedrooms)
             where r.deleted_at is null and coalesce(r.outlier_flag, '') <> '1'
               and lower(btrim(r.property_type)) = %s and r.annual_amount > 0
+              and coalesce(nullif(r.rent_per_sqft, 0), r.annual_amount / nullif(r.actual_area_sqft, 0)) > 0
               and r.contract_months between 11 and 13 and r.units_in_contract = 1
               and r.contract_start_date >= %s and r.contract_start_date < %s{building_clause}
             group by 1, 2
@@ -7613,7 +7623,7 @@ def _matched_yield_evidence(clause, params, start, end, bed, *, property_type="a
         )
         select count(distinct s.location_key_project)::int as projects,
                coalesce(sum(s.n), 0)::int as sales, coalesce(sum(r.n), 0)::int as rents,
-               percentile_cont(0.5) within group (order by 100.0 * r.median_rent / s.median_price) as yield
+               percentile_cont(0.5) within group (order by 100.0 * r.median_rent_psf / s.median_price_psf) as yield
         from sales s join rents r using (location_key_project, bedrooms)
         """,
         values,
@@ -7693,8 +7703,9 @@ def _cohort_turn(question, conversation_memory=None):
                 lines.append(f"{lead} **{row['yield']:.2f}%**, based on {row['sales']:,} sales and "
                              f"{row['rents']:,} leases across {row['projects']} projects.")
         lines += ["", "Sales and leases are matched by project and bedroom count. Each group needs at least three "
-                  "sales and three leases. The estimate is the median of the groups’ median annual rent divided by "
-                  "median sale price, before vacancy and ownership costs. It is a comparable estimate for the covered dates."]
+                  "sales and three leases. The estimate is the median of the groups’ median rent per sq ft divided by "
+                  "median price per sq ft, ready homes only, part-share sales left out, before vacancy and ownership costs. "
+                  "It is a comparable estimate for the covered dates."]
         _set_dialogue_state(conversation_memory, {"action": "market_cohort", "place": place, "beds": bed, "cohort": cohort}, replace=True)
         return _fast_answer(question, "\n".join(lines))
     head = ["Period", "Records", "Median", "Latest record"]
@@ -10278,7 +10289,7 @@ async def _scoped_project_market_comparison(question, memory, decision, *, pendi
             top = max(rates, key=float)
             leaders = [p["name"] for p, rate in zip(projects, rates) if rate == top]
             lead += f"\n\n**{' and '.join(leaders)}** led on rent per dirham invested at **{top}%**."
-            method += " Indicative gross yield divides median annual rent by median sale price for the selected unit type. The units may differ."
+            method += " Indicative gross yield divides median rent per sq ft by median ready-home price per sq ft for the selected unit type."
     if gross_yield:
         header.append("Indicative gross yield")
         for values_row, row in zip(values, yield_figures):

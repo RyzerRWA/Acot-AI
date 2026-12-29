@@ -173,11 +173,11 @@ def area_median_yields(sales, leases):
         return {}
     result = {}
     for name, sale in sales.items():
-        price = _number(sale.get("median_sale_price"))
-        rent = _number(leases[name].get("median_annual_rent"))
-        if not price or price <= 0 or not rent or rent <= 0:
+        price_psf = _number(sale.get("median_price_psf"))
+        rent_psf = _number(leases[name].get("median_rent_psf"))
+        if not price_psf or price_psf <= 0 or not rent_psf or rent_psf <= 0:
             return {}
-        result[name] = {"yield": float(100 * Decimal(str(rent)) / Decimal(str(price)))}
+        result[name] = {"yield": float(100 * Decimal(str(rent_psf)) / Decimal(str(price_psf)))}
     return result
 
 
@@ -202,10 +202,10 @@ def render_area_market_comparison(context, *, explanation=False):
     yields = context["yield_rows"]
     median_ratio = (context.get("yield_method") or {}).get("reported_statistic") == "ratio of area medians"
     yield_precision = 2 if median_ratio else 1
-    method = ("Indicative gross yield divides each area's median annual rent by its median sale price. "
-              "The medians come from separate sets of homes that meet the same filters."
+    method = ("Indicative gross yield divides each area's median rent per sq ft by its median ready-home price per sq ft. "
+              "Part-share sales are left out."
               if median_ratio else
-              "The yield estimate matches ready sales and leases by project and bedroom count, then compares the middle of those ratios.")
+              "The yield estimate matches ready sales and leases by project and bedroom count, then compares the middle of those ratios, each one rent per sq ft over price per sq ft.")
     names = [area["name"] for area in context["areas"]]
     def currency(value):
         return _sale_amount(value) if value is not None else "Unavailable"
