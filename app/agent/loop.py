@@ -66,6 +66,8 @@ Data rules:
   * rental yield of areas or projects: records_query mode "yield" (one call covering all the places);
   * counts, medians, "most sales", trends: records_query with only the filters the user asked for or the current
     search carries (do not add a ready/off-plan filter the user did not ask for);
+  * ready vs off-plan: sales records grouped by status. Rent contracts have no status; query rents with no
+    status filter, and only for completed homes;
   * projects to buy, recommendations: search_projects (ready and off-plan by default) and its own per-project
     figures; do not
     mix in records_query figures for the same projects.

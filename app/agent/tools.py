@@ -79,6 +79,62 @@ def _stored_status(item: dict) -> dict:
     return {**item, "value": ",".join(mapped)}
 
 
+_OFFPLAN_STATUS = {"off-plan", "offplan", "off plan", "primary", "new launch"}
+_READY_STATUS = {"ready", "existing", "completed", "secondary", "resale"}
+
+
+def _fit_recorded_fields(spec: dict) -> str | None:
+    """Drop fields the chosen table does not record. Rents have no ready/off-plan status.
+
+    Returns a note for the agent, or 'offplan_rents' when the query asked only for off-plan rents.
+    """
+    from app.retrieval.dld_query import TABLES
+
+    table = spec.get("table")
+    fields = (TABLES.get(table) or {}).get("fields") or {}
+    if not fields:
+        return None
+    notes = []
+    kept = []
+    offplan_only = False
+    for item in spec.get("filters") or []:
+        if not isinstance(item, dict):
+            continue
+        field = item.get("field")
+        if field in fields:
+            kept.append(item)
+            continue
+        if table == "rents" and field == "status":
+            values = {v.strip().lower() for v in str(item.get("value") or "").split(",") if v.strip()}
+            if values & _OFFPLAN_STATUS and not (values & _READY_STATUS):
+                offplan_only = True
+            notes.append("Rent contracts have no ready/off-plan status. Registered rents are for completed homes.")
+            continue
+        notes.append(f"{field} is not recorded for {table}; that filter was left out.")
+    spec["filters"] = kept
+    groups = []
+    for group in spec.get("group_by") or []:
+        if group in fields or group in {"month", "quarter", "year", "place"}:
+            groups.append(group)
+        elif table == "rents" and group == "status":
+            notes.append("Rent contracts have no ready/off-plan status, so they were not grouped by status.")
+        else:
+            notes.append(f"{group} is not recorded for {table}; that grouping was left out.")
+    spec["group_by"] = groups
+    metrics = []
+    for metric in spec.get("metrics") or []:
+        field = metric.get("field") if isinstance(metric, dict) else None
+        if field in {None, "none"} or field in fields:
+            metrics.append(metric)
+        else:
+            notes.append(f"{field} is not recorded for {table}; that figure was left out.")
+    if spec.get("metrics") is not None:
+        spec["metrics"] = metrics or [{"fn": "count", "field": "none"}]
+    if offplan_only:
+        return "offplan_rents"
+    return " ".join(dict.fromkeys(notes)) or None
+
+
 def _flag_outliers(rows: list[dict]) -> None:
     """In a list of sales, a price per sq ft far from the list's median is flagged (one unusual deal)."""
     keys = [k for k in (rows[0] if rows else {}) if "sqft" in k and ("price" in k or "aed" in k)]
@@ -248,6 +304,11 @@ async def _records_query(args: dict, ctx: dict) -> dict:
     if spec.get("places"):
         spec["places"] = places
     homes_only = _homes_only(spec)
+    dropped = _fit_recorded_fields(spec)
+    if dropped == "offplan_rents":
+        return {"ok": True, "empty": True, "rows": [], "row_count": 0,
+                "note": "Off-plan homes have no registered rent contracts yet. Use sales grouped by status "
+                        "for ready vs off-plan, and rents only for completed homes."}
     if not spec.get("date_from") and not spec.get("period"):
         spec["date_from"] = (today.replace(year=today.year - 1) if not (today.month == 2 and today.day == 29)
                              else today.replace(year=today.year - 1, day=28)).isoformat()
@@ -264,23 +325,34 @@ async def _records_query(args: dict, ctx: dict) -> dict:
             result["market_summary"] = found
             result["note"] = ("Where a section says 'not published', use market_summary's median and say it is based "
                               "on N records.")
+        if dropped:
+            result["note"] = ((result.get("note") + " ") if result.get("note") else "") + dropped
         return result
-    if mode == "yield":
-        rows, _ = await asyncio.to_thread(engine._yield_rows, spec, today)
-    else:
-        # Compiling matches place names against the database: never on the event loop, which would stall
-        # every other request and every time limit.
-        sql, params = await asyncio.to_thread(engine.compile_spec, spec, today)
-        counting = None
-        if mode == "rows":  # the total count runs alongside the rows
-            count_sql, count_params = await asyncio.to_thread(engine.compile_spec, {
-                **spec, "mode": "aggregate", "group_by": [], "metrics": [{"fn": "count", "field": "none"}]}, today)
-            counting = asyncio.ensure_future(asyncio.to_thread(fetch, count_sql, count_params))
-        rows = await asyncio.to_thread(fetch, sql, params)
-        if mode == "aggregate":
-            rows, _ = await asyncio.to_thread(engine._with_other_table, spec, today, rows, sql)
-        if counting is not None:
-            total = int((await counting)[0]["metric_1_count_none"])
+    try:
+        if mode == "yield":
+            rows, _ = await asyncio.to_thread(engine._yield_rows, spec, today)
+        else:
+            # Compiling matches place names against the database: never on the event loop, which would stall
+            # every other request and every time limit.
+            sql, params = await asyncio.to_thread(engine.compile_spec, spec, today)
+            counting = None
+            if mode == "rows":  # the total count runs alongside the rows
+                count_sql, count_params = await asyncio.to_thread(engine.compile_spec, {
+                    **spec, "mode": "aggregate", "group_by": [], "metrics": [{"fn": "count", "field": "none"}]}, today)
+                counting = asyncio.ensure_future(asyncio.to_thread(fetch, count_sql, count_params))
+            rows = await asyncio.to_thread(fetch, sql, params)
+            if mode == "aggregate":
+                rows, _ = await asyncio.to_thread(engine._with_other_table, spec, today, rows, sql)
+            if counting is not None:
+                total = int((await counting)[0]["metric_1_count_none"])
+    except Exception:
+        if summary is not None:
+            summary.cancel()
+            try:
+                await summary
+            except (Exception, asyncio.CancelledError):
+                pass
+        raise
     plain_rows = [_plain(r) for r in (rows or [])[:ROW_CAP]]
     if matched:
         ctx.setdefault("name_matches", []).extend(matched)
@@ -294,6 +366,8 @@ async def _records_query(args: dict, ctx: dict) -> dict:
         result["name_matched"] = matched
     if homes_only:
         result["homes_only"] = "Homes only (apartments, villas, hotel apartments, townhouses); offices and shops left out."
+    if dropped:
+        result["note"] = ((result.get("note") + " ") if result.get("note") else "") + dropped
     if rows and (found := await _summary_result(summary)):
         result["market_summary"] = found
     if not rows:
@@ -795,7 +869,8 @@ TOOLS: dict[str, Tool] = {tool.name: tool for tool in (
     Tool("records_query",
          "DLD-registered sales and Ejari rent contracts: counts, medians, averages, price per sq ft, yields, lists, "
          "trends and comparisons by place, project, type, bedrooms, status and period. Fill the spec; leave the "
-         "period empty for the default last 12 months. Sale status values: 'ready' or 'off-plan'. For any rental "
+         "period empty for the default last 12 months. Sale status values: 'ready' or 'off-plan'. Status is recorded "
+         "on sales only: never filter or group rents by status. For any rental "
          "yield of an area or project use mode 'yield' (median rent / median sale price, like for like by bedrooms "
          "and type, ready homes) with the places and bedrooms in one call; never build a yield from separate rent and "
          "sale queries.",
@@ -922,7 +997,9 @@ async def run_tool(name: str, args: dict, ctx: dict) -> dict:
                                                  _json.dumps(args, ensure_ascii=False, default=str)[:900])
     except Exception as exc:
         logging.getLogger("acot.agent").warning("tool %s failed", name, exc_info=True)
-        return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:200]}", "retryable": True}
+        # A bad query spec will fail the same way again; only a transient lookup is worth a second try.
+        return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                "retryable": not isinstance(exc, (ValueError, KeyError, TypeError))}
     _note_places(ctx, args or {}, result)
     if name not in {"public_search", "remember", "calculate", "shown_list"}:
         ctx["database_checked"] = True

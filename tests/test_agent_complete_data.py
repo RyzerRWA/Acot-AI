@@ -137,6 +137,48 @@ def test_a_bedroom_question_counts_homes_never_offices_or_shops():
     assert tools._homes_only(by_bedrooms)
 
 
+def test_a_rent_query_drops_status_and_still_runs(monkeypatch):
+    import app.retrieval.dld_query as engine
+    import app.database.postgres as pg
+
+    seen = {}
+
+    def compile_spec(spec, today):
+        seen["table"] = spec["table"]
+        seen["filters"] = list(spec.get("filters") or [])
+        seen["group_by"] = list(spec.get("group_by") or [])
+        return "select 1", ()
+
+    monkeypatch.setattr(engine, "compile_spec", compile_spec)
+    monkeypatch.setattr(engine, "describe", lambda spec, today: "scope")
+    monkeypatch.setattr(engine, "_with_other_table", lambda spec, today, rows, sql: (rows, None))
+    monkeypatch.setattr(pg, "fetch", lambda sql, params=(): [{"metric_1_median_annual_rent": 85000}])
+    monkeypatch.setattr(tools, "_summary_task", lambda *a, **k: None)
+    out = asyncio.run(tools._records_query({
+        "mode": "aggregate", "table": "rents", "places": [],
+        "filters": [{"field": "status", "op": "eq", "value": "ready"}],
+        "group_by": ["status"], "metrics": [{"fn": "median", "field": "annual_rent"}],
+    }, {}))
+    assert seen["filters"] == []
+    assert seen["group_by"] == []
+    assert out["ok"] is True
+    assert "no ready/off-plan status" in out["note"]
+
+
+def test_off_plan_rents_are_empty_not_a_failed_lookup():
+    out = asyncio.run(tools._records_query({
+        "mode": "aggregate", "table": "rents",
+        "filters": [{"field": "status", "op": "eq", "value": "off-plan"}],
+    }, {}))
+    assert out["ok"] is True and out["empty"] is True
+    assert "no registered rent" in out["note"]
+
+
+def test_a_bad_query_spec_is_not_retried():
+    bad = asyncio.run(tools.run_tool("records_query", {"table": "nope", "mode": "aggregate"}, {}))
+    assert bad["ok"] is False and bad.get("retryable") is False
+
+
 def test_a_named_property_type_or_no_bedrooms_is_left_as_asked():
     offices = {"filters": [{"field": "bedrooms", "op": "eq", "value": "0"},
                            {"field": "property_type", "op": "eq", "value": "Office"}]}
