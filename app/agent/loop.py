@@ -21,6 +21,7 @@ import os
 import re
 import time
 
+from app.agent import averages
 from app.agent.calculate import numbers_in
 from app.agent.tools import TOOLS, run_tool
 
@@ -60,12 +61,23 @@ Data rules:
 - Default period: the last 12 months. Use another period only when the user asks for one. "All time", "entire data", "full history", "ever" or "since records began" mean every recorded year: date_from 1998-01-01; label it "All recorded years".
 - Never calculate yourself: use the calculate tool for % changes, differences, comparisons, rankings and
   purchase scenarios. Use calculate for a yield only when the user gave both the price and the yearly rent.
+  Pass vacancy months, service charges and maintenance when the user stated them; quote the calculator's
+  vacancy loss, collected rent, expenses, net income, gross yield and net yield. Use max_price when the user
+  asks for the highest price that meets a target yield, and quote max_price_aed in AED. Use payment_plan to
+  add the stated milestone percentages.
   Area and project yields come from records_query mode "yield". Rankings only count items with at least 8 sales
   (and 8 rent contracts for rent or yield); mention items with less as limited data, never as cheapest or best.
+- A figure the user typed stays in the answer as the user's figure. A later retrieved median is a separate
+  figure: name its period and filters, and do not replace the user's number with it.
+- A bedroom breakdown and the overall total come from the same records. Show unknown bedrooms as their own
+  row. Overall count equals the sum of those rows. Overall average comes from all matching sales, not from
+  the bedroom averages. An overall median is never built from bedroom medians.
 - Compare like with like: same bedrooms, same property type, same period.
 - One method per kind of question, every time:
   * rental yield of areas or projects: records_query mode "yield" (one call covering all the places). Quote the
-    tool's gross_yield_pct. It is rent per sq ft / price per sq ft. Never divide typical rent by typical price;
+    tool's gross_yield_pct and the rent_per_sqft and price_per_sqft that produced it, keeping one decimal on those
+    two rates so the percentage can be checked. Never divide typical rent by typical price, and never call that
+    division the yield;
   * counts, medians, "most sales", trends: records_query with only the filters the user asked for or the current
     search carries (do not add a ready/off-plan filter the user did not ask for);
   * ready vs off-plan: sales records grouped by status. Rent contracts have no status; query rents with no
@@ -86,10 +98,13 @@ Data rules:
 - A lookup that did not finish: never estimate or fill in its figures. Answer the other parts.
 - Listing ("show me", "projects in"): show every match returned (with its sales count); the 8-sales minimum never
   hides a project from a list, it only decides which projects may be called cheapest / best / top.
-- "Average", "typical", "औसत", "متوسط" mean the median unless the user explicitly says mean; call it the median.
+- "Average", "typical", "औसत", "متوسط" asked on their own mean the median; call it the median.
+  Exception: when the user asks for the median AND the average, or says "mean" / "arithmetic average", the
+  average is the arithmetic mean. Call records_query in mode "aggregate" with both median and avg metrics and
+  show both figures, labelled "Median" and "Average", in every row and for the overall total.
 - A typical range is always p10 to p90 (market_summary's typical_low / typical_high, "the middle 80%"). Ask for p10 and
   p90 with every median. Min and max are only for "cheapest" / "most expensive" and are never called typical.
-  AED amounts without decimals.
+  AED amounts without decimals, except rent per sq ft and price per sq ft, which keep one decimal.
 - "Compared with last year", "year on year": the last 12 months against the 12 months before them (two periods in
   one records_query, or two calls), not calendar years, unless the user names years.
 - "Cheapest", "best yield", "most sales", "top", shortlists: call search_projects with sort_by (price_low,
@@ -99,10 +114,14 @@ Data rules:
   from limited_data, left_out or not_ranked lists, and never fill a gap from memory. Every project you recommend
   shows: developer, status, handover date, median price and sales count, and for ready projects median rent and
   gross yield (a table row per project).
-- Handover dates: use ONLY the handover field from our records with its basis in a few words, e.g. "Q3 2027
-  (latest DLD estimate)" or "completed 2023". It is the freshest date (latest DLD estimated completion, or the
-  actual completion). Never quote a planned, launch-time, brochure or public-source handover date when our
-  records give one; never a date from memory. Add % complete when the result has it.
+- Handover dates: use the handover field from our records with its basis in a few words, e.g. "Q3 2027
+  (latest DLD estimate)" or "completed 2023". When planned_handover and estimated_handover differ, state both
+  and say they are different records. Progress always carries progress_checked_on ("30% as of 22 June 2026").
+  Never quote a brochure or public-source handover date when our records give one; never a date from memory.
+- Rental contract counts are recorded rental activity. Say "demand" only after new contracts and renewals are
+  shown separately. A price change is a price change, not proof the area is undervalued.
+- New versus renewal rents: quote each group's count and median. The percentage gap is the new-contract median
+  compared with the renewal median, not market rent growth.
 - Developer, delivery or handover risk: get candidates, then ONE developer_track_record call with all their
   developers. Rank risk by: the developer's delivery_risk (low / medium / high, from its late and cancelled shares),
   the project's % complete and how near its handover is. Recommend low-risk developers first; a "high" developer is
@@ -150,7 +169,8 @@ Answer rules (a senior Dubai property advisor, in the user's language). These ap
   figures to the user's motive: is it a good fit, what to watch, the smartest next move. Recommendation-style,
   specific to this question, never generic advice.
 - Length: about 150-300 words plus any table; recommendations and comparisons may go to about 350. Go longer
-  only when the user asks for details or a full report. No methodology, no long caveats.
+  only when the user asks for details or a full report. No long caveats. A yield answer still names rent per
+  sq ft and price per sq ft with one decimal. Progress still names the check date.
 - Layout by question type:
   * Lists / "show me" / shortlists: one line (how many, price range), then a table: Project | Developer | Status |
     Handover | Median price | Gross yield (drop a column only when no row has it). Top 3-5 rows unless asked
@@ -323,7 +343,12 @@ _AED_AMOUNT = re.compile(rf"(?P<pre>\bAED\s*)(?P<num>\d[\d,]*\.\d+|\d{{4,}}){_UN
 
 def format_aed(answer: str) -> str:
     """AED amounts as whole numbers with thousands separators: 'AED 848888.5' -> 'AED 848,889'."""
+    source = answer or ""
+
     def fix(match):
+        tail = source[match.end():match.end() + 28].lower()
+        if "sq" in tail and "ft" in tail:
+            return match.group(0)  # rent and price per sq ft keep the tool's one decimal
         raw = match.group("num") or match.group("num2")
         try:
             from decimal import ROUND_HALF_UP, Decimal
@@ -331,8 +356,8 @@ def format_aed(answer: str) -> str:
             value = int(Decimal(raw.replace(",", "")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
         except ValueError:
             return match.group(0)
-        text = f"{value:,}"
-        return (match.group("pre") + text) if match.group("num") else (text + match.group("post"))
+        formatted = f"{value:,}"
+        return (match.group("pre") + formatted) if match.group("num") else (formatted + match.group("post"))
     return _AED_AMOUNT.sub(fix, answer or "")
 
 
@@ -351,6 +376,97 @@ def rule_problems(answer: str) -> list[str]:
     if (neg := _NEGATIVE.search(answer or "")):
         problems.append(f'negative wording "{neg.group(0)}": say positively what our records do show and offer it')
     return problems
+
+
+def evidence_problems(answer: str, ctx: dict) -> list[str]:
+    """Figures the model can recompute the wrong way even when every number came from a tool."""
+    problems = []
+    text = answer or ""
+    if re.search(r"\b(?:strong|high|robust)\s+demand\b", text, re.I) and not ctx.get("contract_types_split"):
+        problems.append('contract counts are recorded rental activity; say "recorded rental activity" unless new and renewal contracts were separated')
+    for row in ctx.get("yield_rows") or []:
+        price, rent, yielded = row.get("typical_price"), row.get("typical_annual_rent"), row.get("gross_yield_pct")
+        if not price or not rent or yielded is None:
+            continue
+        wrong = round(100 * float(rent) / float(price), 2)
+        if abs(wrong - float(yielded)) <= 0.15:
+            continue
+        if re.search(rf"\b{re.escape(f'{wrong:.2f}')}\s*%", text):
+            problems.append(
+                f"{wrong:.2f}% is typical rent divided by typical price. Quote gross_yield_pct {yielded}% "
+                f"from rent per sq ft {row.get('rent_per_sqft')} / price per sq ft {row.get('price_per_sqft')}.")
+        rent_psf, price_psf = row.get("rent_per_sqft"), row.get("price_per_sqft")
+        if rent_psf is None or price_psf is None or "sq ft" not in text.lower():
+            continue
+        if f"{float(rent_psf):.1f}" not in text or f"{float(price_psf):.1f}" not in text:
+            problems.append(
+                f"quote the yield rates with one decimal: rent per sq ft {float(rent_psf):.1f} / "
+                f"price per sq ft {float(price_psf):.1f}, which give {yielded}%.")
+    question = str(ctx.get("question") or "")
+    compact = text.replace(",", "")
+    for amount in user_numbers(question):
+        if amount >= 10_000 and str(int(amount)) not in compact and f"{amount / 1_000_000:g}" not in text.lower():
+            problems.append(f"keep the user's figure AED {amount:,.0f} in the answer and label any later retrieved figure separately")
+            break
+    asked_net = bool(re.search(r"\bnet\b.{0,20}\byield\b|\byield\b.{0,20}\bnet\b", question, re.I))
+    for calc in ctx.get("calculations") or []:
+        if asked_net and calc.get("net_yield_pct") is not None and f"{calc['net_yield_pct']}" not in text:
+            problems.append(f"quote the calculator net yield {calc['net_yield_pct']}% and its vacancy and cost steps")
+        if calc.get("max_price_aed") is not None and str(int(calc["max_price_aed"])) not in compact:
+            problems.append(f"the maximum price is AED {int(calc['max_price_aed']):,}, not a percentage")
+        if calc.get("operation") == "payment_plan" and calc.get("status") == "conflict" and str(int(calc.get("total_pct") or 0)) not in compact:
+            problems.append(f"the payment-plan milestones add up to {calc.get('total_pct')}%, not 100%")
+    pcts = [float(x) for x in re.findall(r"(\d+(?:\.\d+)?)\s*%", question)]
+    if len(pcts) >= 3 and abs(sum(pcts) - 100) > 0.5 and str(int(round(sum(pcts)))) not in compact:
+        problems.append(f"the stated payment-plan percentages add up to {sum(pcts):g}%, not 100%")
+    recon = ctx.get("bedroom_reconciliation") or {}
+    if recon and recon.get("counts_match") is False:
+        problems.append(f"bedroom counts and the overall count must come from the same sales and add up "
+                        f"(overall {recon.get('overall_count')})")
+    if recon.get("unknown_bedrooms_included") and not _UNKNOWN_BEDS.search(text):
+        numbers = {v for _, v, _ in _answer_numbers(text)}
+        counts = recon.get("row_counts")
+        # Only an answer that lays out the breakdown, or its total, owes the unknown row.
+        if counts is None or recon.get("overall_count") in numbers or sum(c in numbers for c in set(counts)) >= 2:
+            problems.append("show unknown-bedroom sales as their own row")
+    if (owed := averages.problem(text, ctx)):
+        problems.append(owed)
+    return problems
+
+
+_UNKNOWN_BEDS = re.compile(
+    r"unknown|unspecified|unrecorded|undisclosed|unclassified|unidentified|"
+    r"not\s+(?:recorded|specified|stated|listed|known|available|disclosed|given)|"
+    r"(?:no|without|missing)\s+(?:a\s+)?(?:recorded\s+)?bedrooms?|bedrooms?\s+(?:count\s+)?(?:is\s+|are\s+)?missing",
+    re.I)
+
+
+def pin_yield_basis(answer: str, ctx: dict) -> str:
+    """If the written rates were rounded, restore the tool's one-decimal rent and price per sq ft."""
+    from decimal import ROUND_HALF_UP, Decimal
+
+    rows = [row for row in (ctx.get("yield_rows") or [])
+            if row.get("rent_per_sqft") is not None and row.get("price_per_sqft") is not None]
+    missing = [row for row in rows
+               if f"{float(row['rent_per_sqft']):.1f}" not in (answer or "")
+               or f"{float(row['price_per_sqft']):.1f}" not in (answer or "")]
+    if not answer or not missing:
+        return answer
+    if len(missing) == 1:
+        row = missing[0]
+        for raw in (row["rent_per_sqft"], row["price_per_sqft"]):
+            shown = f"{float(raw):.1f}"
+            whole = str(int(Decimal(str(raw)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)))
+            if whole != shown:
+                answer = re.sub(rf"(?<![\d.]){re.escape(whole)}(?![\d.])", shown, answer)
+        if f"{float(row['rent_per_sqft']):.1f}" in answer and f"{float(row['price_per_sqft']):.1f}" in answer:
+            return answer
+    bits = []
+    for row in missing[:4]:
+        name = row.get("community") or row.get("project") or row.get("place") or "This yield"
+        bits.append(f"{name}: {float(row['rent_per_sqft']):.1f} rent per sq ft / "
+                    f"{float(row['price_per_sqft']):.1f} price per sq ft = {row.get('gross_yield_pct')}%.")
+    return answer.rstrip() + "\n\nYield basis: " + " ".join(bits)
 
 
 # --- the loop -------------------------------------------------------------------------------------------------
@@ -525,7 +641,7 @@ async def _closing_answer(llm, messages: list, ctx: dict) -> str:
         return WAIT_REPLY
     if (left := unsupported_numbers(answer, ctx)):
         answer = remove_unverified(answer, left)
-    return answer or WAIT_REPLY
+    return averages.fill(pin_yield_basis(answer, ctx), ctx) or WAIT_REPLY
 
 
 async def run_agent(question: str, memory, llm, *, today=None) -> dict | None:
@@ -536,7 +652,15 @@ async def run_agent(question: str, memory, llm, *, today=None) -> dict | None:
     started = time.monotonic()
     earlier = " ".join(str(t.get("user_question") or t.get("question") or "") for t in (getattr(memory, "turns", None) or [])[-8:])
     ctx = {"memory": memory, "question": question, "seen_numbers": set(), "earlier_user_text": earlier}
+    turns = [t for t in (getattr(memory, "turns", None) or []) if t.get("answer") and t.get("user_question")]
+    if turns:
+        ctx["last_question"] = str(turns[-1].get("user_question") or turns[-1].get("question") or "")
     system = SYSTEM.format(today=(today or market_today()).isoformat())
+    if (measures := averages.for_turn(ctx)):
+        wanted = ", ".join(f"{averages.FIELDS['sales'][m]} (rents: {averages.FIELDS['rents'][m]})" for m in measures)
+        system += (f"\n\nThis question asks for the arithmetic mean of {wanted}. Call records_query in mode "
+                   "'aggregate' with count, median and avg metrics, grouped as the user asked. Show the avg figure "
+                   "as 'Average' beside the median in every row, and for the overall total when one is asked for.")
     context = _context_block(memory)
     messages = [{"role": "system", "content": system + ("\n\n" + context if context else "")},
                 {"role": "user", "content": question}]
@@ -617,7 +741,7 @@ async def run_agent(question: str, memory, llm, *, today=None) -> dict | None:
                 raise _NoAnswer
             answer = format_aed(answer)
             # Code checks the answer once; one rewrite with the exact problems.
-            problems = rule_problems(answer)
+            problems = rule_problems(answer) + evidence_problems(answer, ctx)
             if (missing := unsupported_numbers(answer, ctx)):
                 problems.append("these numbers are not in any tool result: " + ", ".join(missing[:10]))
             if problems:
@@ -634,9 +758,10 @@ async def run_agent(question: str, memory, llm, *, today=None) -> dict | None:
                     # Never fall back for a few unverified figures: remove just those claims, keep the answer.
                     log.warning("agent removed unverified numbers=%s", left[:10])
                     answer = remove_unverified(answer, left)
-                if rule_problems(answer):
-                    log.warning("agent answer still breaks a rule after rewrite: %s", rule_problems(answer))
+                if (left_rules := rule_problems(answer) + evidence_problems(answer, ctx)):
+                    log.warning("agent answer still breaks a rule after rewrite: %s", left_rules)
                     answer = _SELF_CORRECTION_TAIL.split(answer)[0].strip() or answer
+            answer = averages.fill(pin_yield_basis(answer, ctx), ctx)
     except Exception:
         log.warning("agent ran out of time or failed; answering from what it found", exc_info=True)
         answer = await _closing_answer(llm, messages, ctx)

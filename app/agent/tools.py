@@ -17,6 +17,7 @@ import asyncio
 import logging
 import datetime as _dt
 import decimal
+import re
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
@@ -151,7 +152,7 @@ def _flag_outliers(rows: list[dict]) -> None:
             row["flag"] = f"price per sq ft {round(v)} vs list median {round(median)}: unusual deal"
 
 
-def _market_summary(engine, fetch, spec: dict, today) -> dict:
+def _market_summary(engine, fetch, spec: dict, today, averages=()) -> dict:
     """For a list of sales or rents: the whole period summarised by bedrooms, with the change against the 12 months
     before (computed here, so the answer gets structure, not only raw rows)."""
     import datetime as _dt
@@ -160,6 +161,12 @@ def _market_summary(engine, fetch, spec: dict, today) -> dict:
     value, per_sqft = ("annual_rent", "rent_per_sqft") if rents else ("price", "price_per_sqft")
     metrics = [{"fn": "count", "field": "none"}, {"fn": "median", "field": value}, {"fn": "p10", "field": value},
                {"fn": "p90", "field": value}, {"fn": "median", "field": per_sqft}]
+    extra = {}
+    for field in averages:
+        for fn, name in (("median", "median"), ("avg", "average")):
+            if {"fn": fn, "field": field} not in metrics:
+                metrics.append({"fn": fn, "field": field})
+                extra[f"{name}_{field}"] = f"metric_{len(metrics)}_{fn}_{field}"
     base = {k: v for k, v in spec.items() if k not in {"order_by", "limit", "group_by", "metrics", "mode", "direction"}}
 
     def run(group, date_from, date_to):
@@ -172,7 +179,8 @@ def _market_summary(engine, fetch, spec: dict, today) -> dict:
                         f"median_{value}": row["metric_2_median_" + value],
                         f"typical_low_{value}": row["metric_3_p10_" + value],
                         f"typical_high_{value}": row["metric_4_p90_" + value],
-                        f"median_{per_sqft}": row["metric_5_median_" + per_sqft]})
+                        f"median_{per_sqft}": row["metric_5_median_" + per_sqft],
+                        **{name: row.get(column) for name, column in extra.items()}})
         return out
 
     date_from, date_to = spec.get("date_from"), spec.get("date_to") or today.isoformat()
@@ -236,7 +244,11 @@ def _summary_task(engine, fetch, spec: dict, today, ctx: dict):
                       sort_keys=True, default=str)
     tasks = ctx.setdefault("summary_tasks", {})
     if key not in tasks:
-        tasks[key] = asyncio.ensure_future(asyncio.to_thread(_market_summary, engine, fetch, spec, today))
+        from app.agent import averages
+
+        means = tuple(averages.fields_for(spec.get("table"), averages.for_turn(ctx)))
+        tasks[key] = asyncio.ensure_future(asyncio.to_thread(
+            _market_summary, engine, fetch, spec, today, *((means,) if means else ())))
     return tasks[key]
 
 
@@ -255,6 +267,12 @@ async def _summary_result(task) -> dict | None:
 HOME_TYPES = "Apartment,Villa,Hotel Apartment,Stacked Townhouse"
 
 
+_COMMERCIAL = re.compile(r"\b(?:shops?|offices?|retail|commercial|warehouses?)\b", re.I)
+_NEW_AND_RENEWAL = re.compile(r"\b(?:new|renew(?:al|ed|als)?)\b", re.I)
+_BEDROOM_ASK = re.compile(
+    r"\b(?:studios?|bedrooms?|1[\s-]?beds?|2[\s-]?beds?|one[\s-]?bedrooms?|two[\s-]?bedrooms?)\b", re.I)
+
+
 def _homes_only(spec: dict) -> bool:
     """A query about bedrooms with no property type counts homes only. True when the filter was added."""
     filters = spec.setdefault("filters", [])
@@ -263,6 +281,129 @@ def _homes_only(spec: dict) -> bool:
         return False
     filters.append({"field": "property_type", "op": "in", "value": HOME_TYPES})
     return True
+
+
+def _fit_question_scope(spec: dict, question: str) -> str:
+    """Keep bedroom counts residential unless the user named a commercial type, and split new rent contracts from renewals."""
+    notes = []
+    text = question or ""
+    filters = spec.setdefault("filters", [])
+    groups = spec.setdefault("group_by", [])
+    bedroom_scope = any(isinstance(item, dict) and item.get("field") == "bedrooms" for item in filters) \
+        or "bedrooms" in groups or bool(_BEDROOM_ASK.search(text))
+    commercial = bool(_COMMERCIAL.search(text))
+    if bedroom_scope and not commercial:
+        typed = next((item for item in filters if isinstance(item, dict) and item.get("field") == "property_type"), None)
+        if typed is None:
+            filters.append({"field": "property_type", "op": "in", "value": HOME_TYPES})
+            notes.append("Bedrooms describe homes. Shops, offices and warehouses are left out.")
+        elif str(typed.get("value") or "").lower() in {"shop", "office", "warehouse"} and re.search(r"\bstudios?\b", text, re.I):
+            typed["op"], typed["value"] = "in", HOME_TYPES
+            notes.append("A studio is a home. Shops and offices are not studios.")
+    if commercial and bedroom_scope and "property_type" not in groups:
+        groups.append("property_type")
+        notes.append("Report shops and offices as commercial. Do not call a 0-bedroom shop a studio.")
+    mentions = {m.group(0).lower() for m in _NEW_AND_RENEWAL.finditer(text)}
+    if spec.get("table") == "rents" and spec.get("mode") != "yield" and {"new"} & mentions and any(m.startswith("renew") for m in mentions):
+        if "contract_type" not in groups:
+            groups.append("contract_type")
+        notes.append("New contracts and renewals are separate groups. The gap between their medians is not rent growth. "
+                     "A combined median must be calculated from all contracts, not from the two group medians.")
+    return " ".join(notes)
+
+
+_HOME_KEYS = {t.lower() for t in HOME_TYPES.split(",")} | {"flat", "townhouse", "penthouse", "duplex"}
+
+
+def _non_home(kind) -> bool:
+    return bool(kind) and str(kind).strip().lower() not in _HOME_KEYS
+
+
+def _only_non_homes(spec: dict) -> bool:
+    for item in spec.get("filters") or []:
+        if isinstance(item, dict) and item.get("field") == "property_type" and item.get("op") in {"eq", "in"}:
+            kinds = [v for v in str(item.get("value") or "").split(",") if v.strip()]
+            return bool(kinds) and all(_non_home(v) for v in kinds)
+    return False
+
+
+def _reconcile_bedrooms(spec: dict, rows: list[dict], overall_rows: list[dict], shown: list[dict]) -> dict:
+    """Whether the bedroom rows add up to the overall count. counts_match is None when that cannot be judged."""
+    grouped, overall = _count_from_rows(rows), _count_from_rows(overall_rows)
+    if not rows and overall is not None:
+        grouped = 0
+    limit = max(1, min(int(spec.get("limit") or 10), ROW_CAP))
+    cut = len(rows) > len(shown) or (len(rows) >= limit and grouped != overall)
+    match = None if grouped is None or overall is None or cut else grouped == overall
+    note = ("Overall figures come from the same filtered sales as the bedroom rows. "
+            "An overall median is not the average of bedroom medians.")
+    unknown = any(row.get("bedrooms") == "unknown" for row in shown)
+    if unknown:
+        note += " Show unknown bedrooms as their own row."
+    if cut:
+        note += " Only some groups are shown here, so their counts add up to less than the overall count."
+    return {"grouped_count": grouped, "overall_count": overall, "unknown_bedrooms_included": unknown,
+            "counts_match": match, "note": note}
+
+
+async def _mean_figures(engine, fetch, spec: dict, today, fields: list[str], by_bedrooms: bool) -> dict:
+    """Median and mean for a lookup whose own mode carries neither."""
+    base = {k: v for k, v in spec.items() if k not in {"order_by", "limit", "group_by", "metrics", "mode"}}
+    metrics = [{"fn": "count", "field": "none"}] + [{"fn": fn, "field": f} for f in fields for fn in ("median", "avg")]
+    out = {}
+    for name, groups in (("overall", []), *((("by_bedrooms", ["bedrooms"]),) if by_bedrooms else ())):
+        sql, params = await asyncio.to_thread(engine.compile_spec, {
+            **base, "mode": "aggregate", "group_by": groups, "metrics": metrics, "limit": ROW_CAP}, today)
+        out[name] = [_plain(r) for r in await asyncio.to_thread(fetch, sql, params)]
+    return out
+
+
+def _record_means(ctx: dict, spec: dict, scope: str, fields: list[str], rows=(), overall=()) -> None:
+    from app.agent import averages
+
+    if not fields:
+        return
+    ctx["mean_queries"] = ctx.get("mean_queries", 0) + 1
+    place = ", ".join(str(p) for p in spec.get("places") or []) or "All Dubai"
+    # Figures beside a yield lookup count only when no other lookup gave an average.
+    key = "mean_rows_spare" if spec.get("mode") == "yield" else "mean_rows"
+    averages.record(ctx, ctx["mean_queries"], rows, fields, scope=scope, place=place, key=key)
+    averages.record(ctx, ctx["mean_queries"], overall, fields, scope=scope, place=place, overall=True, key=key)
+
+
+_MEAN_NOTE = ("The user asked for the arithmetic mean. Show every avg / average figure as 'Average', separate "
+              "from the median, for each row you report.")
+
+
+def _count_from_rows(rows: list[dict]) -> int | None:
+    total, found = 0, False
+    for row in rows or []:
+        for key, value in row.items():
+            if re.fullmatch(r"metric_\d+_count_\w+", str(key)) and value is not None:
+                total += int(value)
+                found = True
+                break
+    return total if found else None
+
+
+def _contract_gap(rows: list[dict]) -> dict | None:
+    """New-contract median against the renewal median, when each group appears once."""
+    def median_of(row):
+        for key, value in row.items():
+            if "median" in str(key) and "rent" in str(key) and value is not None:
+                return float(value)
+        return None
+
+    new = [row for row in rows if str(row.get("contract_type") or "").lower() == "new"]
+    renew = [row for row in rows if str(row.get("contract_type") or "").lower().startswith("renew")]
+    if len(new) != 1 or len(renew) != 1:
+        return None
+    new_median, renewal_median = median_of(new[0]), median_of(renew[0])
+    if not new_median or not renewal_median:
+        return None
+    return {"new_median": new_median, "renewal_median": renewal_median,
+            "new_vs_renewal_pct": round((new_median - renewal_median) / renewal_median * 100, 2),
+            "meaning": "This gap is the new-contract median compared with the renewal median. It is not rent growth."}
 
 
 _ASK_ABOUT_NAME = ("This name is not in our records. The closest stored name may be a different place: ask the user "
@@ -303,7 +444,11 @@ async def _records_query(args: dict, ctx: dict) -> dict:
         return {"ok": True, "empty": True, "did_you_mean": unsure, "note": _ASK_ABOUT_NAME}
     if spec.get("places"):
         spec["places"] = places
-    homes_only = _homes_only(spec)
+    question = str(ctx.get("question") or "")
+    homes_only = False if _COMMERCIAL.search(question) else _homes_only(spec)
+    scope_note = _fit_question_scope(spec, question)
+    if "contract_type" in (spec.get("group_by") or []):
+        ctx["contract_types_split"] = True
     dropped = _fit_recorded_fields(spec)
     if dropped == "offplan_rents":
         return {"ok": True, "empty": True, "rows": [], "row_count": 0,
@@ -314,13 +459,36 @@ async def _records_query(args: dict, ctx: dict) -> dict:
                              else today.replace(year=today.year - 1, day=28)).isoformat()
         spec["date_to"] = spec.get("date_to") or today.isoformat()
     mode, total = spec.get("mode"), None
+    from app.agent import averages
+
+    means = averages.fields_for(spec.get("table"), averages.for_turn(ctx))
+    by_bedrooms = mode == "aggregate" and "bedrooms" in (spec.get("group_by") or [])
+    if mode == "aggregate" and means:
+        spec["metrics"] = averages.with_metrics(spec.get("metrics"), means, median=True)
+    if by_bedrooms and spec.get("table") in engine.TABLES:
+        metrics = [m for m in spec.get("metrics") or [] if isinstance(m, dict)]
+        if metrics and not any(m.get("fn") == "count" for m in metrics):
+            spec["metrics"] = [*metrics, {"fn": "count", "field": "none"}]
+        if spec["group_by"] == ["bedrooms"]:
+            spec["limit"] = ROW_CAP  # a breakdown that must add up shows every bedroom group
     summary = _summary_task(engine, fetch, spec, today, ctx)
     if mode == "report":
+        asked = means or [m["field"] for m in spec.get("metrics") or [] if isinstance(m, dict)
+                          and m.get("fn") == "avg" and m.get("field") in averages.FIELDS.get(spec.get("table"), {}).values()]
         # A report runs six queries at once; one report at a time keeps the connection pool (10) free.
         async with _report_slot():
-            sections = await asyncio.to_thread(engine._report_sections, spec, today)
+            sections = await asyncio.to_thread(engine._report_sections, spec, today, *((tuple(asked),) if asked else ()))
         rows = {name: [_plain(r) for r in part[:ROW_CAP]] for name, part in sections.items()}
-        result = {"ok": True, "scope": engine.describe(spec, today), "spec": spec, "sections": rows}
+        result = {"ok": True, "scope": engine.describe(spec, today)}
+        if means:
+            # Ahead of the sections, so a long report never cuts these figures off.
+            result["averages"] = {"note": _MEAN_NOTE, "overall": rows.get("totals") or [],
+                                  "by_bedrooms": rows.get("by_bedrooms") or []}
+            split = rows.get("by_status") or rows.get("by_contract_type") or []
+            _record_means(ctx, spec, result["scope"], means,
+                          [*(rows.get("by_bedrooms") or []), *split, *(rows.get("by_property_type") or [])],
+                          rows.get("totals") or [])
+        result.update({"spec": spec, "sections": rows})
         if (found := await _summary_result(summary)):
             result["market_summary"] = found
             result["note"] = ("Where a section says 'not published', use market_summary's median and say it is based "
@@ -359,6 +527,16 @@ async def _records_query(args: dict, ctx: dict) -> dict:
                 pass
         raise
     plain_rows = [_plain(r) for r in (rows or [])[:ROW_CAP]]
+    if "bedrooms" in (spec.get("group_by") or []) and mode != "rows":
+        non_homes = _only_non_homes(spec)
+        for row in plain_rows:
+            if row.get("bedrooms") in (None, "", -1):
+                if non_homes or _non_home(row.get("property_type")):
+                    row["bedrooms"] = "not applicable"
+                    row["bedroom_label"] = "bedrooms do not apply to this property type"
+                else:
+                    row["bedrooms"] = "unknown"
+                    row["bedroom_label"] = "unknown bedrooms"
     if matched:
         ctx.setdefault("name_matches", []).extend(matched)
     _flag_outliers(plain_rows)
@@ -371,17 +549,83 @@ async def _records_query(args: dict, ctx: dict) -> dict:
         result["name_matched"] = matched
     if homes_only:
         result["homes_only"] = "Homes only (apartments, villas, hotel apartments, townhouses); offices and shops left out."
+    if scope_note:
+        result["note"] = ((result.get("note") + " ") if result.get("note") else "") + scope_note
     if dropped:
         result["note"] = ((result.get("note") + " ") if result.get("note") else "") + dropped
     if mode == "yield":
+        for row in plain_rows:
+            if row.get("rent_per_sqft") is not None and row.get("price_per_sqft") is not None:
+                row["yield_basis"] = (f"{row['rent_per_sqft']} rent per sq ft / "
+                                      f"{row['price_per_sqft']} price per sq ft")
+        ctx.setdefault("yield_rows", []).extend(plain_rows)
         result["note"] = ((result.get("note") + " ") if result.get("note") else "") + (
             "gross_yield_pct is median rent per sq ft divided by median price per sq ft, ready homes only, "
-            "part-share sales left out. Quote that percentage. Do not divide typical_annual_rent by typical_price.")
+            "part-share sales left out. Quote gross_yield_pct together with rent_per_sqft and price_per_sqft. "
+            "Do not divide typical_annual_rent by typical_price.")
+    if ctx.get("contract_types_split") and mode == "aggregate":
+        overall_spec = {**spec, "group_by": [g for g in (spec.get("group_by") or []) if g != "contract_type"]}
+        try:
+            overall_sql, overall_params = await asyncio.to_thread(engine.compile_spec, overall_spec, today)
+            overall_rows = await asyncio.to_thread(fetch, overall_sql, overall_params)
+            result["all_contracts"] = [_plain(r) for r in (overall_rows or [])[:ROW_CAP]]
+            result["note"] = ((result.get("note") + " ") if result.get("note") else "") + (
+                "all_contracts is the combined figure from every contract. Do not average the New and Renew medians.")
+        except Exception:
+            log.warning("combined rent contracts lookup failed", exc_info=True)
+        if (gap := _contract_gap(plain_rows)):
+            result["new_vs_renewal"] = gap
+    if by_bedrooms:
+        overall_spec = {**spec, "group_by": [g for g in (spec.get("group_by") or []) if g != "bedrooms"]}
+        try:
+            overall_sql, overall_params = await asyncio.to_thread(engine.compile_spec, overall_spec, today)
+            overall_rows = [_plain(r) for r in (await asyncio.to_thread(fetch, overall_sql, overall_params)) or []]
+            result["overall"] = overall_rows[:ROW_CAP]
+            recon = _reconcile_bedrooms(spec, [_plain(r) for r in rows or []], overall_rows, plain_rows)
+            result["bedroom_reconciliation"] = recon
+            result["note"] = ((result.get("note") + " ") if result.get("note") else "") + recon["note"]
+            # The check follows the widest breakdown of the turn; an empty or one-group lookup never replaces it.
+            if len(plain_rows) > 1 and len(plain_rows) >= ctx.get("bedroom_groups", 0):
+                ctx["bedroom_groups"] = len(plain_rows)
+                ctx["bedroom_reconciliation"] = {
+                    **recon, "row_counts": [c for r in plain_rows if (c := _count_from_rows([r])) is not None]}
+        except Exception:
+            log.warning("bedroom overall lookup failed", exc_info=True)
     if rows and (found := await _summary_result(summary)):
         result["market_summary"] = found
+    if means and rows:
+        await _attach_means(engine, fetch, spec, today, ctx, result, means)
     if not rows:
         result["empty"] = True
     return result
+
+
+async def _attach_means(engine, fetch, spec, today, ctx, result, means) -> None:
+    """Make sure this result carries the requested means and remember them for the answer check."""
+    mode, scope = spec.get("mode"), result["scope"]
+    try:
+        if mode == "aggregate":
+            if spec.get("group_by"):
+                _record_means(ctx, spec, scope, means, result["rows"], result.get("overall") or [])
+            else:
+                _record_means(ctx, spec, scope, means, (), result["rows"])
+        else:
+            figures = result.get("market_summary")
+            if not figures:
+                part = spec
+                if mode == "yield":  # a yield question's price filter is a budget; keep only type and bedrooms
+                    part = {**spec, "filters": [f for f in spec.get("filters") or []
+                                                if f.get("field") in {"bedrooms", "property_type"}]}
+                    scope = engine.describe(part, today)
+                figures = await _mean_figures(engine, fetch, part, today, means,
+                                              bool(_BEDROOM_ASK.search(str(ctx.get("question") or ""))))
+                figures = {"scope": scope, **figures}
+                result["averages"] = figures
+            _record_means(ctx, spec, scope, means, figures.get("by_bedrooms") or [], figures.get("overall") or [])
+    except Exception:
+        log.warning("average lookup failed", exc_info=True)
+        return
+    result["note"] = ((result.get("note") + " ") if result.get("note") else "") + _MEAN_NOTE
 
 
 def _add_cards(ctx: dict, rows: list[dict]) -> None:
@@ -667,8 +911,19 @@ async def _project_details(args: dict, ctx: dict) -> dict:
         item["handover"], item["handover_basis"] = fresh_handover(
             raw.get("status_group"), raw.get("completion_date"), raw.get("estimated_completion"), raw.get("end_date"))
         item["progress_checked_on"] = str(raw.get("last_inspection_date") or "")[:10] or None
+        item["planned_handover"] = str(raw.get("end_date") or "")[:10] or None
+        item["estimated_handover"] = str(raw.get("estimated_completion") or "")[:10] or None
+        completed = "complet" in str(raw.get("status_group") or "").lower()
+        item["completed_on"] = (str(raw.get("completion_date") or "")[:10] or None) if completed else None
         for old in ("completion_date", "estimated_completion", "end_date", "last_inspection_date"):
-            item.pop(old, None)  # only the freshest date reaches the answer
+            item.pop(old, None)
+        if item.get("percent_completed") is not None:
+            checked = item["progress_checked_on"] or "an unrecorded date"
+            item["progress_note"] = (f"Progress is the latest available record, {item['percent_completed']}% as of "
+                                     f"{checked}. It is not a live site reading.")
+        if item["planned_handover"] and item["estimated_handover"] and item["planned_handover"] != item["estimated_handover"]:
+            item["handover_note"] = ("These are different records: planned_handover is the earlier plan and "
+                                     "estimated_handover is the later estimate. State both with their dates.")
         details.append(item)
     from app.retrieval.propai_catalog import agent_projects
 
@@ -886,14 +1141,18 @@ TOOLS: dict[str, Tool] = {tool.name: tool for tool in (
          "on sales only: never filter or group rents by status. For any rental "
          "yield of an area or project use mode 'yield' (median rent per sq ft / median price per sq ft, ready homes, "
          "same type, part-share sales left out) with the places and bedrooms in one call; never build a yield by "
-         "dividing median rent by median sale price, and never from separate rent and sale queries.",
+         "dividing median rent by median sale price, and never from separate rent and sale queries. "
+         "Bedroom counts are homes unless the user named shops or offices. New versus renewal rents: group by "
+         "contract_type. Contract counts are recorded activity, not demand. "
+         "For a median and an average together, or a 'mean', use mode 'aggregate' with both median and avg metrics.",
          _records_parameters(), _records_query),
     Tool("search_projects",
          "Find projects by place, bedrooms, budget, type, ready/off-plan, developer or handover year, with each "
          "project's median recorded sale, sales count, rent, yield, bedrooms, status and handover.",
          _SEARCH_PARAMETERS, _search_projects),
     Tool("project_details",
-         "One project's facts: developer, community, status, completion, description and payment plans.",
+         "One project's facts: developer, community, status, completion, percent complete with the progress check "
+         "date, planned and estimated handover when they differ, description and payment plans.",
          {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"],
           "additionalProperties": False}, _project_details),
     Tool("shown_list",
@@ -965,7 +1224,10 @@ def _register_calculate():
         "calculate",
         "Compute derived numbers: % change, differences, comparison with an average, rankings "
         "(only items with at least 8 sales, and 8 rent contracts for rent or yield) and purchase scenarios (cash "
-        "needed, mortgage, cash flow, what-ifs). Use yield only when the price and yearly rent were both given. "
+        "needed, mortgage, cash flow, what-ifs). Use yield only when the price and yearly rent were both given; "
+        "pass vacancy_months, service_charge_aed and maintenance_aed when the user stated them. "
+        "Use max_price for the highest price that still meets a target yield. "
+        "Use payment_plan to add milestone percentages. "
         "Area and project yields come from records_query mode yield. Inputs must come from tool results, the question "
         "or stated assumptions. Never calculate yourself.",
         PARAMETERS, calculate)
@@ -1017,6 +1279,10 @@ async def run_tool(name: str, args: dict, ctx: dict) -> dict:
         return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:200]}",
                 "retryable": not isinstance(exc, (ValueError, KeyError, TypeError))}
     _note_places(ctx, args or {}, result)
+    if name in {"project_details", "search_projects", "area_ranking"} and result.get("ok") is not False \
+            and not result.get("empty") and ctx.get("mean_measures"):
+        result["average_note"] = ("These figures are medians only. For the average (arithmetic mean) the user asked "
+                                  "for, call records_query in mode 'aggregate' with avg and median metrics.")
     if name not in {"public_search", "remember", "calculate", "shown_list"}:
         ctx["database_checked"] = True
         if result.get("empty"):
@@ -1025,4 +1291,6 @@ async def run_tool(name: str, args: dict, ctx: dict) -> dict:
         from app.agent.calculate import numbers_in
 
         numbers_in(result, ctx.setdefault("seen_numbers", set()))  # what the calculator and the answer may use
+        if name == "calculate":
+            ctx.setdefault("calculations", []).append(result)
     return result
