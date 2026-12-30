@@ -772,15 +772,6 @@ def household_size(question: str | None) -> int | None:
     return int(raw)
 
 
-def _prior_budget_aed(conversation_memory, current: str | None = None) -> int | None:
-    """Budget from this turn, else from the last real search question."""
-    budget = parse_budget_aed(current)
-    if budget:
-        return budget
-    prior = prior_anchor_question(conversation_memory, current)
-    return parse_budget_aed(prior) if prior else None
-
-
 def continue_recommend(question: str | None, conversation_memory=None) -> dict[str, Any] | None:
     """Budget / villa / area / cheaper / premium / casual challenge stay on the thread."""
     if conversation_memory is None:

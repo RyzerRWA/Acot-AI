@@ -1,0 +1,373 @@
+﻿async def _compare_search_results(question, decision, search_result, *, recommendation_evidence=False):
+    """Compare only verified rows produced by this turn's declared search."""
+    from math import isfinite
+
+    from app.answers.plan_scope import (CARD_SALES_METRICS, normalize_card_sales_metric,
+                                        explicit_date_range, requested_scope_is_unchanged, select_displayed_candidates)
+
+    def limitation(message):
+        turn = _fast_answer(question, message)
+        turn["action_status"] = "unverified"
+        return turn
+
+    if search_result is None:
+        return limitation("I couldnÆt compare the projects because the linked search returned no verified matches.")
+    projects, scope = search_result
+    positions = decision.get("result_positions") or ()
+    if positions:
+        if any(type(position) is not int or not 1 <= position <= len(projects) for position in positions) or len(set(positions)) != len(positions):
+            return limitation("The requested positions donÆt identify projects on this search page.")
+        projects = [projects[position - 1] for position in positions]
+    names = [item["name"] for item in decision.get("entities") or ()
+             if item.get("kind") == "project" and item.get("role") in {"target", "reference", "replace"} and item.get("name")]
+    excluded = [item["name"] for item in decision.get("entities") or ()
+                if item.get("kind") == "project" and item.get("role") == "exclude" and item.get("name")]
+    if names or excluded:
+        projects = select_displayed_candidates(projects, names, excluded)
+    if not positions and type(decision.get("record_limit")) is int and decision["record_limit"] > 0:
+        projects = projects[:decision["record_limit"]]
+    if len(projects) < 2:
+        return limitation("I couldnÆt compare two verified project matches from the linked search with that selection.")
+    if decision.get("result_page") not in (None, 1) or not requested_scope_is_unchanged(decision, scope):
+        return limitation("The linked results donÆt verify the comparisonÆs requested page or filters.")
+    scope_fields = {"place": "place", "beds": "beds", "home_type": "search_property_type",
+                    "budget_aed": "budget_aed", "ready": "ready_only"}
+    scope_mismatches = {
+        field: {"requested": decision.get(field), "saved": scope.get(saved_field)}
+        for field, saved_field in scope_fields.items()
+        if decision.get("field") is not None and decision[field] != scope.get(saved_field)
+    }
+    logging.getLogger("acot.validation").info(
+        "SCOPE_DEBUG mismatches=%s", json.dumps(scope_mismatches, default=str)
+    )
+    if any(decision.get(field) is not None and decision[field] != scope.get(saved_field)
+           for field, saved_field in scope_fields.items()):
+        return limitation("The linked results donÆt verify the comparisonÆs requested property scope.")
+    from app.retrieval.propai_catalog import RECENT_SALE_MONTHS
+
+    if (any(decision.get(field) is not None for field in ("year", "month"))
+            or decision.get("months") not in (None, RECENT_SALE_MONTHS)):
+        return limitation("The linked search doesnÆt include comparison evidence for the requested dates.")
+    metric = normalize_card_sales_metric(decision.get("requested_metric"), decision.get("requested_metrics") or ())
+    attribute = decision.get("attribute")
+    logging.getLogger("acot.validation").info(
+        "LINKED_COMPARISON_DEBUG %s",
+        json.dumps({
+            "requested_metric": decision.get("requested_metric"),
+            "requested_metrics": decision.get("requested_metrics"),
+            "evidence_sources": decision.get("evidence_sources"),
+            "attribute": attribute,
+            "scope": scope,
+            "projects": [
+                {field: row.get(field) for field in (
+                    "name", "price", "price_kind", "median_rent_aed", "gross_yield_pct", "rent_contracts", "project_status",
+                )}
+                for row in projects
+            ],
+        }, default=str),
+    )
+    size_metrics = {"space", "size", "floor_area", "median_size"}
+    value_metric = "median_sale_price_per_sqft"
+    requested_metrics = set(decision.get("requested_metrics") or ())
+    if decision.get("requested_metric"):
+        requested_metrics.add(decision["requested_metric"])
+    financial_metrics = {"recorded_sale_price", "median_annual_rent", "gross_yield"}
+    metric_aliases = {
+        "median_sale_price": "recorded_sale_price",
+        "sale_price": "recorded_sale_price",
+        "registered_rent": "median_annual_rent",
+        "median_rent": "median_annual_rent",
+        "annual_median_rent": "median_annual_rent",
+        "gross_rental_yield": "gross_yield",
+    }
+    normalized_metrics = {metric_aliases.get(value, value) for value in requested_metrics}
+    generic_metrics = {"investment_performance", "sale_statistics"}
+    explicit_gross_yield = bool(re.search(r"\bgross\s+(?:rental\s+)?yields?\b", question, re.IGNORECASE))
+    # Resolve a generic planner label only when the buyer explicitly requests gross yield.
+    if (
+        decision.get("requested_metric") in generic_metrics
+        and explicit_gross_yield
+        and normalized_metrics == {"recorded_sale_price", "median_annual_rent", decision["requested_metric"]}
+    ):
+        normalized_metrics.discard(decision["requested_metric"])
+        normalized_metrics.add("gross_yield")
+    logger = logging.getLogger("acot.validation")
+    if logger.isEnabledFor(logging.INFO):
+        try:
+            date_range_valid = not explicit_date_range(question)
+        except ValueError:
+            # Diagnostics also run for requests that would short-circuit before parsing dates.
+            date_range_valid = False
+        checks = {
+            "recommendation_evidence": bool(recommendation_evidence),
+            "metrics_match": normalized_metrics == financial_metrics,
+            "sources_match": set(decision.get("evidence_sources") or ()) <= {"catalog", "sales", "leases"},
+            "attribute_valid": attribute in (None, "price"),
+            "no_qualifiers": not decision.get("qualifiers"),
+            "no_extra_metric": not decision.get("metric"),
+            "no_sale_order": not decision.get("sale_order"),
+            "stat_valid": decision.get("stat") in (None, "median"),
+            "months_valid": decision.get("months") is None,
+            "date_range_valid": date_range_valid,
+            "bedroom_scope_available": scope.get("beds") is not None,
+        }
+        logger.info("FINANCIAL_CHECKS %s", json.dumps(checks))
+    if (
+        recommendation_evidence
+        and normalized_metrics == financial_metrics
+        and set(decision.get("evidence_sources") or ()) <= {"catalog", "sales", "leases"}
+        and attribute in (None, "price")
+        and not decision.get("qualifiers")
+        and not decision.get("metric")
+        and not decision.get("sale_order")
+        and decision.get("stat") in (None, "median")
+        and decision.get("months") is None
+        and not explicit_date_range(question)
+        and scope.get("beds") is not None
+    ):
+        def valid_number(value):
+            return type(value) in (int, float) and isfinite(value) and value > 0
+
+        comparable = all(
+            row.get("price_kind") == "recent_sale"
+            and row.get("bedroom_min") == scope["beds"]
+            and row.get("bedroom_max") == scope["beds"]
+            and (not scope.get("ready_only") or row.get("project_status") == "Secondary Ready")
+            and valid_number(row.get("price"))
+            and valid_number(row.get("median_rent_aed"))
+            and valid_number(row.get("gross_yield_pct"))
+            for row in projects
+        )
+        logger.info("FINANCIAL_COMPARABLE=%s", comparable)
+        if comparable:
+            lines = [
+                "| Project | Median recorded sale | Median annual registered rent | Gross yield |",
+                "| --- | ---: | ---: | ---: |",
+            ]
+            for row in projects:
+                name = row["name"].replace("|", "\\|")
+                lines.append(
+                    f"| {name} | AED {row['price']:,.0f} | AED {row['median_rent_aed']:,.0f} "
+                    f"| {row['gross_yield_pct']:g}% |"
+                )
+            lines.append(
+                "\nThese historical figures can differ from current asking prices and rents. "
+                "Gross yield excludes costs and vacancy, and actual returns can vary."
+            )
+            turn = _fast_answer(question, "\n".join(lines), projects=projects, question_type="comparison")
+            turn["action_status"] = "verified"
+            turn["comparison_has_internal_evidence"] = True
+            turn["structured_summary"]["comparison"] = True
+            turn["structured_summary"]["show_project_cards"] = True
+            turn["structured_summary"]["project_total"] = len(projects)
+            return turn
+    if ((attribute in size_metrics or requested_metrics & (size_metrics | {value_metric}))
+            and set(decision.get("evidence_sources") or ()) <= {"catalog", "sales"}):
+        if (requested_metrics - size_metrics - {value_metric}
+                or (value_metric in requested_metrics and requested_metrics & size_metrics) or decision.get("qualifiers")
+                or decision.get("stat") not in (None, "median") or decision.get("sale_order")):
+            return limitation("The linked sales donÆt verify all the measures or filters requested for this comparison.")
+        return await _compare_linked_floor_area(question, projects, scope, value=value_metric in requested_metrics)
+    if attribute == "price" and not metric:
+        metric = "median_sale_price"
+    if ((decision.get("requested_metrics") and metric is None) or (metric and metric not in CARD_SALES_METRICS)
+            or attribute not in (None, "price") or decision.get("metric") or decision.get("qualifiers")
+            or decision.get("stat") not in (None, "median") or decision.get("sale_order")
+            or set(decision.get("evidence_sources") or ()) - {"catalog", "sales"}):
+        return limitation("The linked search doesnÆt include comparable evidence for the requested measure.")
+    if metric is None and (decision.get("goal") or decision.get("purpose")):
+        return limitation("The linked search doesnÆt establish which option is best for the requested goal.")
+    turn = _compare_shown_turn(question, None, understood=True, record_limit=len(projects),
+                               project_rows=projects, sales_metric=metric, attach_sales=False)
+    if turn is None:
+        return limitation("I couldnÆt verify enough evidence to compare the linked projects.")
+    if metric:
+        recommendation = turn["structured_summary"].get("recommendation")
+        turn["action_status"] = "verified" if recommendation else "unverified"
+    return turn
+
+async def _execute_compound_plan(question, components, actions, *, original_question):
+    """Compose actions using verified results from declared same-turn dependencies."""
+    from app.answers.chat_language import uses_hindi, validated_english_question
+    from app.answers.turn_resolve import _ACTION_ROUTES
+    from app.answers.compound_inputs import supplied_scenario, covers_action, reuse_record_gap, record_gap_clause
+
+    result = _fast_answer(original_question, "")
+    scenario = supplied_scenario(original_question)
+    # Only coalesce when every planned action is satisfied by this scenario.
+    if (scenario and actions and all(covers_action(scenario[0], item.get("quote") or "")
+                                     and item.get("information_source") != "conversation" for item in actions)):
+        outcomes = [{"action": item["requested_action"], "request": item["quote"], "status": "verified"}
+                    for item in actions]
+        result.update(fast_answer=scenario[1], verified_calculation=True, advice_kind="compound_request",
+                      requested_action_coverage=outcomes, verified_scenario_family=scenario[0],
+                      conversation_memory=components["conversation_memory"])
+        record_evidence("requested_action_coverage", outcomes)
+        return result
+    sections = []
+    outcomes = []
+    execution_failures = []
+    # For a record+age-only request, establish the receipt first even if the
+    # planner returned the gap before the record. Never reorder unrelated tasks.
+    record_actions = [item for item in actions if item.get("requested_action") == "data_freshness"
+                      and item.get("requested_metric") == "latest_sale_record"]
+    if len(record_actions) == 1 and all(item is record_actions[0] or record_gap_clause(item.get("quote")) for item in actions):
+        actions = record_actions + [item for item in actions if item is not record_actions[0]]
+    prior_record = None
+    rendered_gaps = set()
+    search_outputs = {}
+    verified_recommendation_sources = set()
+    dependency_sources = {item["depends_on"] for item in actions if item.get("depends_on") is not None}
+    # Use the same session so a later action can refer to the scope just established.
+    for index, action in enumerate(actions, 1):
+        item = dict(action)
+        project = item.pop("_verified_project", None)
+        action_index = item.pop("_action_index", index)
+        dependency = item.pop("depends_on", None)
+        label = item.pop("quote")
+        action_question = label
+        if uses_hindi(label):
+            action_question = validated_english_question(label, item.get("canonical_question")) or label
+        item["route"] = _ACTION_ROUTES.get(item["requested_action"], item["route"])
+        reused = None
+        try:
+            reused = reuse_record_gap(item, label, prior_record)
+            if project:
+                from app.retrieval.evidence_capture import capture_evidence
+
+                with capture_evidence() as receipts:
+                    prepared = await _execute_verified_project_information(action_question, item, project)
+                sources = {
+                    "project_detail": {"project_information_overview"},
+                    "sales_list": {"propai_sales", "recorded_sales_page_scope"},
+                    "registered_rents": {"scoped_project_market_comparison", "propai_rents"},
+                }[item["requested_action"]]
+                for receipt in receipts:
+                    if receipt["source"] in sources or receipt["source"] == "property_lookup_error":
+                        record_evidence(receipt["source"], {"project": project["name"], "project_key": project["key"],
+                                                           **receipt["data"]})
+            elif reused:
+                prepared = _fast_answer(action_question, reused)
+                prepared["structured_summary"]["data_freshness"] = dict(prior_record)
+                prepared["action_status"] = "verified"
+            elif dependency is not None:
+                linked = search_outputs.get(dependency)
+                if item["requested_action"] == "recommend":
+                    prepared = await _recommend_linked_projects(action_question, item, linked)
+                else:
+                    prepared = await _compare_search_results(
+                        action_question, item, linked,
+                        recommendation_evidence=dependency in verified_recommendation_sources,
+                    )
+            elif action_index in dependency_sources:
+                from app.answers.plan_scope import explicit_date_range
+                from app.answers.sales_window import sales_window
+                from app.retrieval.propai_catalog import RECENT_SALE_MONTHS
+
+                date_edits = [edit for edit in item.get("constraints") or () if edit.get("operation") != "keep"
+                              and edit["field"] in {"year", "month", "months", "from_date", "to_date"}]
+                asked_window = sales_window(label, default_recent=False)
+                if (any(item.get(field) is not None for field in ("year", "month"))
+                        or item.get("months") not in (None, RECENT_SALE_MONTHS)
+                        or explicit_date_range(label) or (asked_window and asked_window != {"months": RECENT_SALE_MONTHS})
+                        or any(edit["field"] != "months" or edit.get("operation") != "set"
+                               or str(edit.get("value")) != str(RECENT_SALE_MONTHS) for edit in date_edits)):
+                    prepared = _fast_answer(action_question, "I couldnÆt verify project matches for the requested search dates.")
+                    prepared["action_status"] = "unverified"
+                else:
+                    prepared = await _execute_plan_action(action_question, components, item, input_question=label)
+                    if prepared is None:
+                        prepared = _fast_answer(action_question, "I couldnÆt verify project matches with all the requested search filters.")
+                        prepared["action_status"] = "unverified"
+                    summary = prepared.get("structured_summary") or {}
+                    matches = summary.get("projects") or []
+                    if matches:
+                        result["question_type"] = prepared["question_type"]
+                        result["retrieval_result"] = dict(prepared["retrieval_result"])
+                    if matches and not summary.get("budget_miss"):
+                        identities = [row.get("key") or row.get("id") or row.get("location_key") for row in matches]
+                        if all(identities) and len(set(identities)) == len(matches):
+                            saved = {**components["conversation_memory"].get_dialogue_state(),
+                                     "sales_window": {"months": RECENT_SALE_MONTHS}}
+                            search_outputs[action_index] = ([dict(row) for row in matches], saved)
+                            if prepared.get("recommendation_evidence"):
+                                verified_recommendation_sources.add(action_index)
+            else:
+                # Market executors also extract filters from input_question. Give each
+                # one only its own clause so a second bedroom/date/area does not leak in.
+                full_inputs = item["requested_action"] == "calculate"
+                prepared = await _execute_plan_action(action_question, components, item,
+                                                      input_question=original_question if full_inputs else label)
+            if prepared is None:
+                # The legacy calculation/advice fallback needs the original operands too.
+                # Keep market subrequests scoped to their own label; broadening them
+                # would accidentally combine unrelated market queries.
+                fallback_question = original_question if item["requested_action"] == "calculate" else action_question
+                prepared = await _prepare_acot_turn(fallback_question, components, semantic_decision=item,
+                                                   input_question=original_question if item["requested_action"] == "calculate" else label)
+            answer = await _render_chat_answer(prepared)
+            if prepared.get("companion_suffix"):
+                answer += f"\n\n{prepared['companion_suffix']}"
+        except Exception:
+            logging.getLogger("acot.chat").exception("Requested action failed: %s", item["requested_action"])
+            prepared, answer = {}, ""
+            execution_failures.append({"action": item["requested_action"], "kind": "execution_error"})
+        if (prepared.get("timing_ms") or {}).get("evidence_lookup_error"):
+            execution_failures.append({"action": item["requested_action"], "kind": "lookup_failed"})
+        if prepared.get("recommendation_evidence"):
+            result["recommendation_evidence"] = True
+        if not answer or answer == _NO_ANSWER:
+            answer = "I couldnÆt verify the evidence needed for this part of the request."
+            status = "unverified"
+        else:
+            status = prepared.get("action_status", "rendered")
+            if item["requested_action"] == "calculate" and prepared.get("verified_calculation"):
+                status = "verified"
+            freshness = (prepared.get("structured_summary") or {}).get("data_freshness") or {}
+            if item["requested_action"] == "data_freshness":
+                metric = item.get("requested_metric")
+                field = ("last_data_refresh" if metric in {"ingestion_date", "data_ingestion_date", "last_data_refresh"}
+                         else "latest_lease_date" if metric in {"latest_lease_date", "lease_date", "latest_rent_date"}
+                         else "latest_sale_date")
+                status = "verified" if freshness.get(field) else "unverified"
+        if reused and status == "verified":
+            # The first receipt already includes the age. Render at most one
+            # additional gap explanation for this receipt, even if two planner
+            # action types quote the same age question.
+            receipt_key = (prior_record["sale"]["transaction_id"], prior_record["latest_sale_date"])
+            if receipt_key not in rendered_gaps:
+                sections.append(f"**{label.rstrip(' .?!')}**\n\n{answer}")
+                rendered_gaps.add(receipt_key)
+        else:
+            heading = f"{project['name']} ╖ {label}" if project else label.rstrip(" .?!")
+            sections.append(f"**{heading}**\n\n{answer}")
+            # Do not combine partial freshness fields from different actions.
+            # A subsequent age request may reuse only a complete verified receipt.
+            candidate = (prepared.get("structured_summary") or {}).get("data_freshness")
+            prior_record = candidate if status == "verified" and item.get("requested_metric") == "latest_sale_record" else None
+        outcomes.append({"action": item["requested_action"], "request": label, "status": status})
+        for key, value in (prepared.get("structured_summary") or {}).items():
+            if value and not result["structured_summary"].get(key):
+                result["structured_summary"][key] = value
+            elif key == "data_freshness" and value:
+                result["structured_summary"][key].update({field: item for field, item in value.items() if item is not None})
+            elif key in {"transactions", "projects", "listings", "community", "brokers"} and isinstance(value, list):
+                for row in value:
+                    if row not in result["structured_summary"][key]:
+                        result["structured_summary"][key].append(row)
+        result["retrieval_result"]["_analytical_result"] = bool(
+            (prepared.get("retrieval_result") or {}).get("_analytical_result")
+        )
+        for document in prepared.get("documents") or []:
+            if document not in result["documents"]:
+                result["documents"].append(document)
+    record_evidence("requested_action_coverage", outcomes)
+    result["fast_answer"] = "\n\n".join(sections)
+    result["advice_kind"] = "compound_request"
+    result["requested_action_coverage"] = outcomes
+    result["compound_execution_failures"] = execution_failures
+    result["conversation_memory"] = components["conversation_memory"]
+    if any(item.get("_verified_project") for item in actions):
+        result["retrieval_result"]["structured_data"] = dict(result["structured_summary"])
+    return result
+

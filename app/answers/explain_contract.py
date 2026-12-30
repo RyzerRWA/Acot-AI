@@ -223,20 +223,19 @@ def build_browse_narrative(
     )
 
 
-def build_agents_narrative(*, place: str | None, count: int) -> str:
-    """Richer lead for licensed-agent answers (keeps the stable place line for routing tests)."""
-    where = f" for {place}" if place else " in Dubai"
-    place_line = (
-        f"Here are licensed agents for {place}."
-        if place
-        else "Here are licensed agents in Dubai."
-    )
+def build_agents_narrative(*, place: str | None, count: int, five_star: bool = False) -> str:
+    """Lead for agent answers. It states only what the agent records hold (card rank, BRN, agency, card
+    expiry) and never says "broker"; the records do not link an agent to a building or area."""
+    area = place if place and place.strip().lower() != "dubai" else None
+    where = f" about {area}" if area else " in Dubai"
+    rank = "all with a Five Star card rank" if five_star else "highest card rank first"
+    coverage = " The records do not show which buildings or areas an agent covers." if area else ""
     return (
-        f"Understood: you asked for top licensed agents{where}.\n\n"
-        f"**Acot Recommend:** I shortlisted {count} agents from our DLD-linked licence "
-        "records for that community — using card rank, agency, BRN/licence numbers, and "
-        "card expiry when present — so you contact authorised advisors, not an unverified list.\n\n"
-        f"{place_line}"
+        f"Understood: you asked for licensed agents{where}.\n\n"
+        f"**Acot Recommend:** Here are {count} agents from DLD licence records, {rank}, each with a BRN number "
+        f"and agency.{coverage}\n\n"
+        + (f"These are licensed Dubai agents; ask each about their {area} experience before choosing."
+           if area else "These are licensed agents you can contact in Dubai.")
     )
 
 

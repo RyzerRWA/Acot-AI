@@ -175,11 +175,12 @@ def test_market_explanation_preserves_the_price_tradeoff_and_costs(information_s
 
 
 def test_area_median_yields_require_a_price_and_rent_for_all_areas():
-    sales = {"A": {"median_sale_price": 800000}, "B": {"median_sale_price": 1000000}}
-    leases = {"A": {"median_annual_rent": 48000}, "B": {"median_annual_rent": 70000}}
+    sales = {"A": {"median_price_psf": 1000}, "B": {"median_price_psf": 1000}}
+    leases = {"A": {"median_rent_psf": 60}, "B": {"median_rent_psf": 70}}
     assert area_median_yields(sales, leases) == {"A": {"yield": 6.0}, "B": {"yield": 7.0}}
     assert area_median_yields(sales, {"A": leases["A"]}) == {}
-    assert area_median_yields(sales, {**leases, "B": {"median_annual_rent": None}}) == {}
+    assert area_median_yields(sales, {**leases, "B": {"median_rent_psf": None}}) == {}
+    assert area_median_yields({"A": {"median_sale_price": 800000}}, {"A": {"median_annual_rent": 48000}}) == {}
 
 
 def test_area_judge_evidence_labels_the_exclusive_query_boundary():

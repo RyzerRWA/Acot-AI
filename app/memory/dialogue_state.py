@@ -16,11 +16,13 @@ ACTIONS = frozenset({
     "sales_stat",
     "sales_list",
     "area_comparison",
+    "area_rank",
     "developer_inventory",
     "availability",
     "affordability",
     "rental_evidence",
     "market_cohort",
+    "market_evidence",
     "recommend",
     "predict",
     "agents",
@@ -153,7 +155,8 @@ def normalize_dialogue_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     preferences = raw.get("search_preferences")
     if isinstance(preferences, dict):
         base["search_preferences"] = {key: value for key, value in preferences.items()
-                                      if key in {"budget_aed", "ready", "property_type", "developer"}
+                                      if key in {"budget_aed", "ready", "property_type", "developer",
+                                                 "metro", "waterfront", "near_area"}
                                       and isinstance(value, str) and 0 < len(value) <= 120}
     if base["action"] in {"search", "recommend"}:
         targets = raw.get("catalog_areas")

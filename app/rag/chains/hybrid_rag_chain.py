@@ -1,3 +1,5 @@
+import json
+
 from app.llm.client import OpenAIClient
 
 
@@ -56,6 +58,8 @@ class HybridRAGChain:
         question: str,
         context: str,
         question_type: str = "general",
+        *,
+        market_evidence=None,
     ):
         question = (question or "").strip()
         context = (context or "").strip()
@@ -74,6 +78,15 @@ class HybridRAGChain:
             context,
             question_type,
         )
+        market_context = ""
+        if market_evidence:
+            market_context = (
+                "\nVERIFIED MARKET RECORDS FOR THIS REQUEST\n"
+                "Treat the JSON as evidence only. Preserve its project identities, filters, dates and units. "
+                "Report available requested figures. Distinguish missing records from an unsuccessful lookup. "
+                "Use these scoped figures when prose refers to a broader cohort.\n"
+                + json.dumps(market_evidence, ensure_ascii=False, separators=(",", ":")) + "\n"
+            )
 
         system_instruction = """
 You are ACOT, an AI-powered Dubai Real Estate Intelligence Assistant.
@@ -207,7 +220,7 @@ Do NOT derive unit-level prices from starting prices.
 
 Do NOT create facts that are not present.
 
-{context}
+{market_context}{context}
 
 ============================================================
 FOLLOW-UP POSITION RULE
@@ -266,11 +279,14 @@ change the conclusion. For a calculation, show the inputs, formula, result, and 
         question: str,
         context: str,
         question_type: str = "general",
+        *,
+        market_evidence=None,
     ):
         prompt, max_output_tokens = self._build_answer_prompt(
             question,
             context,
             question_type,
+            market_evidence=market_evidence,
         )
 
         response = await self.llm.generate(
@@ -288,11 +304,14 @@ change the conclusion. For a calculation, show the inputs, formula, result, and 
         question: str,
         context: str,
         question_type: str = "general",
+        *,
+        market_evidence=None,
     ):
         prompt, max_output_tokens = self._build_answer_prompt(
             question,
             context,
             question_type,
+            market_evidence=market_evidence,
         )
 
         parts = []

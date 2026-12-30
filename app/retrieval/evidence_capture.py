@@ -21,6 +21,16 @@ def capture_evidence():
         _capture.reset(token)
 
 
+def _json_text(value):
+    """A JSON column (payment plans, unit types) as bounded text, so the check sees the values the answer used."""
+    import json
+
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str)[:1200]
+    except (TypeError, ValueError):
+        return None
+
+
 def record_evidence(source, data):
     receipts = _capture.get()
     if receipts is not None:
@@ -38,9 +48,10 @@ def record_property_rows(sql, rows=None, params=None):
         record_evidence("property_lookup_error", {"tables": tables})
         return
     sample = [
-        {key: (value[:1200] if isinstance(value, str) else value) for key, value in row.items()
+        {key: (value[:1200] if isinstance(value, str) else _json_text(value) if isinstance(value, (list, dict)) else value)
+         for key, value in row.items()
          if not any(private in key.lower() for private in _PRIVATE)
-         and isinstance(value, (str, int, float, bool, type(None)))}
+         and isinstance(value, (str, int, float, bool, type(None), list, dict))}
         # The answer check compares every displayed row with this receipt: keep at least as many rows as an
         # answer shows (lists go to 10-15), and the query's filter values, so a correct answer is not
         # rejected as "rows not in evidence" or "not identified as this area".

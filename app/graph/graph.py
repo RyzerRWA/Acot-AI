@@ -213,6 +213,8 @@ def build_agent_graph(
         seen = state.get("seen") or {}
         lines = []
         for card in seen.values():
+            if card.get("kind") == "broker":
+                continue  # an agent card is not a project; this fallback lists projects only
             row = card.get("row") or {}
             key = card.get("listing_id")
             if key and (row.get("name") or card.get("title")):

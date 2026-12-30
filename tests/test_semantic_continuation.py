@@ -714,3 +714,139 @@ def test_month_edit_cannot_widen_an_unchanged_exclusive_cap(monkeypatch):
             constraints=[{"field": "budget_aed", "operation": "lte", "value": "1200000"}])
     assert calls[0]["max_price"] == 1_200_000 and calls[0]["exclusive_max_price"]
     assert calls[0]["month"] == 10
+
+
+@pytest.mark.parametrize("route,source,expected", [
+    ("project_browse", "catalog", "search"),
+    ("delegate", "catalog", "search"),
+    ("area_sales", "sales", "sales_list"),
+])
+def test_sales_edit_respects_requested_result_type(route, source, expected):
+    import json
+
+    memory = ConversationMemory(None)
+    memory.set_dialogue_state({"action": "sales_list", "place": "Harbour", "beds": 3})
+
+    async def planner(_prompt):
+        return json.dumps({"requested_action": "search", "route": route, "subject": "area",
+                           "information_source": "market", "task_relation": "continue",
+                           "evidence_sources": [source],
+                           "constraints": [{"field": "bedrooms", "operation": "set", "value": "1"}]})
+
+    question = "Find one-bedroom homes." if source == "catalog" else "Only one-bedroom sales."
+    assert asyncio.run(resolve_contextual_turn(question, memory, planner))["requested_action"] == expected
+
+
+def test_numbered_hindi_request_keeps_all_actual_numbers():
+    from app.answers.chat_language import validated_english_question
+
+    original = "12. मुझे 3 बेडरूम वाला घर 1700000 में चाहिए।"
+    translated = "I need a 3 bedroom home for 1700000."
+    assert validated_english_question(original, translated) == translated
+    assert validated_english_question(original, translated.replace("1700000", "1800000")) is None
+    assert validated_english_question(original, translated.replace("3 ", "")) is None
+    assert validated_english_question("3 बेडरूम चाहिए", "I need a home.") is None
+
+
+def test_family_community_choice_preserves_budget_and_display_order(monkeypatch):
+    memory = ConversationMemory(None)
+    memory.buyer_context = {"budget_aed": {"value": 2100000}}
+    calls = []
+
+    def rank(metric, beds, limit, purchase_scope):
+        calls.append((metric, beds, limit, purchase_scope))
+        return [{"place": name, "sales": 110, "price": 1800000} for name in ("West Park", "East Lane")]
+
+    monkeypatch.setattr(propai_catalog, "area_ranking", rank)
+    turn = execute(memory, "For our family instead, which two communities work with the same budget?",
+                   "recommend", kind="community_shortlist", subject="area", purpose="family_home",
+                   task_relation="switch", record_limit=2, beds=3, home_type="villa",
+                   constraints=[{"field": "budget_aed", "operation": "keep", "value": None}])
+    assert calls[0][:3] == ("ready_sales", 3, 2)
+    assert calls[0][3]["budget_aed"] == 2100000 and calls[0][3]["home_type"] == "villa"
+    assert memory.get_dialogue_state()["last_result"]["communities"] == ["West Park", "East Lane"]
+    assert "school access" in turn["fast_answer"]
+    assert not turn["structured_summary"].get("projects")
+    missing = execute(memory, "Use the fourth area", "search", subject="area", task_relation="switch",
+                      result_positions=[4])
+    assert missing["action_status"] == "clarification"
+    monkeypatch.setattr(propai_catalog, "exact_catalog_area", lambda place: (place, "master"))
+    monkeypatch.setattr(run, "_execute_search_from_state", lambda q, m, **kw: m.get_dialogue_state())
+    found = execute(memory, "Show apartments in the second community within my budget", "search",
+                    subject="area", task_relation="switch", route="project_browse", result_positions=[2],
+                    home_type="apartment")
+    assert (found["place"], found["budget_aed"], found["beds"]) == ("East Lane", 2100000, 3)
+    assert found["strict_budget"] and found["search_budget_operator"] == "lte"
+
+
+@pytest.mark.parametrize("buyer_context", [
+    {},
+    {"budget_basis": {"value": "all-in"}, "budget_aed": {"value": 1250000}},
+])
+def test_community_shortlist_does_not_invent_or_spend_an_all_in_cap(monkeypatch, buyer_context):
+    memory = ConversationMemory(None)
+    memory.buyer_context = buyer_context
+    monkeypatch.setattr(propai_catalog, "area_ranking", lambda *a, **kw: pytest.fail("unverified cap"))
+    reply = execute(memory, "What about communities for my family on that budget?", "recommend",
+                    subject="area", kind="community_shortlist", purpose="family_home", budget_aed=1600000,
+                    task_relation="switch", constraints=[{"field": "budget_aed", "operation": "keep"}])
+    assert reply["action_status"] == "clarification"
+
+
+def test_failed_apartment_search_does_not_suggest_the_same_filter():
+    suggestion = run._relax_offer({"property_types": ["apartment"], "ready_only": True}, 3, "North")
+    assert "include apartments" not in suggestion and "include off-plan" in suggestion
+
+
+@pytest.mark.parametrize("strict,op", [(True, "<"), (False, "<=")])
+def test_investment_community_cap_applies_after_aggregation(monkeypatch, strict, op):
+    calls = []
+    monkeypatch.setattr(propai_catalog, "fetch", lambda sql, params: calls.append((sql, params)) or [])
+    propai_catalog.area_ranking("best_yield", 0, limit=4, purchase_scope={
+        "home_type": "apartment", "budget_aed": 880000, "exclusive": strict})
+    sql, params = calls[0]
+    assert params == ("apartment", 0, 0, 880000, 4)
+    assert "development_status = 'Existing'" in sql and sql.count("bedrooms = %s") == 2
+    assert sql.index(f"where price {op} %s") > sql.index("having count(*) >= 100")
+
+
+@pytest.mark.parametrize("tie", [False, True])
+def test_completed_comparison_keeps_cohort_through_recommendation_and_sales(monkeypatch, tie):
+    memory = ConversationMemory(None)
+    memory.set_dialogue_state({"action": "search", "ready_only": True, "beds": 0,
+                               "search_property_type": "apartment", "budget_aed": 900000})
+    memory.active_candidates = [{"name": name, "verified_sale_key": key, "entity_type": "project"}
+                                for name, key in (("Delta Court", "first"), ("Delta Gardens", "second"))]
+    calls = []
+
+    def sales(**kwargs):
+        calls.append(kwargs)
+        return {"count": 5, "value": 800000, "last_sale": "2026-04-08", "sales": []}
+
+    monkeypatch.setattr(propai_catalog, "latest_sales", sales)
+    monkeypatch.setattr(propai_catalog, "project_lease_comparison",
+                        lambda keys, **kw: {key: {"count": 8, "median": 64000} for key in keys})
+    monkeypatch.setattr(run, "_matched_yield_evidence",
+                        lambda where, params, *a, **kw: {"yield": 8.0 if tie or params == ["second"] else 7.0})
+    q = "Compare both projects from January through June 2026 using rent, sale price and yield."
+    first = execute(memory, q, "project_comparison", subject="shown_projects", result_mode="reuse",
+                    task_relation="switch", requested_metric="gross_yield", evidence_sources=["sales", "leases"])
+    memory.update(user_question=q, answer=first["fast_answer"], retrieval_result=first["retrieval_result"])
+    q = "Which of the two would you pick for rental investment?"
+    pick = execute(memory, q, "recommend", subject="shown_projects", purpose="investment",
+                   result_mode="reuse", task_relation="switch", evidence_sources=["sales"])
+    receipt = pick["retrieval_result"]["_project_market_comparison"]
+    assert receipt["sale_status"] == "Existing" and receipt["bedrooms"] == 0
+    assert receipt["leases"] and receipt["sales"] and len(calls) == 4
+    assert all(c["sales_scope"]["status"] == "Existing" and c["bedrooms"] == 0 for c in calls)
+    if tie:
+        assert "tied" in pick["fast_answer"] and "yield_leader" not in receipt
+        return
+    assert receipt["yield_leader"] == "Delta Gardens"
+    memory.update(user_question=q, answer=pick["fast_answer"], retrieval_result=pick["retrieval_result"])
+    execute(memory, "Show recent transactions for your pick", "sales_list", subject="named_project",
+            project="Delta Gardens", task_relation="switch", record_limit=3)
+    assert calls[-1]["project_key"] == "second" and calls[-1]["bedrooms"] == 0
+    assert calls[-1]["sales_scope"]["status"] == "Existing"
+    assert calls[-1]["sales_scope"]["date_to"] == "2026-07-01"
+    assert not calls[-1].get("max_price")

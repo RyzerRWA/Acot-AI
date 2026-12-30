@@ -20,6 +20,7 @@ STAGES = ("question_understanding", "intent_routing", "conversation_context", "d
 CHECKS = ("relevance", "semantic_correctness", "logical_consistency", "facts", "faithfulness", "context", "completeness",
           "entities_and_constraints", "metric", "numbers", "hallucinations", "repetition", "language")
 QUALITY_CHECKS = ("clarity", "explanation", "usefulness", "presentation", "depth")
+GAP_SOURCES = ("public", "registered_records", "user", "direct_confirmation")
 
 
 def judge_generator(client):
@@ -68,6 +69,12 @@ def judge_schema():
         },
         "reason": {"type": "string"},
         "missing": {"type": "array", "items": {"type": "string"}},
+        "unanswered": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"part": {"type": "string"},
+                           "source": {"type": "string", "enum": list(GAP_SOURCES)}},
+            "required": ["part", "source"], "additionalProperties": False,
+        }},
         "stage": {"type": ["string", "null"], "enum": [*STAGES, None]},
         "verdict": {"type": "string", "enum": list(VERDICTS)},
     }
@@ -98,9 +105,9 @@ def _bounded(value, *, length=1200, depth=5, items=12):
     return _bounded(str(value), length=length, depth=depth - 1, items=items)
 
 
-def _section(value, budget, **limits):
+def _section(value, budget, *, depth=7, **limits):
     """Bound a section without cutting a JSON value or changing a field's meaning."""
-    safe = _bounded(value, depth=7, **limits)
+    safe = _bounded(value, depth=depth, **limits)
     default = safe if not isinstance(safe, (dict, list)) else None
     remaining = budget
     truncated = False
@@ -132,13 +139,72 @@ def _section(value, budget, **limits):
     return (result if result is not None else default), truncated
 
 
+# These receipts contain interpreted market cohorts and applied filters.
+# Raw SQL, arbitrary retrieved prose and previous answer text stay out of this section.
+_ANSWER_EVIDENCE_SOURCES = {
+    "project_search_leases", "project_search_scope", "villa_alternative_communities", "scoped_project_market_comparison",
+    "area_market_comparison", "area_yield_ranking", "recommendation_project_cohorts",
+    "recommendation_family_area_cohorts", "purchase_community_shortlist",
+}
+
+
+def writer_market_evidence(receipts):
+    """Use complete, bounded receipts so figures keep their filters and units."""
+    selected = []
+    remaining = 6500
+    for receipt in receipts:
+        if receipt.get("source") not in _ANSWER_EVIDENCE_SOURCES or not receipt.get("data"):
+            continue
+        safe = _bounded(receipt, length=500, items=25, depth=12)
+        size = len(json.dumps(safe, ensure_ascii=False))
+        if size <= remaining:
+            selected.append(safe)
+            remaining -= size
+    return selected
+
+
 def conversation_context(memory):
+    turns = (getattr(memory, "turns", None) or [])[-6:]
+    fields = ("user_question", "answer", "intent_attempt", "buyer_statements")
     return {
+        "recent_turns_order": "newest_first",
+        **({"confirmed_shortlist": shortlist} if (shortlist := next((
+            t["intent_attempt"] for t in reversed(turns)
+            if (t.get("intent_attempt") or {}).get("shortlist")), None)) else {}),
         "state": memory.get_dialogue_state() if hasattr(memory, "get_dialogue_state") else {},
         "buyer_brief": getattr(memory, "buyer_brief", None),
-        "recent_turns": [{key: row[key] for key in ("user_question", "answer", "intent_attempt", "buyer_statements")
-                          if key in row} for row in reversed((getattr(memory, "turns", None) or [])[-6:])],
+        "recent_turns": [{"turns_ago": age, **{key: row[key] for key in fields if key in row}}
+                         for age, row in enumerate(reversed(turns), 1)],
     }
+
+
+def confirmed_sales_reference(question, memory, prepared):
+    """Resolve a disputed area only when the last turn and the actual lookup agree."""
+    from app.answers.chat_language import simple_search_question
+    from app.answers.query_rewrite import rewrite_market_scope, validate_rewrite
+
+    state = memory.get_dialogue_state() if hasattr(memory, "get_dialogue_state") else {}
+    turns = getattr(memory, "turns", None) or []
+    place = state.get("place")
+    plan = prepared.get("response_judge_router") or {}
+    if (not turns or not place or state.get("action") not in {"search", "sales_list"}
+            or len(state.get("catalog_areas") or ()) > 1 or state.get("sale_project_key")
+            or (turns[-1].get("active_entities") or {}).get("community") != place
+            or plan.get("requested_action") not in (None, "sales_list")
+            or plan.get("subject") not in (None, "area", "unspecified")
+            or plan.get("project") or plan.get("secondary_actions") or len(plan.get("actions") or ()) > 1):
+        return None
+    rows = (prepared.get("structured_summary") or {}).get("transactions")
+    receipts = (prepared.get("response_judge_evidence") or {}).get("retrieval_receipts") or []
+    scopes = [entry["data"] for entry in receipts if entry.get("source") == "recorded_sales_page_scope"]
+    if (not rows or len(scopes) != 1 or scopes[0].get("place") != place
+            or scopes[0].get("project_key") or scopes[0].get("displayed_count") != len(rows)):
+        return None
+    text = simple_search_question(question) or question
+    resolved = validate_rewrite(text, rewrite_market_scope(text, memory))
+    if resolved != text and place.casefold() in resolved.casefold():
+        return {"area": place, "resolved_question": resolved, "previous_request": turns[-1].get("user_question")}
+    return None
 
 
 def _document_evidence(documents):
@@ -163,6 +229,8 @@ def evaluation_payload(question, prior, prepared, answer, language):
         browse_fields = ("name", "id", "key", "community", "sub_community", "developer_name", "developer",
                          "price", "price_kind", "last_sold_on", "last_sale", "bedroom_min", "bedroom_max",
                          "handover_time", "status", "project_status", "sale_evidence_scoped", "size_min", "size_max", "size_sqft")
+        if prepared.get("project_search_leases"):
+            browse_fields += ("median_rent_aed", "rent_contracts")
 
         def compact_projects(section):
             return {**section, "projects": [
@@ -174,23 +242,120 @@ def evaluation_payload(question, prior, prepared, answer, language):
         database = compact_projects(database)
     requirements = [asdict(result) for result in requirement_statuses(
         prepared.get("response_judge_requirements", prepared.get("requirements") or ()), answer, prepared)]
+    documents = _document_evidence(prepared.get("documents") or retrieval.get("documents"))
+    handler_evidence = prepared.get("response_judge_evidence") or {}
+    if contract := prepared.get("_turn_contract"):
+        handler_evidence = {"execution_coverage": contract.evidence_status(prepared), **handler_evidence}
+        receipts = handler_evidence.get("retrieval_receipts") or ()
+        if not documents and any(
+                r.get("source") in _ANSWER_EVIDENCE_SOURCES for r in receipts):
+            # Keep the executor's actual cohorts before raw samples (which
+            # may use unrelated windows for card enrichment).
+            handler_evidence["retrieval_receipts"] = sorted(
+                receipts, key=lambda r: r.get("source") not in _ANSWER_EVIDENCE_SOURCES)
+    official = any(doc.get("document_type") == "official_document" and doc.get("document_url")
+                   for doc in documents)
+    has_fact_sheet = any(row.get("source") == "project_fact_sheets"
+                         for row in handler_evidence.get("retrieval_receipts") or ())
+    if official or has_fact_sheet:
+        # Companion downloads also travel with project-detail answers. Keep the
+        # project-specific evidence ahead of incidental lookups in the review copy.
+        priority = {"public_web_search": 0, "project_fact_sheets": 1, "project_documents": 2}
+        handler_evidence = {
+            **({"file_delivery": "Official document cards deliver the signed downloads. Never require inline links."}
+               if official else {}),
+            **handler_evidence,
+            "retrieval_receipts": sorted(handler_evidence.get("retrieval_receipts") or (),
+                                         key=lambda r: priority.get(r.get("source"), 3)),
+        }
+    if displayed.get("brokers"):
+        # Same as document cards: the app shows each agent's card (name, BRN, agency, card rank) beside the text.
+        handler_evidence = {
+            "card_delivery": "Agent cards display every listed agent's name, BRN, agency and card rank beside this "
+                             "text. Never require the names inline. Every listed agent holds a BRN with an "
+                             "unexpired DLD agent card, which is the agent's Dubai licence.",
+            **handler_evidence,
+        }
     evidence_sections = {
         "displayed_and_structured": _section(displayed, 9200, items=20),
         "database": _section(database, 5000, items=10),
-        "documents": _section(_document_evidence(prepared.get("documents") or retrieval.get("documents")), 5000),
-        "verified_handler_evidence": _section(prepared.get("response_judge_evidence") or {}, 9200, length=2600, items=12),
+        "documents": _section(documents, 5000),
+        # Bedroom rows inside a named fact sheet are one level deeper than other receipts.
+        "verified_handler_evidence": _section(handler_evidence, 9200, depth=8 if official or has_fact_sheet else 7,
+                                              length=2600, items=12),
     }
     broker = (prepared.get("broker_companion") or {}).get("evidence")
     if broker:
         # The answer was written from every lead, so the check needs them all, not a sample.
         evidence_sections["broker_crm"] = _section(broker, 60_000, length=600, items=60)
+    checks = {"requirements": requirements}
+    # The search cursor is bookkeeping, not a buyer's rejection of these homes.
+    # Only relabel it in the judge's copy when the executor confirms a reset.
+    receipts = (prepared.get("response_judge_evidence") or {}).get("retrieval_receipts") or ()
+    for receipt in receipts:
+        data = receipt.get("data")
+        if not isinstance(data, dict):
+            continue
+        if receipt.get("source") == "recommendation_family_area_cohorts" and data.get("areas"):
+            state = (prior or {}).get("state") or {}
+            if state.get("kind") == "family_areas" and state.get("exclude_names"):
+                # _remember_recommend_state stores the previous example project
+                # names here, even for a refinement of the community shortlist.
+                state = dict(state)
+                state["previous_page_project_names"] = state.pop("exclude_names")
+                prior = {**prior, "state": state}
+        if receipt.get("source") == "project_search_scope" and displayed.get("search_page"):
+            page = data.get("pagination") or {}
+            state = (prior or {}).get("state") or {}
+            if (state.get("action") == "search" and state.get("exclude_names")
+                    and page.get("mode") in {"first_page", "first_page_after_filter_change"}
+                    and page.get("excluded_project_keys") == []):
+                state = dict(state)
+                state["previous_page_names"] = state.pop("exclude_names")
+                prior = {**prior, "state": state}
+        if receipt.get("source") == "recommendation_project_cohorts":
+            cap = _decimal((data.get("scope") or {}).get("budget_aed"))
+            if cap and cap > 0:
+                gaps = []
+                for project in (data.get("projects") or [])[:12]:
+                    sales = project.get("sales") or {}
+                    price = _decimal(sales.get("median_aed"))
+                    if project.get("project") and sales.get("statistic") == "median" and price and price > 0:
+                        gaps.append({"project": project["project"], "budget_minus_median_aed": str(cap - price)})
+                if gaps:
+                    checks["recorded_price_gaps"] = _bounded(gaps)
+    router = prepared.get("response_judge_router") or {}
+    state = (prior or {}).get("state") or {}
+    shown_followup = (
+        router.get("subject") == "shown_projects"
+        or bool(prepared.get("shown_comparison"))
+        or (router.get("requested_action") == "recommend" and router.get("result_mode") == "reuse")
+    )
+    explicit_exclusion = bool(re.search(
+        r"\b(?:exclude|excluding|except|without|don't include|do not include)\b", question or "", re.I))
+    if (shown_followup and not explicit_exclusion and state.get("action") in {"search", "recommend"}
+            and state.get("exclude_names")):
+        # Search and recommend cursors store the current page for "show more".
+        # A follow-up that shortlists those displayed homes is not a buyer exclusion.
+        state = dict(state)
+        state["previous_page_names"] = state.pop("exclude_names")
+        prior = {**prior, "state": state}
+    checks["conflicts"] = deterministic_conflicts(
+        {**prepared, "question": question}, answer, requirements=requirements, checks=checks)
+    router = prepared.get("response_judge_router") or {}
+    if any(item.get("_budget_span") for item in router.get("actions") or () if isinstance(item, dict)):
+        # Prioritize the verified independent filters within the existing field
+        # bound. The previous area is history, not a filter on these searches.
+        router = {"actions": router["actions"], **router}
     return {
         "question": _bounded(question, length=7000),
         "conversation": _section(prior, 7400, length=1400)[0],
-        "router": _bounded(prepared.get("response_judge_router") or {}, length=1100, items=20),
+        "router": _bounded(router, length=1100, items=20),
         "handler": prepared.get("advice_kind") or prepared.get("question_type"),
         "evidence": {
             **{key: section for key, (section, _) in evidence_sections.items()},
+            **({"market_evidence_given_to_writer": prepared["writer_market_evidence"]}
+               if prepared.get("writer_market_evidence") else {}),
             "bounded_sections": [key for key, (_, truncated) in evidence_sections.items() if truncated],
             "retrieved_passages": _bounded(prepared.get("context") or "", length=7000),
             "lookup_error": bool((prepared.get("timing_ms") or {}).get("evidence_lookup_error")) or any(
@@ -198,10 +363,7 @@ def evaluation_payload(question, prior, prepared, answer, language):
                 for row in (prepared.get("response_judge_evidence") or {}).get("retrieval_receipts", [])
             ),
         },
-        "deterministic": {
-            "requirements": requirements,
-            "conflicts": deterministic_conflicts(prepared, answer, requirements=requirements),
-        },
+        "deterministic": checks,
         "candidate": _bounded(answer, length=MAX_CANDIDATE),
         "language": language,
         "one_sentence_requested": wants_one_sentence(question),
@@ -224,7 +386,139 @@ def _spoken_numbers(text):
              if match[0].lstrip().lower().startswith("aed") or match[2]})
 
 
-def deterministic_conflicts(prepared, answer, *, requirements=None):
+def _financial_conflicts(prepared, answer):
+    """Check explicit claims against the current calculation, never a previous assistant answer."""
+    route = prepared.get("response_judge_router") or {}
+    evidence = prepared.get("response_judge_evidence") or {}
+    scenario = evidence.get("financial_scenario") or {}
+    results = scenario.get("scenario_results") or {}
+    kind = scenario.get("kind") or route.get("calculation")
+    if (kind in (None, "handover_break_even") and route.get("requested_action") == "calculate"
+            and not scenario and not prepared.get("verified_calculation") and route.get("task_relation") == "new"):
+        # A legacy candidate can reach review without a typed subtype. Use
+        # the same verified price and duration binding as the executor.
+        from app.answers.finance_calc import handover_scope, strategy_comparison
+        question = prepared.get("question") or ""
+        scoped = handover_scope(question, route, None)
+        kind = scoped.get("calculation")
+        if kind == "handover_break_even" and scoped.get("operands"):
+            # A complete fresh user scenario must go through the validated
+            # calculator before a fallback can declare the inputs insufficient.
+            recovered = {}
+            strategy_comparison(question, scoped, update=recovered)
+            results = recovered.get("scenario_results") or {}
+    text = answer.translate(_DIGITS).replace("**", "").casefold()
+    if kind == "handover_break_even" and route.get("requested_action") in {None, "calculate"}:
+        # In this calculation the price premium buys rental time BEFORE delivery.
+        # Only check affirmative claims, leaving hypothetical alternatives to review.
+        if re.search(
+            r"(?:^|[.!?,:]\s+)(?:and )?(?:the\s+)?off[- ]plan (?:apartment|unit|property|home|flat|option|villa) "
+            r"(?:needs|must earn|has to earn|would need|earns) (?:about |approximately )?"
+            r"(?:aed\s*[\d,.]+\s+(?:in |of )?)?(?:cumulative |net |yearly |annual |monthly )*rent\b"
+            r"|\b(?:assuming|assumes? that) (?:the )?rent starts (?:only )?(?:at|after) handover\b", text, re.M
+        ):
+            return ["The ready home earns the break-even net rent during the wait. The off-plan home earns none before handover."]
+        annual = _decimal(results.get("annual_net_rent_threshold_aed"))
+        monthly = _decimal(results.get("monthly_net_rent_threshold_aed"))
+        if annual and monthly:
+            if re.search(r"\b(?:break[- ]even (?:rent|rental income)|rental[- ]income break[- ]even)"
+                         r"\s+(?:still )?(?:cannot|can['’]t) be (?:calculated|determined)\b", text):
+                return ["Both prices and the waiting period establish the requested break-even rent."]
+            for match in re.finditer(r"\baed\s*([\d,]+(?:\.\d+)?)\s+(?:a|per|each)\s+(month|year)\b", text):
+                value = _decimal(match[1])
+                expected, other = (monthly, annual) if match[2] == "month" else (annual, monthly)
+                if value is not None and abs(value - other) <= Decimal("0.5") < abs(value - expected):
+                    return ["The annual and monthly break-even rent amounts are assigned to the wrong periods."]
+    flow = _decimal(results.get("monthly_cash_flow_aed"))
+    if flow is not None:
+        conclusion = re.match(r"(?:yes[.,] |no[.,] )?(?:after [^.\n]+, )?(?:your |the )?(?:average )?"
+                              r"monthly (surplus|shortfall)\b", text)
+        if conclusion and (flow == 0 or (conclusion[1] == "surplus") != (flow > 0)):
+            return ["The surplus or shortfall contradicts the verified monthly cash flow."]
+    if kind == "rental_return_scenario":
+        prior = scenario.get("previous_scenario_results") or {}
+        plain = re.sub(r"[*_]", "", text).translate(_DIGITS)
+        for match in re.finditer(
+                r"\b(gross|net)(?: annual| rental)* yield(?! including)(?:\s+on purchase price)?"
+                r"\s*(?:is|of|:|\|)\s*([+-]?\d+(?:\.\d+)?)\s*%", plain):
+            field = f"{match[1]}_yield"
+            expected = _decimal((prior if "|" in match[0] and prior else results).get(field))
+            if expected is not None and abs(Decimal(match[2]) - expected * 100) > Decimal("0.005"):
+                return ["The stated yield uses a different value or basis from the verified rental calculation."]
+        for match in re.finditer(
+                r"\|\s*(gross|net) yield\s*\|\s*([+-]?\d+(?:\.\d+)?)%\s*\|\s*([+-]?\d+(?:\.\d+)?)%\s*\|",
+                plain):
+            field = f"{match[1]}_yield"
+            if prior and any(
+                    (expected := _decimal(source.get(field))) is not None
+                    and abs(Decimal(value) - expected * 100) > Decimal("0.005")
+                    for value, source in ((match[2], prior), (match[3], results))):
+                return ["The comparison labels or values do not match the verified previous and revised yields."]
+    return []
+
+
+def _comparison_conflicts(prepared, answer, receipts):
+    """Use the existing scoped comparison evidence, even when the prose is regenerated."""
+    if any(row.get("source") == "recommendation_project_cohorts" for row in receipts):
+        if reconcile_recommendation_comparisons(prepared, answer) != answer:
+            return ["The stated price or sales advantage conflicts with the comparable project records."]
+    if "|" not in answer:
+        return []
+    tables = []
+    for receipt in receipts:
+        data = receipt.get("data") or {}
+        source = receipt.get("source")
+        if not isinstance(data, dict):
+            continue
+        if source == "scoped_project_market_comparison":
+            names = [row.get("name") for row in (data.get("scope") or {}).get("projects") or ()]
+            if names and data.get("sales_value_statistic") and len(names) == len(data.get("sales") or ()):
+                tables.append((names, data["sales"], {"median recorded sale": "value", "recorded sales": "count"}))
+            if names and data.get("lease_value_statistic") and len(names) == len(data.get("figures") or ()):
+                tables.append((names, data["figures"], {"median annual rent": "median", "registered contracts": "count"}))
+        elif source == "project_search_leases":
+            rows = data.get("rows") or []
+            tables.append(([row.get("project") for row in rows], rows, {
+                "median annual rent": "median_annual_rent", "contracts": "contracts",
+                "registered contracts": "contracts", "median recorded sale": "median_sale_12mo",
+            }))
+        elif source == "area_market_comparison":
+            for key, mapping in (
+                ("sales_rows", {"median sale price": "median_sale_price", "recorded sales": "sales_count"}),
+                ("rental_rows", {"median annual registered rent": "median_annual_rent", "registered leases": "lease_count"}),
+            ):
+                rows = data.get(key) or []
+                tables.append(([row.get("area") for row in rows], rows, mapping))
+    # Repeated labels may refer to multiple bedroom categories, periods or IDs.
+    values = {}
+    for names, rows, mapping in tables:
+        for name, row in zip(names, rows):
+            if name:
+                for label, key in mapping.items():
+                    values.setdefault((name.strip().casefold(), label), []).append(_decimal(row.get(key)))
+    if not values:
+        return []
+    headers = []
+    for line in answer.splitlines():
+        if not line.strip().startswith("|"):
+            headers = []
+            continue
+        cells = [cell.strip().replace("**", "").casefold() for cell in line.strip().strip("|").split("|")]
+        if cells[0] in {"community", "project"}:
+            headers = cells
+        elif len(cells) == len(headers):
+            for label, cell in zip(headers[1:], cells[1:]):
+                expected = values.get((cells[0], label), [])
+                if len(expected) == 1 and expected[0] is not None:
+                    actual = _decimal(cell)
+                    if cell == "unavailable" and expected[0] > 0:
+                        return [f"The matching evidence provides the {label} for {cells[0]}."]
+                    if actual is not None and actual != expected[0]:
+                        return [f"The {label} for {cells[0]} differs from the matching evidence row."]
+    return []
+
+
+def deterministic_conflicts(prepared, answer, *, requirements=None, checks=None):
     """Reject provable mismatches without treating missing evidence as contradictory."""
     conflicts = []
     if requirements is None:
@@ -234,12 +528,42 @@ def deterministic_conflicts(prepared, answer, *, requirements=None):
     summary = prepared.get("structured_summary") or {}
     route = prepared.get("response_judge_router") or {}
     evidence = prepared.get("response_judge_evidence") or {}
+    receipts = evidence.get("retrieval_receipts") or []
+    financial = _financial_conflicts(prepared, answer)
+    comparisons = _comparison_conflicts(prepared, answer, receipts)
     records = summary.get("transactions") or []
     action = route.get("requested_action") or route.get("route")
+    if action == "search" and summary.get("search_page") and not summary.get("budget_miss"):
+        if leases := prepared.get("project_search_leases"):
+            page = summary.get("projects") or []
+            if [r.get("key") for r in page] != [r.get("key") for r in leases.get("rows") or ()]:
+                conflicts.append("The rental evidence does not match the displayed project identities and order.")
+            if summary["search_page"].get("bedrooms") != leases.get("bedrooms"):
+                conflicts.append("The registered rents use a different bedroom category from the search.")
+        scopes = [row["data"] for row in receipts if row.get("source") == "project_search_scope" and row.get("data")]
+        if len(scopes) == 1:
+            filters = scopes[0].get("filters") or {}
+            cap = _decimal(filters.get("max_price"))
+            beds = filters.get("bedrooms")
+            for row in scopes[0].get("shown_projects") or ():
+                price = _decimal(row.get("price"))
+                if (filters.get("strict_budget") and cap is not None and price is not None
+                        and (price > cap or price == cap and filters.get("exclusive_max_price"))):
+                    conflicts.append("A displayed project violates the applied purchase price cap.")
+                if type(beds) is int and (
+                        type(row.get("bedroom_min")) is int and beds < row["bedroom_min"]
+                        or type(row.get("bedroom_max")) is int and beds > row["bedroom_max"]):
+                    conflicts.append("A displayed project's bedroom range excludes the requested category.")
     if action == "registered_rents":
         lease_receipt = next((row["data"] for row in evidence.get("retrieval_receipts", [])
                               if row.get("source") == "registered_rent_cohort"), [])
         if lease_receipt:
+            beds = route.get("beds")
+            if type(beds) is int and any(
+                type(count := row.get("beds") if row.get("beds") is not None else row.get("bedrooms")) is int
+                and count != beds for row in lease_receipt
+            ):
+                conflicts.append("A returned lease has the wrong number of bedrooms.")
             limit, year, month = (route.get(key) for key in ("record_limit", "year", "month"))
             if type(limit) is int and limit > 0 and len(lease_receipt) > limit:
                 conflicts.append("More registered leases were returned than requested.")
@@ -278,17 +602,22 @@ def deterministic_conflicts(prepared, answer, *, requirements=None):
             if actual - expected:
                 conflicts.append("The response changed a verified amount or percentage.")
                 break
-    return list(dict.fromkeys(conflicts))
+    if checks is not None and not conflicts:
+        if financial:
+            checks["conflict_stage"] = "calculation"
+        elif comparisons:
+            checks["conflict_stage"] = "response_generation"
+    return list(dict.fromkeys(conflicts + financial + comparisons))
 
 
 def is_verified_area_browse(question, prepared, answer, language):
     """Accept an unchanged, SQL-backed catalog page for a plain area browse."""
-    from app.answers.public_language import public_answer_text
+    from app.answers.public_language import review_text
     from app.retrieval.propai_catalog import known_dubai_label
 
     match = re.fullmatch(r"\s*(?:please\s+)?(?:show(?: me)?|list|find(?: me)?)\s+(?:the\s+)?(?:projects|properties|developments)\s+in\s+(.+?)\s*[.!?]?\s*", question, re.I)
     if (language != "en" or not match or not prepared.get("use_fast") or prepared.get("companion_suffix")
-            or answer != public_answer_text(prepared.get("fast_answer") or "") or not answer
+            or answer != review_text(prepared.get("fast_answer") or "") or not answer
             or prepared.get("requirements") or prepared.get("response_judge_requirements")):
         return False
     area = known_dubai_label(match[1])
@@ -323,13 +652,18 @@ def is_verified_area_browse(question, prepared, answer, language):
 
 def verified_template_verdict(prepared, answer, payload, reviewed):
     """Adjudicate factual wording disputes only for unchanged, evidence-rendered text."""
-    from app.answers.public_language import public_answer_text
+    from app.answers.public_language import review_text
 
     if (payload["language"] != "en" or payload["one_sentence_requested"] or not prepared.get("use_fast")
             or payload["deterministic"]["conflicts"] or prepared.get("companion_suffix")):
         return None
-    if answer != public_answer_text(prepared.get("fast_answer") or ""):
+    if answer != review_text(prepared.get("fast_answer") or ""):
         return None
+    if prepared.get("execution_contract") == "rental_return_rent_period_required":
+        from app.answers.finance_calc import unqualified_rental_amount
+
+        if unqualified_rental_amount(payload["question"]) is not None:
+            return "VALID_LIMITATION"
     handler = prepared.get("advice_kind")
     receipts = (prepared.get("response_judge_evidence") or {}).get("retrieval_receipts") or []
     plan = prepared.get("response_judge_router") or {}
@@ -417,6 +751,18 @@ Check the opening conclusion against the details. A yes/no answer, ranking or re
 its supporting facts is incorrect even if the facts or arithmetic elsewhere are right. For a comparison edit,
 verify the stated change or lack of change against the earlier result and the recalculated result.
 Treat deterministic comparison receipts as computed evidence. Preserve their winners, ties and changes.
+Check each figure against its entity, role, period and unit. Matching numbers alone do not prove a claim.
+For a ready-home price premium recovered during the handover wait, the ready home earns net rent and
+the off-plan home earns none until delivery. Reversing these roles fails logical_consistency. Distinguish
+a different explicitly requested scenario. The two purchase prices and wait suffice for this conditional
+threshold. Net rent is the unknown, not a required input. Apply explicit changes to the last relevant
+user inputs even if an earlier answer claimed a figure was missing. Check cash flow after expenses and debt.
+Check each ranked advantage against comparable rows. The overall pick need not lead every metric.
+For two prices under the same budget, a smaller positive gap is closer to budget. A larger gap leaves
+more to spend. Neither proves suitability alone. A filter change can restart pagination. Previous page
+names are eligible again when the current search receipt resets exclusions. Enforce explicit buyer exclusions.
+For follow-ups use the current verified scenario over stale amounts in earlier answers. Reject a limitation
+that omits a requested result already established by the evidence. Preserve justified partial coverage.
 An explicit method in the structured receipt establishes the cohort and statistic. Do not deny a
 recorded repeat sale, project match or median explicitly defined by a receipt. Optional detail or unavailable
 future, building-level, or live-market evidence is not an omitted mandatory requirement. When the buyer asks
@@ -430,6 +776,8 @@ names, numbers, constraints and follow-up references. Honour an explicit reply l
 For decisions, look for grounded trade-offs and why they matter. For calculations, look for inputs, formula
 and result. For searches, look for why the results fit. Brief conditional advice can be useful and accurate
 even if it goes beyond the minimum; it cannot establish availability, price or other unverified facts.
+For a request to explain reasons, activity counts alone are incomplete. Accept clearly framed possible
+decision factors grounded in the evidence. Transaction volume cannot establish actual buyer motivations.
 For a valid limitation, mark the disclosed unavailable component unverified rather than fail. Mark a check fail
 if the candidate actually makes an unsupported claim, uses incorrect evidence, or omits available information.
 For a hard spending cap, check the amount charged at the proposed rounded rate. A rate that rounds up
@@ -463,12 +811,33 @@ statements. When those statements are enough, the text can be fixed without rein
 A table receipt's sorted_by is the query's ORDER BY and date_window its date filter: rows sorted by a date
 descending are the latest rows in that window, so "latest N" is supported.
 In typed property records, bedrooms=0 is a studio, including when the wider property type is "Unit".
+A public_web_search receipt supports only facts that ACOT's own receipts do not establish. A public figure, date,
+name or status that conflicts with an ACOT record fails facts. When the candidate combines ACOT's reviewed answer
+with public facts, check each fact against its own evidence; a public fact presented as ACOT's record fails facts.
+Advertised prices are not registered sales.
 A greeting does not require external evidence.
 When available internal evidence should have been looked up but the handler did not retrieve the relevant
 cohort, choose data_retrieval. When the request or an inherited reference was misread, choose question_understanding,
 conversation_context or intent_routing. Use response_generation when the right evidence is already present and
 wording alone can fix the answer. Respect conditions such as "only if verified"; an optional unconfirmed
 claim need not be added. Don't impose extra requirements on a correctly answered question.
+List in unanswered each part of the request that the candidate does not answer from the evidence, including
+parts it says are unavailable, unconfirmed or unrecorded, and searches it reports with no matches. Give the part
+as a short standalone request naming its subject. source is registered_records for registered sales, leases,
+prices, rents, yields, counts or other market statistics; public for facts that public pages can establish, such
+as amenities, facilities, developer details, payment plans, handover announcements, schools, transport, rules,
+fees, visas, published floor-plan sizes or advertised listings; user for details only the buyer can supply.
+When availability is explicitly requested and only historical sales are provided, the open public part is
+matching advertised listings with the original filters. Advertisements cannot confirm live vacancy or bookings.
+Use direct_confirmation for actual unit availability, occupancy or a viewing time that requires confirmation
+by the seller or agent. Once matching ads are included, do not mark those ads as missing just because actual
+availability still needs direct confirmation.
+For unlabelled plans, request published layouts and sizes for the exact project and requested unit type only.
+Attached document cards establish delivery of the files, not their contents. Where only file metadata is
+available, a reply that delivers the correct files and explicitly identifies unverified layouts or sizes
+is a VALID_LIMITATION. Keep these missing details in unanswered. Check any supplied size evidence separately.
+A search for properties to buy or rent with no matching records or ads leaves "advertised listings that match
+the request" open, with source public. Leave it empty when every part is answered. It does not change the verdict.
 Use PASS for a correct complete response, PARTIAL for a material omission that can be answered from available
 evidence, FAIL for an incorrect, unsupported or irrelevant response, and VALID_LIMITATION for a transparent
 supported limitation. Choose the earliest likely failure stage for PARTIAL or FAIL. Mark genuinely irrelevant
@@ -501,16 +870,38 @@ async def review(payload, generate_structured):
         value not in ("pass", "fail", "not_applicable", "unverified") for value in checks.values()
     ):
         return None
+    # A malformed gap list never voids the grade; it only means nothing to fill from public sources.
+    result["unanswered"] = [
+        {"part": item["part"].strip(), "source": item["source"]}
+        for item in result.get("unanswered") or () if isinstance(item, dict)
+        and isinstance(item.get("part"), str) and item["part"].strip() and item.get("source") in GAP_SOURCES
+    ]
     if conflicts := payload["deterministic"]["conflicts"]:
-        return {**result, "verdict": "FAIL", "reason": " ".join(conflicts),
-                "stage": "calculation" if (payload["evidence"]["verified_handler_evidence"] or {}).get("verified_calculation")
-                else "data_retrieval"}
+        stage = payload["deterministic"].get("conflict_stage")
+        if not stage:
+            verified = (payload["evidence"]["verified_handler_evidence"] or {}).get("verified_calculation")
+            stage = "calculation" if verified else "data_retrieval"
+        return {**result, "verdict": "FAIL", "reason": " ".join(conflicts), "stage": stage,
+                "checks": {**checks, "logical_consistency": "fail"}}
     correctness_failed = any(checks[key] == "fail" for key in CHECKS)
     if result["verdict"] in ACCEPTED and correctness_failed:
         return {**result, "verdict": "FAIL", "stage": "response_generation"}
     if result["verdict"] not in ACCEPTED and result.get("stage") not in STAGES:
         return {**result, "stage": "response_generation"}
     return result
+
+
+def public_gaps(grade, partial=False):
+    """Parts of an accepted answer that public sources may fill. Registered market figures never qualify.
+    `partial` also admits a PARTIAL answer whose only failed check is completeness: correct but incomplete."""
+    if not grade:
+        return []
+    checks = grade.get("checks") or {}
+    incomplete = partial and grade.get("verdict") == "PARTIAL" and all(
+        checks.get(key) != "fail" for key in CHECKS if key != "completeness")
+    if grade.get("verdict") not in ACCEPTED and not incomplete:
+        return []
+    return [item["part"] for item in grade.get("unanswered") or () if item.get("source") == "public"][:4]
 
 
 def limitation(prepared, stage, language):
@@ -530,7 +921,8 @@ def limitation(prepared, stage, language):
                   if item.get("role") == "target" and item.get("kind") in {"area", "project", "developer"})
     subjects = list(dict.fromkeys(
         item.strip() for item in scopes if isinstance(item, str)
-        and re.fullmatch(r"[\w .’'&/-]{2,80}", item.strip()) and item.strip().casefold() in question.casefold()
+        and re.fullmatch(r"[\w .’'&/-]{2,80}", item.strip())
+        and (item.strip().casefold() in question.casefold() or item == prepared.get("resolved_market_area"))
     ))
     subject = " and ".join(f"**{value}**" for value in subjects[:2])
     category = {
@@ -542,49 +934,51 @@ def limitation(prepared, stage, language):
                             "data_retrieval": "records"}.get(stage)
     if language == "hi":
         if category in {"sales", "rents", "records"}:
-            return "मैं माँगी गई शर्तों के अनुसार रिकॉर्ड की पुष्टि नहीं कर सका।"
+            return "सही रिकॉर्ड की पुष्टि के लिए कृपया प्रोजेक्ट का नाम या लेनदेन की तारीख बताएं।"
         if category == "calculation":
-            return "मैं दी गई संख्याओं से इस गणना की पुष्टि नहीं कर सका।"
+            return "सही गणना के लिए कृपया रकम और लागू अवधि की पुष्टि करें।"
         if metric == "pre_handover_rental_income":
             return ("निर्माणाधीन घर से सामान्य किराया उसके तैयार होने और कब्ज़ा मिलने से पहले नहीं मिलेगा। "
                     "अगर उससे पहले किराया चाहिए, तो समय पर किराये पर दिया जा सकने वाला तैयार घर देखें।")
         return "इस अनुरोध में पहले किस जानकारी की पुष्टि चाहिए—संपत्ति, खर्च या किसी खास समय की जानकारी?"
     if metric in {"unit_comparison", "unit_level_evidence_for_noise_liquidity_and_tenant_demand"} or plan.get("metric") == "unit_comparison":
         where = f" for {subject}" if subject else ""
-        return (f"I couldn’t complete the matched sales and lease comparison{where}. "
-                "Repeat sales and registered leases can show market activity. The exact buildings and units are "
-                "needed to check noise, time to sell and vacancy.")
+        return (f"A fair comparison{where} needs sales and leases for similar homes. "
+                "Repeat sales and registered leases show market activity. To check noise, time to sell "
+                "and vacancy, please share the building names and unit numbers.")
     if metric in {"appreciation", "resale_price_growth", "capital_appreciation", "price_growth"}:
         where = f" for {subject}" if subject else ""
-        return (f"I couldn’t verify comparable completed-home sale trends{where}. A growth comparison needs "
-                "consistent property and time cohorts. Check comparable resales and unsold supply when testing either investment case.")
+        return (f"To compare price growth{where}, we need resale prices for similar completed homes over the same period. "
+                "Also check how many comparable homes are still for sale.")
     if note := prepared.get("search_edit_note"):
         target = f" in {subject}" if subject else ""
         scope = ", ".join(prepared.get("search_edit_scope") or [])
-        filters = f" using these filters: **{scope}**." if scope else " under your revised filters."
-        return f"I couldn’t verify a currently available home{target}{filters}\n\n{note}"
+        filters = f" matching **{scope}**" if scope else " matching your revised filters"
+        return f"A dated unit listing would help confirm availability{target} for a home{filters}.\n\n{note}"
     if prepared.get("advice_kind") == "net_income_comparison":
-        return ("I couldn’t verify a net-income ranking. Compare the annual rent for equivalent units after vacancy, "
-                "then subtract service charges, maintenance and management fees. The difference in those costs can reverse the ranking.")
+        return ("A reliable net-income ranking needs the annual rent and costs for comparable homes. "
+                "Allow for vacancy, then subtract service charges, maintenance and management fees. "
+                "These costs can change which home earns more.")
     if subject and action in {"search", "project_browse", "recommend"} and category != "availability":
-        return f"I couldn’t confirm the project results for {subject} in this search."
+        return f"The project results for {subject} need a fresh check against your search criteria."
     if subject and (action == "all_in_search" or category == "availability"):
-        return (f"I couldn’t verify a match for {subject} under your requested filters. "
-                "A dated listing for the specific unit would help confirm the price and availability.")
+        return (f"A dated listing for the specific unit in {subject} would help confirm its price, "
+                "availability and fit with your requirements.")
     if subject and action == "area_comparison":
-        return (f"I couldn’t verify a comparable result for {subject}. "
-                "The comparison needs records for both areas using the same metric, property type, and period.")
+        return (f"A fair comparison for {subject} needs records covering the same measure, "
+                "property type and period in each area.")
+    target = f" for {subject}" if subject else ""
     return {
-        "availability": "I couldn’t confirm the requested unit’s availability. I would need dated confirmation for that unit and, for a viewing, an agreed time.",
-        "listing_history": "I couldn’t verify the time from first listing to sale. That requires the first listing date and completed sale date linked to the same unit.",
-        "occupancy": "I couldn’t verify the occupancy figure. It requires dated occupancy and eligible unit counts for the same properties.",
-        "document": "I couldn’t verify the requested detail. A matching official document for the exact property would help confirm it.",
-        "sales": "I couldn’t verify the recorded sales for the requested filters. A project identifier or transaction reference would help me check the exact scope.",
-        "rents": "I couldn’t verify registered leases for those filters. A building or contract reference would help narrow the lookup.",
-        "records": "I couldn’t verify the requested records. Which building or dated record should I use to check this comparison?",
-        "calculation": "I couldn’t verify the calculation with the stated assumptions. Which amounts and dates should I use as inputs?",
-        "conversation": "I couldn’t verify that detail from this conversation. Please restate the detail you want me to use.",
-    }.get(category, "I couldn’t verify an answer for this request. Which property, figure, or decision should I address first?")
+        "availability": "A dated confirmation from the agent or developer establishes whether the unit is available. A viewing also needs an agreed time.",
+        "listing_history": f"To measure time on the market{target}, we need the first listing date and completed sale date for the same unit.",
+        "occupancy": f"To calculate occupancy{target}, we need the number of occupied homes and the total eligible homes on the same date.",
+        "document": f"An official document for the exact property would help confirm the requested detail{target}.",
+        "sales": f"A project ID or transaction reference would help confirm the recorded sales{target} that match your filters.",
+        "rents": f"A building or contract reference would help confirm the registered leases{target} that match your filters.",
+        "records": f"To verify the requested records{target}, which building or dated record should I use?",
+        "calculation": "A reliable calculation depends on matching the amounts to the right period. Please confirm the figures and dates to use.",
+        "conversation": "Which earlier detail would you like me to use for this answer?",
+    }.get(category, "Which property, figure or decision should I focus on first to verify an answer for you?")
 
 
 def reconcile_recommendation_comparisons(prepared, answer):
@@ -660,16 +1054,16 @@ async def regenerate(payload, verdict, generate):
         "implications when they help, and keep simple factual answers concise. Preserve every supported fact "
         "that matters to the request. Keep the exact statistics and source methodology stated in verified receipts. "
         "Do not erase a supported answer part because a different requirement is unverifiable. "
+        "For a why question, explain possible reasons using the evidence and distinguish them from measured causes. "
         + recommendation_instruction
         + "Do not invent facts, numbers, links or actions. Return answer text only.\n"
         + json.dumps({"request": payload, "defect": _bounded(verdict, length=420)}, ensure_ascii=False)
     ) or "").strip()
 
 
-# When the judge is not satisfied, a dead-end "I couldn't verify" reply is worse for the buyer than an
-# evidence-backed answer with a caveat. Keep the answer only when the judge found the question understood,
-# the numbers and the entities/filters right, and code confirms every number appears in the recorded evidence.
+# A caveat can qualify wording or missing detail, but cannot make a disputed claim safe.
 _UNDERSTANDING_STAGES = frozenset({"question_understanding", "intent_routing", "conversation_context"})
+_CAVEAT_OK_CHECKS = frozenset({"completeness", "repetition"})
 KEEP_CAVEAT = ("\n\n_Note: this answer is drawn from the records on file, but part of its wording or scope could not be "
                "fully confirmed. Ask me to narrow it down if you need a confirmed figure._")
 
@@ -677,17 +1071,37 @@ KEEP_CAVEAT = ("\n\n_Note: this answer is drawn from the records on file, but pa
 _ALREADY_LIMITATION = re.compile(r"\s*I (?:couldn|could not|can(?:no|['’])t)|\s*I can [^.]{0,80}\bbut not\b", re.I)
 
 
+def _prepared_limitation(prepared, answer):
+    """Keep the same caveat exclusion for the reworded built-in limitations."""
+    if not prepared.get("fast_answer") or not answer.startswith(prepared["fast_answer"]):
+        return False
+    return answer.startswith((
+        "A matching project in ", "Viewings for vacant ", "Possession dates for ",
+        "To confirm the occupancy figure, first identify the report.",
+    )) or (prepared.get("evidence_limitation_metric") and answer.startswith(("To confirm ", "Availability for **")))
+
+
 def keep_with_caveat(review, prepared, answer, question) -> bool:
     from app.answers.project_facts import has_unverified_numbers
 
-    if not review or not answer or review.get("stage") in _UNDERSTANDING_STAGES:
+    if not review or not prepared or not answer or review.get("stage") in _UNDERSTANDING_STAGES:
         return False
-    if _ALREADY_LIMITATION.match(answer):  # a dead end gains nothing from a caveat
+    if _ALREADY_LIMITATION.match(answer) or _prepared_limitation(prepared, answer):
         return False
     checks = review.get("checks") or {}
-    if checks.get("numbers") == "fail" or checks.get("entities_and_constraints") == "fail":
+    if any(checks.get(key) != "pass" for key in ("facts", "faithfulness", "hallucinations")):
         return False
-    evidence = (prepared or {}).get("response_judge_evidence") or {}
+    for key in CHECKS:
+        # A missing part or a repeated line does not make supported facts wrong, whichever verdict label the
+        # judge chose: every factual, entity and number check above and below still has to pass.
+        if key in _CAVEAT_OK_CHECKS:
+            continue
+        if checks.get(key) not in ("pass", "not_applicable"):
+            return False
+    # A deterministic rejection can override the verdict without changing the model's checks.
+    if deterministic_conflicts(prepared, answer):
+        return False
+    evidence = prepared.get("response_judge_evidence") or {}
     receipts = [row for row in evidence.get("retrieval_receipts") or []
                 if row.get("data") and row.get("source") != "property_lookup_error"]
     if not receipts:

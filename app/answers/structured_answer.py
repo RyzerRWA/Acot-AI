@@ -1152,6 +1152,9 @@ def _detect_response_type(
     listings = structured_summary.get("listings") or []
     brokers = structured_summary.get("brokers") or []
 
+    if structured_summary.get("show_project_cards") and projects:
+        return "project_list"
+
     if structured_summary.get("comparison"):
         return "comparison"
 
@@ -1320,6 +1323,9 @@ def build_frontend_response(
             "transactions": _json_safe(structured_summary.get("transactions") or []),
             # A bar chart the user asked for ("show me in a bar chart"): drawn by the app from these bars.
             "chart": _json_safe(structured_summary.get("chart")),
+            # The chat's key facts (app/memory/chat_digest.py), saved with the answer so a reload restores them.
+            **({"chat_memory": _json_safe(structured_summary["chat_memory"])}
+               if structured_summary.get("chat_memory") else {}),
         },
         "meta": {
             "counts": {
@@ -1594,7 +1600,7 @@ def _is_project_browse_question(question: str | None) -> bool:
 def _filter_aware_browse_intro(question, projects, structured_summary) -> str | None:
     """Open with matching count (ready / beds / place / budget) — no Understood line."""
     from app.answers.intent_route import parse_bedrooms, parse_budget_aed, extract_place
-    from app.answers.query_rewrite import PRICE_ABOVE
+    from app.answers.query_rewrite import PRICE_ABOVE, has_exclusive_price_cap
 
     text = question or ""
     place = (
@@ -1607,8 +1613,18 @@ def _filter_aware_browse_intro(question, projects, structured_summary) -> str | 
     if asked_max is None:
         asked_max = budget
     ready = bool(re.search(r"\b(?:ready(?:\s+only)?|only\s+ready|completed)\b", text, re.I))
-    under = bool(re.search(r"\b(?:under|below|up\s+to|max(?:imum)?)\b", text, re.I))
-    above = bool(PRICE_ABOVE.search(text))
+    # Reuse the executed cap, including any operator carried over from an earlier turn.
+    cap_label = next((
+        label for label in structured_summary.get("applied_filters") or ()
+        if label.startswith(("under AED ", "at or below AED "))
+    ), None)
+    if cap_label is None and asked_max is not None:
+        if has_exclusive_price_cap(text):
+            cap_label = f"under AED {int(asked_max):,}"
+        elif not structured_summary.get("budget_miss") and PRICE_ABOVE.search(text):
+            cap_label = f"from AED {int(asked_max):,}"
+        else:
+            cap_label = f"at or below AED {int(asked_max):,}"
     # Place-only browse keeps the plain "I found N projects in X" opener.
     if not (beds or budget is not None or ready or structured_summary.get("budget_miss")):
         return None
@@ -1638,18 +1654,12 @@ def _filter_aware_browse_intro(question, projects, structured_summary) -> str | 
         ready_bit = "ready " if ready else ""
         return (
             f"I don't have recorded {ready_bit}{bed_bit}sales{where} "
-            f"under AED {int(asked_max):,} in the last 12 months.{low_bit} "
+            f"{cap_label} in the last 12 months.{low_bit} "
             f"Here are {count} related options in that range:"
         )
 
     bits.append("options" if count != 1 else "option")
-    budget_bit = ""
-    if budget is not None:
-        budget_bit = (
-            f" under AED {int(budget):,}"
-            if under or not above
-            else f" from AED {int(budget):,}"
-        )
+    budget_bit = f" {cap_label}" if cap_label else ""
     return (
         f"Here are {count} {' '.join(bits)}{where}{budget_bit} "
         "from recorded sales in the last 12 months when available:"
