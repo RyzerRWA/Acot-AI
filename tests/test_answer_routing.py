@@ -158,7 +158,7 @@ def test_browse_uses_fast_project_list():
     assert "AED 483,277" in answer
     assert "AED 840,000" in answer
     assert "Here are 1" not in answer
-    assert "- **Serenz**" in answer
+    assert "1. **Serenz**" in answer
     assert "AED 840,000" in answer
     assert "Studios to 3 bedrooms" in answer
     assert "September 2029" in answer
@@ -172,6 +172,41 @@ def test_browse_uses_fast_project_list():
         documents=[],
     )
     assert response["response_type"] == "project_list"
+
+
+def test_browse_only_labels_completion_when_status_supports_it():
+    summary = _summary([{"name": "Unknown Status", "community": "Business Bay"},
+                        {"name": "Known Status", "community": "Business Bay", "status": "Secondary Ready"}])
+    answer = _build_fast_structured_answer("Show me projects in Business Bay", summary)
+    lines = answer.splitlines()
+    unknown = lines.index("1. **Unknown Status**")
+    known = lines.index("2. **Known Status**")
+    assert "Ready (completed)" not in lines[unknown + 1]
+    assert "Price unavailable" in lines[unknown + 1]
+    assert "**Ready (completed)**" in lines[known + 2]
+
+
+def test_browse_project_details_are_grouped_under_each_numbered_name():
+    summary = _summary([
+        {"name": "First Project", "developer_name": "First Developer", "price": 1_191_835,
+         "price_kind": "recent_sale", "last_sold_on": "2026-12-02", "bedroom_min": 0, "bedroom_max": 3,
+         "handover_time": "2099-12-01"},
+        {"name": "Second Project", "developer_name": "Second Developer", "handover_time": "2099-10-01"},
+    ])
+    summary.update(project_total=200, catalog_place="Jumeirah Village Circle")
+    answer = _build_fast_structured_answer("Show me projects in Jumeirah Village Circle", summary)
+    assert "I found 200 projects in Jumeirah Village Circle. Here are 2 of them." in answer
+    assert (
+        "1. **First Project** · First Developer\n"
+        "- **Median recorded sale AED 1,191,835** (last 12 months; latest sale recorded 2026-12-02)\n"
+        "- **Bedrooms:** Studios to 3 bedrooms · **Handover December 2099**"
+    ) in answer
+    assert (
+        "2. **Second Project** · Second Developer\n"
+        "- Price unavailable\n"
+        "- Bedrooms unavailable · **Handover October 2099**"
+    ) in answer
+    assert "The median is the middle price among sales recorded over the period shown." in answer
 
 
 def test_propai_browse_says_recent_sale_not_starting_price():
@@ -199,6 +234,61 @@ def test_propai_browse_says_recent_sale_not_starting_price():
     assert "Handover May 2030" in answer or "2030" in answer
     assert "**Move-in timing:**" in answer
     assert "**Budget:** Recorded sale medians give you a price benchmark" in answer
+
+
+def test_browse_budget_intro_matches_executed_cap_and_eligible_prices(monkeypatch):
+    import run
+    from app.memory.conversation_memory import ConversationMemory
+    from app.retrieval import propai_catalog as catalog
+
+    cap = 1_375_000
+    rows = [
+        {"name": f"Tower {index}", "price": price, "price_kind": "recent_sale",
+         "bedroom_min": 2, "bedroom_max": 2}
+        for index, price in enumerate([cap - 1, cap, cap + 1])
+    ]
+    monkeypatch.setattr(catalog, "developers_in_question", lambda q: [])
+    monkeypatch.setattr(catalog, "browse_projects_near_budget", lambda *a, **kw: (rows, len(rows), None))
+    for op, expected, prices in [
+        ("lte", "at or below AED 1,375,000", [cap - 1, cap]),
+        ("lt", "under AED 1,375,000", [cap - 1]),
+    ]:
+        memory = ConversationMemory()
+        question = "I want a 2-bedroom in Motor City for AED 1,375,000 to buy."
+        memory.set_dialogue_state({
+            "action": "search", "place": "Motor City", "beds": 2, "budget_aed": cap,
+            "search_budget_operator": op, "strict_budget": True, "source_question": question,
+        })
+        turn = run._execute_search_from_state(question, memory)
+        summary = turn["structured_summary"]
+        assert [p["price"] for p in summary["projects"]] == prices
+        assert expected in summary["applied_filters"]
+        assert expected in turn["fast_answer"].splitlines()[0]
+        assert "Tower 2" not in turn["fast_answer"]
+
+
+def test_browse_budget_wording_without_applied_filters():
+    from app.answers.structured_answer import _filter_aware_browse_intro
+
+    for phrase, label in [
+        ("my budget is", "at or below"), ("up to", "at or below"),
+        ("under", "under"), ("less than", "under"), ("above", "from"),
+    ]:
+        question = f"Show projects in Dubai {phrase} AED 950,000"
+        intro = _filter_aware_browse_intro(question, [{}], {"catalog_place": "Dubai"})
+        assert f"{label} AED 950,000" in intro
+
+
+def test_budget_miss_explains_inclusive_cap_and_separates_alternatives():
+    from app.answers.structured_answer import _filter_aware_browse_intro
+
+    summary = {
+        "catalog_place": "Arjan", "budget_miss": True, "asked_max_price": 850_000,
+        "lowest_price": 875_000, "applied_filters": ["in Arjan", "at or below AED 850,000"],
+    }
+    intro = _filter_aware_browse_intro("Keep my budget and change the area", [{}], summary)
+    assert "at or below AED 850,000" in intro
+    assert "AED 875,000" in intro and "related options" in intro
 
 
 def test_budget_miss_browse_shows_closest_above():
@@ -1127,7 +1217,8 @@ def test_transaction_followup_on_listings_says_there_are_none(monkeypatch):
         ["Mayfair Tower", "Mayfair Residency"],
         {
             "sales": [
-                {"project": "Mayfair Tower", "date": "2026-10-19", "price": 1000000, "bedrooms": 1, "size_sqft": 807},
+                {"project": "Mayfair Tower", "date": "2026-10-19", "price": 1000000, "bedrooms": 1,
+                 "size_sqft": 807, "price_per_sqft": 1239.15},
                 {"project": "Mayfair Tower", "date": "2026-08-19", "price": 1100000, "bedrooms": 1, "size_sqft": 807},
                 {"project": "Mayfair Residency", "date": "2026-09-03", "price": 400000, "bedrooms": 1, "size_sqft": 298},
             ],
@@ -1137,7 +1228,10 @@ def test_transaction_followup_on_listings_says_there_are_none(monkeypatch):
     assert "Latest **3 recorded sales** for the Deyaar projects in Business Bay, newest first." in text
     assert "**Mayfair Tower**" in text
     assert "Recent Transactions" not in text
-    assert "- **2026-10-19**: AED 1,000,000, 1 bedroom, 807 sqft" in text
+    assert "| Recorded date | Project | Sale price | Bedrooms | Size (sq ft) | AED per sq ft |" in text
+    assert "| 2026-10-19 | **Mayfair Tower** | **AED 1,000,000** | 1 bedroom | 807 | 1,239.15 |" in text
+    assert "| 2026-09-03 | **Mayfair Residency** | **AED 400,000** | 1 bedroom | 298 | Not recorded |" in text
+    assert "current asking price" in text and "sample, not the total market volume" in text
     assert text.index("2026-09-03") < text.index("2026-08-19")
     # Newest project activity first (Tower 2026-10-19 beats Residency 2026-09-03).
     assert text.index("Mayfair Tower") < text.index("Mayfair Residency")
@@ -1829,10 +1923,10 @@ def test_two_area_comparison_is_built_without_a_model(monkeypatch):
     monkeypatch.setattr(ac, "_facts", fake_facts)
     answer = ac.build_area_comparison("Dubai Marina", "Business Bay")
     assert "| Factor | Dubai Marina | Business Bay |" in answer
-    assert "| Starting prices | from AED 21,132,340 | from AED 650,000 (median AED 2,828,000) |" in answer
-    assert "Business Bay has more projects for sale (15 against 1)" in answer
+    assert "| Starting prices | **from AED 21,132,340** | **from AED 650,000 (median AED 2,828,000)** |" in answer
+    assert answer.startswith("**Business Bay** has more projects for sale (15 against 1)")
     assert "%" not in answer  # The fixture has no matched price-and-rent cohort for yield.
-    assert "Summary:" in answer
+    assert "- The better choice depends on your budget" in answer
 
 
 def _broker_rows():
@@ -2259,7 +2353,7 @@ def test_broker_followup_uses_the_community_on_screen(monkeypatch):
     assert turn is not None
     assert "Jumeirah Village Circle" in turn["fast_answer"]
     assert "broker" not in turn["fast_answer"].lower()
-    assert "Here are licensed agents for Jumeirah Village Circle." in turn["fast_answer"]
+    assert "ask each about their Jumeirah Village Circle experience" in turn["fast_answer"]
     assert captured.get("place") == "Jumeirah Village Circle"
     # An explicit "top brokers" ask gets the top (Five Star) band.
     assert captured.get("band") == "top"
@@ -2298,7 +2392,7 @@ def test_broker_followup_after_yield_areas_uses_first_area(monkeypatch):
     turn = _broker_turn(question, _Memory())
     assert turn is not None
     assert "I can only show licensed agents in Dubai" not in turn["fast_answer"]
-    assert "Here are licensed agents for Dubai Marina." in turn["fast_answer"]
+    assert "ask each about their Dubai Marina experience" in turn["fast_answer"]
     assert captured.get("place") == "Dubai Marina"
 
     chips = _followup_questions({
@@ -3224,7 +3318,7 @@ def test_broker_question_with_a_place_is_not_read_as_a_name(monkeypatch):
     turn = _broker_turn("can you find me a broker for the jvc", None)
     assert seen[0].get("name") is None
     assert seen[0].get("place") == "Jumeirah Village Circle"
-    assert "Here are licensed agents for Jumeirah Village Circle." in turn["fast_answer"]
+    assert "ask each about their Jumeirah Village Circle experience" in turn["fast_answer"]
     assert "Understood:" in turn["fast_answer"]
     assert "licence" in turn["fast_answer"].lower() or "licensed" in turn["fast_answer"].lower()
 

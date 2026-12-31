@@ -58,6 +58,11 @@ class ConversationMemory:
         # Conversation turns
         # ---------------------------------------------------------
         self.turns: List[Dict[str, Any]] = []
+        # Layers 2 and 3 of the chat memory (app/memory/chat_digest.py): one line per older turn, and the
+        # user's key facts; turn_total counts every turn of this chat, not only the recent window.
+        self.older_turns: List[str] = []
+        self.key_facts: Dict[str, Any] = {}
+        self.turn_total = 0
 
         # ---------------------------------------------------------
         # Currently active entities
@@ -105,6 +110,7 @@ class ConversationMemory:
         self.pending_project_choice: Optional[Dict[str, Any]] = None
         self.pending_project_sales: Optional[Dict[str, Any]] = None
         self.pending_project_comparison: Optional[Dict[str, Any]] = None
+        self.pending_project_information: Optional[Dict[str, Any]] = None
         self.buyer_brief: Optional[Dict[str, Any]] = None
         self.buyer_context: Dict[str, Any] = {}
         self.finance_scenario: Optional[Dict[str, Any]] = None
@@ -1501,6 +1507,8 @@ Rules:
         self.last_standalone_question = (
             standalone_question
         )
+        if self.pending_project_information and self.pending_project_information["question"] != user_question:
+            self.pending_project_information = None
 
         # ---------------------------------------------------------
         # Resolve active entity.
@@ -1572,6 +1580,15 @@ Rules:
         candidates = self._extract_candidates(
             retrieval_result
         )
+
+        # A new catalog page replaces the visible selection. A detail answer
+        # about one of those projects must still preserve the whole shortlist.
+        catalog_page = (retrieval_result or {}).get("_catalog_page")
+        if catalog_page:
+            self.active_candidates = []
+            self.active_entities.update(
+                community=None, sub_community=None, project=None, developer=None,
+            )
 
         previous_candidates = list(
             self.active_candidates or []
@@ -1806,6 +1823,40 @@ Rules:
                 ),
             )
 
+        if catalog_page:
+            # A page can contain only one of several requested communities.
+            # Keep the search scope independent of the rows on this page.
+            state = self.get_dialogue_state()
+            areas = state.get("catalog_areas") or ()
+            if len(areas) > 1:
+                self.active_entities.update(community=None, sub_community=None)
+            else:
+                place = areas[0][0] if areas else state.get("place")
+                if place and place.casefold() != "dubai":
+                    self._set_entity("community", place)
+
+        # A named sale lookup can switch buildings without returning a project
+        # card. Commit its verified identity before taking the turn snapshot.
+        sale_scope = (retrieval_result or {}).get("_sales_search_scope") or {}
+        sale_key, sale_name = sale_scope.get("sale_project_key"), sale_scope.get("place")
+        identity = (retrieval_result or {}).get("_project_identity")
+        if identity:
+            sale_key, sale_name = None, None
+            if not (retrieval_result.get("structured_data") or {}).get("projects"):
+                sale_key, sale_name = identity.get("verified_sale_key"), identity.get("name")
+        if sale_key and sale_name:
+            self.active_entities["project"] = sale_name
+            if len(self.active_candidates) == 1:
+                previous = self.active_candidates[0]
+                previous_key = previous.get("verified_sale_key")
+                changed = (previous_key != sale_key if previous_key else
+                           str(previous.get("name") or "").casefold() != sale_name.casefold())
+                if previous.get("entity_type", "project") == "project" and changed:
+                    self.active_candidates = [{"entity_type": "project", "name": sale_name,
+                                               "verified_sale_key": sale_key}]
+                    for field in ("community", "sub_community", "developer"):
+                        self.active_entities[field] = None
+
         # ---------------------------------------------------------
         # Store conversation turn.
         # ---------------------------------------------------------
@@ -1828,15 +1879,37 @@ Rules:
                 turn["buyer_statements"] = buyer_statements
             if intent_attempt := retrieval_result.get("_intent_attempt"):
                 turn["intent_attempt"] = intent_attempt
+            if project_identity := retrieval_result.get("_project_identity"):
+                turn["project_identity"] = dict(project_identity)
+                previous_sale_key = self.dialogue_state.get("sale_project_key")
+                if previous_sale_key and previous_sale_key != project_identity.get("verified_sale_key"):
+                    self.set_dialogue_state({"action": "general"})
+                    self.last_sale_projects = []
             if sales_scope := retrieval_result.get("_sales_search_scope"):
                 turn["sales_search_scope"] = sales_scope
             if sale_projects := retrieval_result.get("_displayed_sale_projects"):
                 turn["displayed_sale_projects"] = sale_projects
+            if shown_agents := retrieval_result.get("_displayed_agents"):
+                # The agent cards shown this turn, so "their BRN" or "the second agent" can be answered next.
+                turn["displayed_agents"] = [dict(row) for row in shown_agents]
+            if ranked_area := retrieval_result.get("_dld_ranked_area"):
+                turn["dld_ranked_area"] = ranked_area
             if comparison := retrieval_result.get("_project_market_comparison"):
                 turn["project_market_comparison"] = comparison
-            if compared := retrieval_result.get("_compared_projects"):
+            verified_group = retrieval_result.get("_verified_project_group")
+            if verified_group:
+                self.active_candidates = [dict(row) for row in verified_group]
+                for field in ("project", "sub_community", "developer"):
+                    self.active_entities[field] = None
+                communities = {row.get("community") for row in verified_group}
+                self.active_entities["community"] = next(iter(communities)) if len(communities) == 1 else None
+                self.set_dialogue_state({"action": "general"})
+                self.last_sale_projects = []
+                self.transaction_names = None
+                self.transaction_offset = 0
+            if compared := (verified_group or retrieval_result.get("_compared_projects")):
                 turn["compared_projects"] = [{key: row[key] for key in (
-                    "id", "key", "name", "price", "price_kind", "sales_count", "community", "developer"
+                    "id", "key", "name", "price", "price_kind", "sales_count", "community", "developer", "verified_sale_key"
                 ) if key in row} for row in compared if row.get("name")]
 
         # An implicit "chart that" must not reuse an unrelated older analysis.
@@ -1845,11 +1918,16 @@ Rules:
             self.set_dialogue_state({"action": "general"})
 
         self.turns.append(turn)
+        self.turn_total = int(getattr(self, "turn_total", 0) or 0) + 1
 
         # ---------------------------------------------------------
-        # Keep memory bounded.
+        # Keep memory bounded: turns leaving the recent window are
+        # kept as one line each (chat_digest), not lost.
         # ---------------------------------------------------------
         if len(self.turns) > self.MAX_TURNS:
+            from app.memory.chat_digest import fold_dropped
+
+            fold_dropped(self, self.turns[: -self.MAX_TURNS])
             self.turns = self.turns[
                 -self.MAX_TURNS :
             ]
@@ -1864,6 +1942,9 @@ Rules:
         """
 
         self.turns.clear()
+        self.older_turns = []
+        self.key_facts = {}
+        self.turn_total = 0
 
         self.active_entities = {
             "city": None,
@@ -1882,6 +1963,7 @@ Rules:
         self.pending_project_choice = None
         self.pending_project_sales = None
         self.pending_project_comparison = None
+        self.pending_project_information = None
         self.buyer_brief = None
         self.buyer_context = {}
         self.finance_scenario = None

@@ -14,6 +14,69 @@ CALCULATIONS = ('typed_gross_yield', 'typed_noi', 'typed_unit_price', 'typed_com
 SUBJECT_TYPES = ('shown_projects', 'named_project', 'area', 'unspecified')
 
 
+@dataclass(frozen=True)
+class TurnContract:
+    """One attempt's requested work. Only executor receipts can supply facts."""
+    action: str | None
+    subject: str | None
+    operations: tuple[str, ...]
+    metrics: frozenset[str]
+    sources: frozenset[str]
+    constraints: tuple[tuple, ...]
+    positions: tuple[int, ...]
+
+    @classmethod
+    def from_plan(cls, plan):
+        # Invalid plans also produce a reviewed clarification. Do not raise
+        # while describing a schema error or invent an executed operation.
+        def items(value):
+            return value if isinstance(value, (list, tuple)) else ()
+
+        steps = [plan, *(s for s in items(plan.get("actions")) if isinstance(s, dict))]
+        return cls(
+            plan.get("requested_action"), plan.get("subject"),
+            tuple(s["requested_action"] for s in steps[1:] if s.get("requested_action"))
+            or tuple(filter(None, (plan.get("requested_action"), *items(plan.get("secondary_actions"))))),
+            frozenset(m for s in steps for m in [s.get("requested_metric"), *items(s.get("requested_metrics"))]
+                      if isinstance(m, str) and m),
+            frozenset(v for s in steps for v in items(s.get("evidence_sources")) if isinstance(v, str)),
+            tuple((c.get("field"), c.get("operation"), c.get("value"))
+                  for c in items(plan.get("constraints")) if isinstance(c, dict)),
+            tuple(items(plan.get("result_positions"))),
+        )
+
+    @property
+    def needs_leases(self):
+        from app.answers.analytical_context import RENT_COMPARISON_FIELDS
+        return "leases" in self.sources or bool(self.metrics & RENT_COMPARISON_FIELDS)
+
+    @property
+    def requires_displayed_projects(self):
+        return self.subject == "shown_projects" or (
+            self.action == "project_comparison" and bool(self.positions))
+
+    def evidence_status(self, prepared):
+        """Keep per-action outcomes and per-key gaps distinct from raw SQL hits."""
+        coverage = prepared.get("requested_action_coverage") or ()
+        slots = [{"action": item["action"], "status": item.get("status", "unverified")}
+                 for item in coverage if item.get("action")]
+        if not slots and self.action:
+            slots = [{"action": self.action, "status": prepared.get("action_status", "rendered")}]
+        leases = prepared.get("project_search_leases") or {}
+        missing = list(self.operations)
+        for item in slots:
+            if item["action"] in missing and item["status"] in {"verified", "rendered"}:
+                missing.remove(item["action"])
+        return {
+            "operations": slots, "requested_metrics": sorted(self.metrics),
+            "lease_status_by_project": [
+                {"key": row.get("key"), "status": row.get("lease_status")}
+                for row in leases.get("rows") or ()
+            ],
+            "missing_operations": missing,
+        }
+
+
 def normalize_subject(decision):
     """Recover a displaced category only from an independently typed target."""
     subject = decision.get('subject')
@@ -40,11 +103,69 @@ def normalize_subject(decision):
     return decision
 
 
+def buyer_search_scope(question, decision):
+    """Bind a buyer statement's grounded search fields without editing the saved brief."""
+    from app.answers.buyer_context import apply_updates
+    from app.answers.intent_route import _BED_NAMED, _property_type_from_text, parse_budget_aed
+    from app.answers.query_rewrite import has_exclusive_price_cap
+
+    edits = decision.get('constraints') or []
+    updates = decision.get('buyer_updates') or []
+    grounded, _ = apply_updates({}, question, updates)
+    cap = decision.get('budget_aed')
+    # A personal ceiling is usable as the search cap only when both values agree.
+    # Do not replace a separate price filter, an all-in limit or an optional preference.
+    explicit_cap = (decision.get("requested_action") == "search" and not decision.get("buyer_context_hypothetical")
+                    and any(e.get("field") == "personal_budget_aed" for e in edits)
+                    and not any(e.get("field") == "all_in" for e in edits)
+                    and not re.search(r"\ball[- ]in\b|\b(?:including|inclusive of)\b.*\b(?:fees|costs)\b", question, re.I)
+                    and parse_budget_aed(question) == cap)
+    bind_cap = (cap is not None and (cap == grounded.get('budget_aed', {}).get('value') or explicit_cap)
+                and not any(e.get('field') in {'budget_aed', 'all_in'} for e in edits)
+                and 'budget_basis' not in grounded and decision.get('purpose') != 'rental_home')
+    text = decision.get('canonical_question') or question
+    # A bedroom count alone is not evidence of a property type.
+    inferred_type = (decision.get('task_relation') == 'new' and 'property_type' not in grounded
+                     and not _property_type_from_text(text) and not _property_type_from_text(question)
+                     and any(isinstance(u, dict) and u.get('field') == 'property_type' and u.get('operation') == 'set'
+                             and _BED_NAMED.fullmatch((u.get('quote') or '').strip()) for u in updates))
+    filters = []
+    for edit in edits:
+        field, op = edit.get('field'), edit.get('operation')
+        if inferred_type and field == 'property_type' and op == 'set':
+            continue
+        # Purpose describes the buyer, not a catalog eligibility filter.
+        if field == 'purpose' and op == 'set' and edit.get('value') == decision.get('purpose'):
+            continue
+        if (bind_cap and field == 'personal_budget_aed' and op in {'set', 'lt', 'lte'}
+                and str(edit.get('value')) == str(cap)):
+            if op == 'set':
+                op = 'lt' if has_exclusive_price_cap(text) else 'lte'
+            edit = {**edit, 'field': 'budget_aed', 'operation': op}
+        filters.append(edit)
+    result = {**decision, 'constraints': filters}
+    if inferred_type:
+        result['home_type'] = None
+        result['entities'] = [e for e in decision.get('entities') or []
+                              if not (e.get('kind') == 'property_type' and e.get('role') == 'target')]
+    return result
+
+
+_AREA_MARKET_ACTIONS = frozenset({'area_market', 'area_comparison', 'area_rank', 'rent_stat', 'market_evidence'})
+
+
 def _invalid_metric_ids(decision):
     from app.answers.plan_scope import PROJECT_RECORD_METRICS
 
     values = decision.get('requested_metrics')
-    return values is not None and (not isinstance(values, list) or any(value not in PROJECT_RECORD_METRICS for value in values))
+    metrics = set(PROJECT_RECORD_METRICS)
+    if decision.get('requested_action') in {'calculate', *_AREA_MARKET_ACTIONS}:
+        # The planner schema offers these ids for every action; area market questions (yield, rent) use them too.
+        from app.answers.finance_calc import _RENTAL_RETURN_METRICS
+
+        metrics.update(_RENTAL_RETURN_METRICS - {None})
+    return values is not None and (not isinstance(values, list)
+                                   or any(not isinstance(value, str) or value not in metrics for value in values))
 
 
 def _norm(value):
@@ -66,6 +187,18 @@ def plan_contract_issues(question, decision, allowed_actions, allowed_routes):
     subject = normalize_subject(decision).get('subject')
     invalid_subject = subject is not None and subject not in SUBJECT_TYPES
     actions = decision.get('actions')
+    primary = decision.get('requested_action')
+    secondary = decision.get('secondary_actions') or []
+    declared = {action for action in (primary, *secondary) if isinstance(action, str) and action in allowed_actions}
+    leaves = {item.get('requested_action') for item in actions or ()
+              if isinstance(item, dict) and isinstance(item.get('requested_action'), str)} if isinstance(actions, list) else set()
+    missing = declared - leaves if secondary else set()
+    # Existing executors can answer these shared-evidence requests from the primary plan.
+    shared_count = (declared == {'sales_count', 'sales_stat'} and len(leaves) == 1 and primary in missing)
+    shared_scope_confirmation = (primary in {'search', 'project_browse', 'all_in_search'} and missing <= {primary, 'recall'}
+                                 and any(item.get('kind') == 'constraint' for item in decision.get('deliverables') or ()
+                                         if isinstance(item, dict)))
+    missing_actions = bool(missing and not (shared_count or shared_scope_confirmation))
     # Explicit independent sentence boundaries are a strong completeness signal.
     # This is not a generic sentence splitter: explanatory sentences and dependent
     # steps need not be separate operations. The planner still owns the semantics.
@@ -83,6 +216,8 @@ def plan_contract_issues(question, decision, allowed_actions, allowed_routes):
             issues.append('displayed_project_rank_without_metric')
         if independent:
             issues.append('missing_independent_actions')
+        if missing_actions:
+            issues.append('missing_declared_actions')
         return tuple(issues)
     if not isinstance(actions, list):
         return ('invalid_action_list',)
@@ -90,6 +225,8 @@ def plan_contract_issues(question, decision, allowed_actions, allowed_routes):
     issues = ['invalid_subject_type'] if invalid_subject else []
     if _invalid_metric_ids(decision):
         issues.append('invalid_metric_ids')
+    if missing_actions:
+        issues.append('missing_declared_actions')
     seen = {}
     for index, item in enumerate(actions, 1):
         if not isinstance(item, dict):
@@ -109,8 +246,10 @@ def plan_contract_issues(question, decision, allowed_actions, allowed_routes):
                 issues.append('invalid_action_dependency')
             else:
                 source = actions[dependency - 1]
-                if (action != 'project_comparison' or subject != 'shown_projects'
-                        or not isinstance(source, dict) or source.get('requested_action') != 'search'):
+                source_action = source.get('requested_action') if isinstance(source, dict) else None
+                compatible = (action in {'project_comparison', 'recommend'}
+                              and source_action in {'search', 'recommend'})
+                if subject != 'shown_projects' or not compatible:
                     issues.append('incompatible_action_dependency')
         if not isinstance(action, str) or action not in allowed_actions or action == 'clarify':
             issues.append('unsupported_subaction')
@@ -124,7 +263,7 @@ def plan_contract_issues(question, decision, allowed_actions, allowed_routes):
             key = (action, _norm(quote))
             # The existing action normalizer deduplicates action + quote.
             # Never allow that to silently erase different metrics or scopes.
-            signature = {k: item.get(k) for k in ('place','project','requested_metric','requested_metrics','metric','beds','budget_aed','ready','home_type','months','month','year','record_limit','stat','sale_order','constraints','entities','calculation','operands','information_source','task_relation','scope','evidence_sources','qualifiers','timing','attribute','include_typical','developer','subject','depends_on')}
+            signature = {k: item.get(k) for k in ('place','project','requested_metric','requested_metrics','metric','beds','budget_aed','ready','home_type','months','month','year','record_limit','result_page','result_positions','result_mode','stat','sale_order','constraints','entities','calculation','operands','information_source','task_relation','scope','evidence_sources','qualifiers','timing','attribute','include_typical','developer','subject','depends_on')}
             if key in seen and seen[key] != signature:
                 issues.append('conflicting_duplicate_subactions')
             seen[key] = signature
@@ -164,6 +303,52 @@ _ROLES = {
 
 def _decimal(value):
     return Decimal(str(value).replace(',', ''))
+
+
+_AREA_FIELDS = frozenset({"area_sqft", "size_sqft", "area", "unit_area", "area_sqm", "size_sqm"})
+
+
+def _merge_rate_and_area(question, operands, family):
+    """A per-area charge and the area given as two operands ("AED 15 per sq ft" + "750 sq ft") become the one
+    cost the buyer stated, quoted verbatim from rate to area. Anything else is left exactly as planned."""
+    if family != 'typed_noi':
+        return operands
+    rates = [op for op in operands if isinstance(op, dict) and re.search(r"rate|per_sq|psf", str(op.get('field') or ''))]
+    areas = [op for op in operands if isinstance(op, dict) and op.get('field') in _AREA_FIELDS]
+    if len(rates) != 1 or len(areas) != 1:
+        return operands
+    text = ' '.join(unicodedata.normalize('NFKC', str(question or '')).split())
+    folded = text.casefold()
+    start = folded.find(_norm(rates[0].get('basis')))
+    end = folded.find(_norm(areas[0].get('basis')), max(start, 0))
+    if start < 0 or end < 0 or end - start > 90:
+        return operands
+    span = text[start:end + len(_norm(areas[0].get('basis')))]
+    product = _per_area_product(span)
+    if product is None:
+        return operands
+    merged = {'field': 'annual_operating_costs', 'basis': span, 'value': float(product)}
+    return [op for op in operands if op is not rates[0] and op is not areas[0]] + [merged]
+
+
+_PER_AREA_COST_FIELDS = frozenset({"annual_operating_costs", "service_charge", "annual_service_charge"})
+_AREA_UNIT = r"(?:sq\.?\s*ft|sqft|square\s+f(?:ee|oo)t|sq\.?\s*m|sqm|square\s+met(?:re|er)s?)"
+
+
+def _per_area_product(text):
+    """Rate × area when one clause states both: "AED 15 per sq ft ... 750 sq ft" (same unit), else None."""
+    text = str(text or "")
+    rate = re.search(r"(?:aed\s*)?(\d[\d,]*(?:\.\d+)?)\s*(?:aed\s*)?(?:per|/|a)\s*(" + _AREA_UNIT + r")", text, re.I)
+    if not rate:
+        return None
+    rest = text[:rate.start()] + " " + text[rate.end():]
+    areas = re.findall(r"(\d[\d,]*(?:\.\d+)?)\s*(" + _AREA_UNIT + r")", rest, re.I)
+    if len(areas) != 1:
+        return None
+    unit = lambda u: "m" if re.search(r"m(?:et|$)|sqm|sq\.?\s*m", u, re.I) else "ft"
+    if unit(areas[0][1]) != unit(rate.group(2)):
+        return None
+    return _decimal(rate.group(1)) * _decimal(areas[0][0])
 
 
 def _grounded_span(question, span):
@@ -312,7 +497,7 @@ def typed_calculation(question, decision):
         return CalculationResult(None, 'metric_mismatch')
     if re.search(r'\d(?:[\d,.]*)(?:\s*(?:m|k|million|thousand))?\s+(?:or|to)\s+(?:AED\s*)?\d', question or '', re.I):
         return CalculationResult(None, 'ambiguous_amount_range')
-    operands = decision.get('operands') or []
+    operands = _merge_rate_and_area(question, decision.get('operands') or [], family)
     allowed = {
         'typed_gross_yield': {'purchase_price','annual_rent','monthly_rent'},
         'typed_noi': {'purchase_price','annual_collected_rent','annual_operating_costs','acquisition_fees'},
@@ -323,6 +508,19 @@ def typed_calculation(question, decision):
     normalized = _norm(question)
     inputs = _scenario_inputs(normalized)
     clauses = [c.strip() for c in re.split(r'[.!?;।](?!\d)|,(?!\d)|\b(?:and|और)\b', inputs) if c.strip()]
+    if family == 'typed_gross_yield':
+        # A short operand quote can omit its role. Split joined receipts only
+        # when each side independently establishes a different, complete role.
+        receipts = []
+        for clause in clauses:
+            parts = re.split(r'\s+with\s+', clause)
+            if len(parts) == 2:
+                roles = [{key for key in allowed if _parse(key, part) is not None} for part in parts]
+                if all(len(keys) == 1 for keys in roles) and 'purchase_price' in (roles[0] ^ roles[1]):
+                    receipts.extend(parts)
+                    continue
+            receipts.append(clause)
+        clauses = receipts
     conditional_income = set()
 
     def bind(field, text):
@@ -342,15 +540,18 @@ def typed_calculation(question, decision):
     try:
         for op in operands:
             field, basis, value = op.get('field'), op.get('basis'), op.get('value')
+            parse_field = field
+            if field == 'annual_rent' and field not in allowed and 'annual_collected_rent' in allowed:
+                field = 'annual_collected_rent'  # the same stated yearly rent; it is read as the buyer's rent
             span = _norm(basis)
             if (field not in allowed or field in observed or not span or type(value) not in {int,float}):
                 return CalculationResult(None, 'unverified_or_conflicting_operand')
             anchored = _grounded_span(normalized, span)
-            parsed = bind(field, basis) if anchored else None
+            parsed = bind(parse_field, basis) if anchored else None
             # Reconstruct a source receipt from the original text when the model
             # quoted only a number or translated the operand. Never trust the
             # translated role or a model-generated numeric value by itself.
-            candidates = [(c, n) for c in clauses if (n := bind(field, c)) is not None]
+            candidates = [(c, n) for c in clauses if (n := bind(parse_field, c)) is not None]
             if len({n for _, n in candidates}) > 1:
                 return CalculationResult(None, 'conflicting_source_operands')
             if parsed is None:
@@ -363,13 +564,26 @@ def typed_calculation(question, decision):
                 if (not candidates and not (_ANNUAL.search(role_basis) or _MONTHLY.search(role_basis))
                         and _parse('annual_rent', 'annual ' + role_basis) == _decimal(value)):
                     continue  # The amount is grounded. Its period still needs confirmation.
+            if parsed is None and anchored and (at := normalized.find(span)) >= 0:
+                # The quote may stop short of its role word ("rent it for | AED 85,000 a year"): read the few words
+                # just before the same span in the buyer's own text. The amount itself must still match exactly.
+                lead = normalized[max(0, at - 24):at]
+                lead = re.split(r"\d[\d,.]*\s*(?:m|k|million|thousand)?\b", lead)[-1]  # no other amount
+                if (near := bind(parse_field, lead + span)) is not None and near == _decimal(value):
+                    parsed = near
+            if parsed is None and anchored and field in _PER_AREA_COST_FIELDS:
+                # "AED 15 per sq ft ... on 750 sq ft": the cost is rate × area, both written by the buyer.
+                product = _per_area_product(basis)
+                if product is not None and product == _decimal(value):
+                    parsed = product
+                    candidates = [(c, n) for c, n in candidates if not (span in _norm(c) or _norm(c) in span)]
             if (parsed is None or not parsed.is_finite() or not _decimal(value).is_finite() or parsed != _decimal(value)
                     or abs(parsed) > Decimal('1e12') or any(span in t or t in span for t in spans)
                     or any(n != parsed for _, n in candidates)):
                 return CalculationResult(None, 'unverified_or_conflicting_operand')
             observed[field] = parsed
             spans.append(span)
-            if _parse(field, span) is None:
+            if _parse(parse_field, span) is None:
                 conditional_income.add(field)
     except (InvalidOperation, TypeError, AttributeError, ValueError, OverflowError):
         return CalculationResult(None, 'unverified_or_conflicting_operand')

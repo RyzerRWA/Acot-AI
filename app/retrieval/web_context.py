@@ -7,7 +7,9 @@ never disagree. Any failure returns None and the caller answers from the databas
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -31,10 +33,45 @@ _PROMPT = (
 
 
 def _load() -> dict:
+    """Load cache; recover if two writers concatenated JSON objects."""
     try:
-        return json.loads(_CACHE_FILE.read_text())
-    except (OSError, ValueError):
+        raw = _CACHE_FILE.read_text(encoding="utf-8")
+    except OSError:
         return {}
+    if not raw.strip():
+        return {}
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        pass
+    # Concurrent saves can leave objectAobjectB — keep the newest entry per key.
+    dec = json.JSONDecoder()
+    idx = 0
+    merged: dict = {}
+    try:
+        while idx < len(raw):
+            while idx < len(raw) and raw[idx].isspace():
+                idx += 1
+            if idx >= len(raw):
+                break
+            obj, end = dec.raw_decode(raw, idx)
+            idx = end
+            if not isinstance(obj, dict):
+                continue
+            for key, value in obj.items():
+                if not (isinstance(value, list) and len(value) >= 2):
+                    continue
+                prev = merged.get(key)
+                try:
+                    ts = float(value[0] or 0)
+                except (TypeError, ValueError):
+                    ts = 0.0
+                if prev is None or ts >= float(prev[0] or 0):
+                    merged[key] = value
+    except ValueError:
+        return {}
+    return merged
 
 
 _CACHE: dict[str, list] = _load()
@@ -42,9 +79,20 @@ _CACHE: dict[str, list] = _load()
 
 def _save() -> None:
     try:
+        _CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
         tmp = _CACHE_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(dict(_CACHE)))
-        tmp.replace(_CACHE_FILE)
+        # Exclusive create avoids two processes appending via the same temp name.
+        payload = json.dumps(dict(_CACHE), ensure_ascii=False)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        if hasattr(os, "O_BINARY"):
+            flags |= os.O_BINARY
+        fd = os.open(tmp, flags, 0o644)
+        try:
+            os.write(fd, payload.encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, _CACHE_FILE)
     except (OSError, RuntimeError) as exc:
         print(f"Web profile cache not saved: {exc}")
 
@@ -138,6 +186,10 @@ _PUBLIC_PROMPT = (
     "You are ACOT, a Dubai real estate assistant. Our own platform data (DLD registers and our project catalogue) "
     "could not answer this question, so search the web and answer it from public sources: {question}\n"
     "Answer first in one direct sentence, then up to 5 short bullets with real names and specifics. Under 160 words. "
+    "Keep the requested property type, project, unit type and price limit. Omit ambiguous substitutes. "
+    "Keep each figure with its actual source, including in the opening sentence. Never extend an official "
+    "range with an advertised figure. For layouts, distinguish interior space from total area including "
+    "outdoor space. An advert is a lead to check, not confirmation that a unit is still available. "
     "Give each figure's date when known and say only whether it comes from the developer, a government body or an "
     "advertised listing. Never name websites, portals, domains or URLs and never list sources in the text. The reader "
     "cannot click anything in your text: never write link text such as 'here', 'Download' or 'Open the PDF'; if a "
@@ -147,9 +199,23 @@ _PUBLIC_PROMPT = (
 )
 
 
-def public_answer(question: str) -> dict | None:
-    """Last resort when our records cannot answer: a cited public web answer, cached a day per wording."""
+_KNOWN_PROMPT = (
+    "\nOur records already answered part of it: {known}\nAnswer only what that leaves open. Do not repeat, "
+    "restate or contradict those facts."
+)
+
+
+def public_answer(question: str, known: str | None = None) -> dict | None:
+    """Last resort when our records cannot answer: a cited public web answer, cached a day per wording.
+    `known` is what our records already established; the search then covers only the rest."""
     text = re.sub(r"[^a-z0-9 ]+", "", str(question or "").lower()).strip()
     if not text:
         return None
-    return _search(f"P3:{' '.join(text.split())}", _PUBLIC_PROMPT.format(question=question), 86400)
+    from app.answers.regulations import facts_block, relevant_facts
+
+    prompt = facts_block(relevant_facts(question)) + _PUBLIC_PROMPT.format(question=question)
+    key = f"P5:{' '.join(text.split())}"
+    if known and known.strip():
+        prompt += _KNOWN_PROMPT.format(known=known.strip())
+        key += f"|{hashlib.sha256(known.strip().encode()).hexdigest()[:16]}"
+    return _search(key, prompt, 86400)

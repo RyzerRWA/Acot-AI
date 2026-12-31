@@ -93,7 +93,8 @@ def test_sales_clarification_keeps_the_requested_action_when_no_area_can_be_veri
     ("International City, phase 3.", "en"),
     ("इंटरनेशनल सिटी फेज थ्री।", "hi"),
 ])
-def test_spoken_place_reply_completes_transaction_clarification(monkeypatch, subject, language):
+@pytest.mark.parametrize("chat_judge", [None, "PASS"], indirect=True)
+def test_spoken_place_reply_completes_transaction_clarification(monkeypatch, subject, language, chat_judge):
     place = "International City Phase 3"
     memory = ConversationMemory(None)
     memory.set_dialogue_state({"action": "area_market", "place": place})
@@ -114,11 +115,15 @@ def test_spoken_place_reply_completes_transaction_clarification(monkeypatch, sub
     async def replay():
         first = await run.ask_acot("Uh what are the recent transaction details?", components)
         assert "area or project" in first["answer"].lower()
+        if chat_judge is not None:
+            assert chat_judge == [first["answer"]]
         assert memory.get_dialogue_state()["pending_action"] == "sales_list"
         assert not calls
         return await run.ask_acot(subject, components, language=language)
 
     answer = asyncio.run(replay())
+    if chat_judge is not None:
+        assert len(chat_judge) == 2 and chat_judge[-1] == answer["answer"]
     assert answer["data"]["transactions"] == [sale]
     assert not answer["data"]["projects"]
     assert place in answer["answer"] and "AED 575,000" in answer["answer"]
@@ -200,6 +205,7 @@ def test_recent_window_defaults_and_explicit_history():
     from app.answers.sales_window import sales_window
 
     assert sales_window("i want recent sales") == {"months": 12}
+    assert sales_window("sales from the last day") == {}
     assert sales_window("recent sales over the last 4 months") == {"months": 4}
     assert sales_window("sales in November 2026") == {"year": 2026, "month": 11}
     assert sales_window("sales in 2009") == {"year": 2009}

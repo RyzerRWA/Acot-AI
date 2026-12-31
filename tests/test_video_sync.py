@@ -141,7 +141,7 @@ class VideoSyncTests(unittest.TestCase):
             with (
                 patch.object(renderer, "_download_image", return_value=photo),
                 patch.object(renderer, "_broker_photo", return_value=Image.new("RGB", (300, 300), "#973728")) as profile,
-                patch("app.Viedo_generation.luma.animate_photos", return_value={}),
+                patch("app.Viedo_generation.grok.animate_photos", return_value={}),
                 patch.dict(os.environ, {"VIDEO_PRESENTER_ENABLED": "false"}),
             ):
                 out = renderer.render(

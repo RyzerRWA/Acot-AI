@@ -174,10 +174,6 @@ def _edit_distance(left: str, right: str, limit: int = 2) -> int:
     return previous[-1]
 
 
-def _within_one_or_two_edits(left: str, right: str) -> bool:
-    return _edit_distance(left, right) <= 2
-
-
 def _word_stem(word: str) -> str:
     if word.endswith("ies") and len(word) > 4:
         return word[:-3] + "y"
@@ -424,22 +420,6 @@ def comparison_pair(question: str):
         ):
             return None
     return left, right
-
-
-def asks_one_fact(question: str) -> bool:
-    """True when the question asks for one field rather than a browse list."""
-
-    text = (question or "").lower()
-    if not text or re.search(r"\b(?:compare|versus|vs|list|show me all)\b", text):
-        return False
-    return bool(
-        re.search(
-            r"\b(?:price|rent|rental|bedroom|bedrooms|size|sqft|"
-            r"handover|developer|furnished|furnishing)\b",
-            text,
-        )
-        and re.search(r"\b(?:what|whats|what's|how much|when|who)\b", text)
-    )
 
 
 def asks_for_listings(question: str) -> bool:

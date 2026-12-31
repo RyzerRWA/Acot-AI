@@ -102,6 +102,22 @@ def mentioned_area(question: str) -> str | None:
 _official: dict[str, str | None] = {}
 
 
+def _siblings(label: str, level: str) -> list[str]:
+    """A master's other stored DLD label (DUBAI HILLS ESTATE also files sales as DUBAI HILLS)."""
+    from app.retrieval.propai_catalog import master_siblings
+
+    return master_siblings(label) if level == "master" else []
+
+
+def _match(label: str, level: str) -> str:
+    return "= any(%s::text[])" if _siblings(label, level) else "= upper(%s)"
+
+
+def _param(label: str, level: str):
+    siblings = _siblings(label, level)
+    return [str(label).upper(), *siblings] if siblings else label
+
+
 def official_area(name: str) -> str | None:
     """The sales-data area for a popular name: Dubai Marina -> MARSA DUBAI, JVC -> AL BARSHA SOUTH FOURTH."""
     # shortcut: cached per process, about 1.5 s on first use of a name; precompute the map if it gets slow.
@@ -116,14 +132,44 @@ def official_area(name: str) -> str | None:
     return _official[name]
 
 
-def market_signals(official: str) -> dict | None:
-    """Compute area metrics from recorded sales and registered rents."""
+def community_market_signals(place: str) -> dict | None:
+    """Keep the requested geographic level for both sides of a market summary."""
+    from app.retrieval.propai_catalog import canonical_area_name, exact_sales_area
+
+    scope = exact_sales_area(place)
+    if not scope:
+        # Some catalogue keys append the registered abbreviation to the full name.
+        # Only accept a full catalogue match, never a suffix alone.
+        canonical = canonical_area_name(place)
+        for short, full in ALIASES.items():
+            if len(short) <= 4 and full.casefold() == canonical.casefold():
+                match = exact_sales_area(f"{canonical} - {short}")
+                if match and match[1] == "master":
+                    scope = match
+                    break
+    return market_signals(scope)
+
+
+def market_signals(official: str | tuple[str, str] | None) -> dict | None:
+    """Accept a resolved catalogue scope or a legacy explicit registry district."""
+    from app.retrieval.propai_catalog import _CATALOG_LABELS, _REGISTERED_SALE_MASTERS
+
+    if not official:
+        return None
+    label, level = (official, "area") if isinstance(official, str) else official
+    column = {"master": "master_project_prop_ai", "area": "area_name_prop_ai"}.get(level)
+    if not column:
+        return None
+    mapped = _CATALOG_LABELS.get(label.casefold())
+    if mapped and mapped[1] == level:
+        label = mapped[0]
+    sale_label = _REGISTERED_SALE_MASTERS.get(label.casefold(), label) if level == "master" else label
     rows = fetch(
         f"""
         with sales as (
             select instance_date, sale_price, price_per_sqft, property_sub_type_en, development_status
             from public.propai_sales
-            where upper(area_name_prop_ai) = upper(%s) and {CLEAN_SALE}
+            where upper({column}) {_match(sale_label, level)} and {CLEAN_SALE}
               and instance_date >= current_date - interval '48 months'
         ), recent as (
             select * from sales where instance_date >= current_date - interval '12 months'
@@ -147,19 +193,30 @@ def market_signals(official: str) -> dict | None:
             (select percentile_cont(0.5) within group (order by sale_price)::float8 from recent
              where property_sub_type_en = 'Flat' and development_status = 'Existing'
              having count(*) >= 30) as median_price,
+            (select percentile_cont(0.5) within group (order by price_per_sqft)::float8 from recent
+             where property_sub_type_en = 'Flat' and development_status = 'Existing' and price_per_sqft > 0
+             having count(*) >= 30) as median_price_psf,
             (select percentile_cont(0.5) within group (order by annual_amount)::float8
              from public.propai_rents
-             where upper(area_name_prop_ai) = upper(%s) and property_type = 'Apartment'
+             where upper({column}) {_match(label, level)} and property_type = 'Apartment'
                and deleted_at is null and coalesce(outlier_flag, '') <> 'True' and annual_amount > 0
                and contract_start_date between current_date - interval '12 months' and current_date
              having count(*) >= 30) as median_rent,
+            (select percentile_cont(0.5) within group (order by rent_per_sqft)::float8
+             from public.propai_rents
+             where upper({column}) {_match(label, level)} and property_type = 'Apartment'
+               and deleted_at is null and coalesce(outlier_flag, '') <> 'True' and annual_amount > 0
+               and rent_per_sqft > 0
+               and contract_months between 11 and 13 and units_in_contract = 1
+               and contract_start_date between current_date - interval '12 months' and current_date
+             having count(*) >= 30) as median_rent_psf,
             (select percentile_cont(0.5) within group (order by price_per_sqft)::float8
              from growth_sample where current_window having count(*) >= 30) as current_flat_psf,
             (select percentile_cont(0.5) within group (order by price_per_sqft)::float8
              from growth_sample where not current_window having count(*) >= 30) as old_flat_psf,
             extract(year from current_date)::int as current_year
         """,
-        (official, official),
+        (_param(sale_label, level), _param(label, level)),
     )
     row = rows[0] if rows else {}
     if not row.get("sales"):
@@ -169,6 +226,7 @@ def market_signals(official: str) -> dict | None:
         return round(100 * (now / before - 1), 1) if now and before else None
 
     rent, price = row.get("median_rent"), row.get("median_price")
+    rent_psf, price_psf = row.get("median_rent_psf"), row.get("median_price_psf")
     current, old = row.get("current_flat_psf"), row.get("old_flat_psf")
     growth = round(100 * ((current / old) ** (1 / 3) - 1), 1) if current and old else None
     year = row["current_year"]
@@ -177,7 +235,7 @@ def market_signals(official: str) -> dict | None:
         "price_psf_change_pct": change(row.get("psf"), row.get("prev_psf")),
         "sales_12m": row["sales"],
         "sales_change_pct": change(row["sales"], row.get("prev_sales")),
-        "gross_yield_pct": round(100 * rent / price, 1) if rent and price else None,
+        "gross_yield_pct": round(100 * rent_psf / price_psf, 1) if rent_psf and price_psf else None,
         "growth_3y_pct": growth,
         "growth_years": (year - 3, year) if growth is not None else None,
     }
@@ -200,7 +258,7 @@ def appreciation_evidence(place: str) -> dict:
             select instance_date, price_per_sqft,
                    instance_date >= current_date - interval '12 months' as recent
             from public.propai_sales
-            where upper(btrim({column})) = upper(%s) and {CLEAN_SALE}
+            where upper(btrim({column})) {_match(label, level)} and {CLEAN_SALE}
               and property_sub_type_en = 'Flat' and development_status = 'Existing'
               and price_per_sqft > 0
               and instance_date between current_date - interval '24 months' and current_date
@@ -214,7 +272,7 @@ def appreciation_evidence(place: str) -> dict:
             current_date::date as window_end
         from sample
         """,
-        (label,),
+        (_param(label, level),),
     )
     row = rows[0] if rows else {}
     current, previous = row.get("recent_median"), row.get("previous_median")
@@ -324,12 +382,12 @@ def _conclusion(a: str, b: str, fa: dict, fb: dict) -> list[str]:
         wins[a if fa["rent_median"] < fb["rent_median"] else b].append("the lower typical rent")
     if fa["listings"] != fb["listings"]:
         wins[a if fa["listings"] > fb["listings"] else b].append("more registered rental contracts")
-    parts = [f"{name} has {' and '.join(items)}" for name, items in wins.items() if items]
+    parts = [f"**{name}** has {' and '.join(items)}" for name, items in wins.items() if items]
     if parts:
         lines.append(". ".join(parts) + ".")
     thin = [n for n, f in ((a, fa), (b, fb)) if f["projects"] < 3 and f["listings"] < 5]
     if thin:
-        lines.append(f"Few transactions are recorded in {' and '.join(thin)}.")
+        lines.append(f"The available figures for {' and '.join(thin)} cover few projects and rental contracts.")
     lines.append("The better choice depends on your budget, whether you want to buy off-plan or rent, "
                  "and your investment strategy. These are historical market figures.")
     return lines
@@ -339,12 +397,12 @@ def build_area_comparison(a: str, b: str) -> str:
     fa, fb = _facts(a), _facts(b)
     rows = list(zip(_cells(fa), _cells(fb)))
 
-    out = [f"{a} vs {b}", "", f"| Factor | {a} | {b} |", "| --- | --- | --- |"]
+    findings = _conclusion(a, b, fa, fb)
+    lead = findings.pop(0) if findings and findings[0].startswith("**") else f"Here is how **{a}** and **{b}** compare on the available figures."
+    out = [lead, "", f"| Factor | {a} | {b} |", "| --- | --- | --- |"]
     for (label, left), (_, right) in rows:
-        out.append(f"| {label} | {left} | {right} |")
-    out.append("")
-    out.append("Summary:")
-    out.extend(_conclusion(a, b, fa, fb))
-    out.append("")
-    out.append(f"Would you like to see the projects or rentals in {a} or {b}, or narrow by budget or bedrooms?")
+        cells = ["Unavailable" if value == "n/a" else f"**{value}**" if label in {"Starting prices", "Yearly rent"} else value
+                 for value in (left, right)]
+        out.append(f"| {label} | {cells[0]} | {cells[1]} |")
+    out.extend(["", *(f"- {finding}" for finding in findings)])
     return "\n".join(out)

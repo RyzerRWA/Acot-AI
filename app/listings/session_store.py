@@ -55,6 +55,8 @@ def load(session_id: str) -> tuple[list, dict]:
 def save(session_id: str, history: list, profile: dict) -> None:
     if not (enabled() and session_id):
         return
+    # The broker's leads come with each question; they are never kept with the session.
+    profile = {key: value for key, value in profile.items() if key != "companion"}
     try:
         _ensure_table()
         execute("insert into acot_agent_sessions (session_id, history, profile, updated_at) "

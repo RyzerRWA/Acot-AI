@@ -126,10 +126,10 @@ def answer_developer_inventory(question: str, memory=None) -> str | None:
         lines += ["These are recorded starting prices for matching layouts. Confirm today’s unit availability and price with the developer."]
         lines += [_result_line(row, developer_price=True) for row in project_rows]
     else:
-        lines += [f"I found no matching dated layout prices in projects marked on sale as of {checked}."]
+        lines += [f"Matching layout prices still need a dated price sheet for projects marked on sale as of {checked}."]
 
     lines += ["", "### Active resale inventory",
-              "I couldn’t verify any active listings for these filters. Completed sales can only provide price context."]
+              "Active listings matching these filters still need confirmation. Completed sales provide a price reference."]
     if sale_rows:
         lines += ["", "**Recent completed resales for price context** (last 12 months)"]
         lines += [_result_line(row, developer_price=False) for row in sale_rows]

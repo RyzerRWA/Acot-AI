@@ -18,7 +18,7 @@ from app.subscription.token_usage import (
 )
 
 # Limits concurrent in-flight model calls.
-_LLM_CONCURRENCY = int(os.getenv("OPENAI_MAX_CONCURRENCY", "10"))
+_LLM_CONCURRENCY = int(os.getenv("OPENAI_MAX_CONCURRENCY", "30"))
 _llm_semaphore = asyncio.Semaphore(_LLM_CONCURRENCY)
 
 # How long a request may wait for a free LLM slot before we give
@@ -26,7 +26,7 @@ _llm_semaphore = asyncio.Semaphore(_LLM_CONCURRENCY)
 # as clients hanging until their own timeout (e.g. 120s).
 
 _LLM_QUEUE_TIMEOUT_SECONDS = float(
-    os.getenv("OPENAI_QUEUE_TIMEOUT_SECONDS", "15")
+    os.getenv("OPENAI_QUEUE_TIMEOUT_SECONDS", "30")
 )
 
 # Whether a cached LLM response counts against the caller's usage quota.

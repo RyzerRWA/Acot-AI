@@ -15,7 +15,10 @@ def test_latest_record_identity_and_date_gap():
     assert filters["sales_scope"] == {"date_to": "2026-12-04", "status": "Existing"}
     assert filters["include_record_identity"] and filters["bedrooms"] == 2
     answer, evidence = render_record("Dubai Hills", ROW, TODAY, filters)
+    assert answer.startswith("The latest matching recorded sale for **Dubai Hills** was **AED 2,200,000** on **2026-12-01**.")
     assert all(t in answer for t in ("fixture-001", "2,200,000", "2026-12-01", "2 calendar days", "Ingestion time and current availability are unverified"))
+    assert "|" not in answer and "historical sale price" in answer
+    assert "**Size:** 1,200 sq ft" in answer and "Source: Dubai Land Department sale records" in answer
     assert evidence["sale"] == ROW and evidence["record_date_gap_days"] == 2
 
 

@@ -41,6 +41,35 @@ def execute(memory, question, action, metric=None, **kwargs):
     return result
 
 
+@pytest.mark.parametrize("period", ["month", "quarter", "year"])
+def test_regroup_previous_pair_without_filter_edits(session, monkeypatch, period):
+    memory, calls = session
+    execute(memory, "Compare those figures with Business Bay", "area_comparison", "sale_statistics")
+    previous = memory.get_dialogue_state()["analysis_context"]
+    calls.clear()
+
+    def grouped(**kwargs):
+        calls.append(kwargs)
+        return {"count": 12, "value": 850000, "periods": [
+            {"period": "2026-01-01", "n": 12, "value": 850000}]}
+
+    monkeypatch.setattr(catalog, "latest_sales", grouped)
+    turn = execute(memory, f"Split those results by {period}", "area_comparison", "median_sale_price",
+                   requested_metrics=["sale_count", "median_sale_price"], sales_group_by=period)
+    assert {c["place"] for c in calls} == {"Dubai Marina", "Business Bay"}
+    assert all(c["sales_group_by"] == period and c["months"] == 3 and c["bedrooms"] == 2
+               and c["property_type"] == "apartment" for c in calls)
+    assert memory.get_dialogue_state()["analysis_context"]["scope"] == previous["scope"]
+    assert turn["fast_answer"].count("12 / 850,000") == 2
+
+
+def test_reject_incomplete_periods_before_rendering():
+    with pytest.raises(ValueError, match="Incomplete comparison"):
+        analysis.sales_comparison_rows([("Central", "master")], {}, lambda **kw: {
+            "count": 10, "value": 500000, "periods": [{"period": "2026-01-01", "n": 9, "value": 500000}]
+        }, period="month")
+
+
 @pytest.mark.parametrize("action", ["area_comparison", "sales_list"])
 def test_contextual_comparison_queries_both_full_cohorts(session, action):
     memory, calls = session
@@ -59,6 +88,77 @@ def test_contextual_comparison_queries_both_full_cohorts(session, action):
 
 def compare(memory):
     return execute(memory, "Compare those figures with Business Bay", "area_comparison", "sale_statistics")
+
+
+def test_explicit_community_comparison_and_explanation_use_verified_scope(session, monkeypatch):
+    memory, calls = session
+    initial = "Compare median sale prices for one-bedroom apartments in Arjan, Business Bay and Dubai Marina."
+    decision = {"route": "delegate", "requested_action": "area_comparison", "requested_metric": "median_sale_price",
+                "information_source": "market", "task_relation": "new", "subject": "area",
+                "evidence_sources": ["sales"], "beds": 1, "home_type": "apartment", "months": 6,
+                "entities": [{"kind": "area", "role": "target", "name": "Marina"}]}
+    monkeypatch.setattr(catalog, "exact_catalog_area", lambda name: ("Dubai Marina" if name == "Marina" else name, "master"))
+    monkeypatch.setattr(catalog, "known_dubai_label", lambda name: "Dubai Marina" if name == "Marina" else name)
+    read = catalog.latest_sales
+
+    def sales(**filters):
+        row = read(**filters)
+        return {**row, "value": Decimal("3000000.50")} if filters["place"] == "Arjan" else row
+
+    monkeypatch.setattr(catalog, "latest_sales", sales)
+    result = asyncio.run(run._execute_plan_action(initial, {"conversation_memory": memory}, decision))
+    assert [call["place"] for call in calls] == ["Dubai Marina", "Business Bay", "Arjan"]
+    assert all(call["bedrooms"] == 1 and call["months"] == 6 and call["property_type"] == "apartment" for call in calls)
+    assert "had the lowest typical recorded sale price" in result["fast_answer"]
+    assert "AED 3,000,000.5" in result["fast_answer"]
+    memory.update(user_question=initial, answer=result["fast_answer"], retrieval_result=result["retrieval_result"])
+    saved = memory.get_dialogue_state()["analysis_context"]
+    followup = "What do those differences mean for my budget?"
+    review = {"route": "delegate", "requested_action": "area_comparison", "requested_metric": "explain_comparison",
+              "information_source": "conversation", "task_relation": "review",
+              "entities": [{"kind": "area", "role": "reference", "name": "Marina"}]}
+    result = asyncio.run(run._execute_plan_action(followup, {"conversation_memory": memory}, review))
+    assert "Dubai Marina" in result["fast_answer"] and "AED 2,550,000" in result["fast_answer"]
+    assert "1-bedroom, apartment, last 6 months" in result["fast_answer"]
+    assert "AED 3,000,000.5" in result["fast_answer"]
+    assert len(calls) == 3
+    assert memory.get_dialogue_state()["analysis_context"] == saved
+
+
+@pytest.mark.parametrize("period", [
+    {"months": 12},
+    {"constraints": [
+        {"field": "from_date", "operation": "set", "value": "2026-01-01"},
+        {"field": "to_date", "operation": "set", "value": "2026-06-30"},
+    ]},
+])
+def test_saved_comparison_bedroom_edit_preserves_other_filters_and_requeries_all_areas(session, period):
+    memory, calls = session
+    initial = "Compare recorded sale prices in Business Bay, Arjan and Dubai Marina."
+    decision = {"route": "delegate", "requested_action": "area_comparison", "requested_metric": "median_sale_price",
+                "information_source": "market", "task_relation": "new", "subject": "area",
+                "evidence_sources": ["sales"], "beds": 2, "home_type": "apartment", **period}
+    first = asyncio.run(run._contextual_analysis_turn(initial, {"conversation_memory": memory}, decision))
+    assert first and len(calls) == 3
+    assert "Source: Dubai Land Department sale records." in first["fast_answer"]
+    prior = memory.get_dialogue_state()["analysis_context"]
+    change = {**decision, "task_relation": "continue", "beds": 1,
+              "constraints": [{"field": "bedrooms", "operation": "set", "value": "1"}]}
+    change.pop("months", None)
+    revised = asyncio.run(run._contextual_analysis_turn(
+        "How do one-bedroom homes compare in those same areas?", {"conversation_memory": memory}, change,
+    ))
+    assert revised and len(calls) == 6
+    assert "Source: Dubai Land Department sale records." not in revised["fast_answer"]
+    assert calls[3:] == [{**call, "bedrooms": 1} for call in calls[:3]]
+    saved = memory.get_dialogue_state()["analysis_context"]
+    assert saved["areas"] == prior["areas"]
+    assert saved["scope"] == {**prior["scope"], "bedrooms": 1}
+    changed_target = {**change, "entities": [{"kind": "area", "name": "Downtown Dubai", "role": "target"}]}
+    assert asyncio.run(run._contextual_analysis_turn(
+        "Compare with Downtown Dubai instead.", {"conversation_memory": memory}, changed_target,
+    )) is None
+    assert len(calls) == 6
 
 
 def test_net_income_followup_reuses_pair_and_charts_only_gross_rent(session, monkeypatch):
