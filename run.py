@@ -8337,6 +8337,7 @@ async def _prepare_acot_turn(question, components, *, semantic_decision=None, in
             if done:
                 turn = _fast_answer(question, done["answer"], projects=done["projects"])
                 turn.update(advice_kind="agent", action_status="verified", agent_tools=done["tools"])
+                turn.setdefault("timing_ms", {}).update(done.get("timing_ms") or {})
                 from app.memory.chat_digest import snapshot
 
                 # Saved with the answer (response data), so a reload restores the chat's key facts.
