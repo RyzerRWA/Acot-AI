@@ -44,7 +44,10 @@ async def capture(url: str, timeout_ms: int = 45_000) -> dict:
     checked: dict[str, bool] = {}
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
+        browser = await p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage"],
+        )
         try:
             page = await (await browser.new_context(locale="en-US", viewport={"width": 1366, "height": 900})).new_page()
 
