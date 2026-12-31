@@ -31,7 +31,8 @@ def test_scope_rewrite_works_without_recent_turns(question, expected):
     assert rewrite_market_scope(question, memory) == expected
 
 
-def test_recent_sales_followup_switches_from_stale_projects_to_the_area(monkeypatch):
+@pytest.mark.parametrize("chat_judge", [None, "PASS"], indirect=True)
+def test_recent_sales_followup_switches_from_stale_projects_to_the_area(monkeypatch, chat_judge):
     place = "International City Phase 3"
     memory = ConversationMemory(None)
     memory.set_dialogue_state({"action": "search", "place": place, "catalog_place_level": "master"})
@@ -45,6 +46,8 @@ def test_recent_sales_followup_switches_from_stale_projects_to_the_area(monkeypa
 
     question = "What sold there recently?"
     out = asyncio.run(run.ask_acot(question, components(memory)))
+    if chat_judge is not None:
+        assert chat_judge == [out["answer"]]
     assert out["question"] == question
     assert out["data"]["transactions"][0]["project"] == "Matching Tower"
     assert not out["data"]["projects"]
@@ -81,7 +84,8 @@ def test_forecast_followup_preserves_place_and_uses_new_horizon():
     assert rewrite_market_scope(question, memory) == "Give me a price outlook for Arjan over the next month"
 
 
-def test_fresh_filtered_browse_uses_explicit_constraints_and_clears_old_cards(monkeypatch):
+@pytest.mark.parametrize("chat_judge", [None, "VALID_LIMITATION"], indirect=True)
+def test_fresh_filtered_browse_uses_explicit_constraints_and_clears_old_cards(monkeypatch, chat_judge):
     memory = ConversationMemory(None)
     memory.set_dialogue_state({"action": "recommend", "place": "Dubai Marina", "beds": 3, "budget_aed": 4_000_000})
     memory.active_candidates = [{"name": "Old Candidate", "community": "Dubai Marina", "entity_type": "project"}]
@@ -96,6 +100,8 @@ def test_fresh_filtered_browse_uses_explicit_constraints_and_clears_old_cards(mo
 
     monkeypatch.setattr(turn_resolve, "_resolve_turn", no_model)
     answer = asyncio.run(run.ask_acot("Show me Emaar-only 2-beds under 2m", components(memory)))
+    if chat_judge is not None:
+        assert chat_judge == [answer["answer"]]
     assert "Old Candidate" not in answer["answer"] and "Dubai Marina" not in answer["answer"]
     assert "Emaar" in answer["answer"]
     assert calls == [{"bedrooms": 2, "developers": ["EMAAR"], "strict_developer": True,
@@ -104,7 +110,8 @@ def test_fresh_filtered_browse_uses_explicit_constraints_and_clears_old_cards(mo
     assert not memory.active_candidates
 
 
-def test_forecast_uses_latest_named_area_instead_of_the_previous_recommendation(monkeypatch):
+@pytest.mark.parametrize("chat_judge", [None, "VALID_LIMITATION"], indirect=True)
+def test_forecast_uses_latest_named_area_instead_of_the_previous_recommendation(monkeypatch, chat_judge):
     memory = ConversationMemory(None)
     memory.set_dialogue_state({"action": "recommend", "place": "Jumeirah Village Circle", "budget_aed": 900_000})
     memory.active_entities["community"] = "Dubai Marina"
@@ -114,6 +121,8 @@ def test_forecast_uses_latest_named_area_instead_of_the_previous_recommendation(
     monkeypatch.setattr(run, "_market_numbers", lambda place: seen.append(place) or {})
 
     out = asyncio.run(run.ask_acot("Can you predict?", components(memory)))
+    if chat_judge is not None:
+        assert chat_judge == [out["answer"]]
     assert "Dubai Marina" in out["answer"]
     assert seen == ["Dubai Marina"]
 

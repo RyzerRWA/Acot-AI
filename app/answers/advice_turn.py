@@ -19,9 +19,17 @@ _LISTING_ASK = re.compile(
 )
 _AGENT_ASK = re.compile(
     r"\b(?:find|show|connect|introduce|recommend|suggest|give|list)\s+(?:me\s+|us\s+)?(?:with\s+)?(?:an?\s+|the\s+|some\s+|\d+\s+)?"
-    r"(?:\w+\s+){0,2}?(?:agents?|brokers?)\b|"
-    r"\b(?:top|best|good)\s+(?:\w+\s+)?(?:agents?|brokers?)\b|"
-    r"\b(?:need|want)\s+(?:an?\s+|to\s+(?:speak|talk)\s+(?:to|with)\s+an?\s+)(?:agent|broker)\b",
+    r"(?:\w+\s+){0,2}?(?:agents?|brokers?|realtors?)\b|"
+    r"\b(?:top|best|good|trusted|reliable|reputable|licensed|rera|five[\s-]?star|5[\s-]?star)\s+(?:\w+\s+)?"
+    r"(?:agents?|brokers?|realtors?)\b|"
+    r"\b(?:need|want)\s+(?:an?\s+|to\s+(?:speak|talk)\s+(?:to|with)\s+an?\s+)(?:agent|broker|realtor)\b",
+    re.I,
+)
+# The agent is a party in the buyer's own question (an offer, a quote, a claim, a fee), not someone to recommend.
+_AGENT_AS_PARTY = re.compile(
+    r"\b(?:price[ds]?|pricing|value|worth|fair|overpriced|cheap|expensive|yields?|returns?|roi|commissions?|fees?|"
+    r"charges?|quot(?:e|es|ed|ing)|offer(?:s|ed|ing)?|says?|said|claims?|claimed|told|promis(?:e|es|ed))\b|"
+    r"\baed\s*\d|\b\d+(?:\.\d+)?\s*%",
     re.I,
 )
 
@@ -101,6 +109,14 @@ def _money_count(text: str) -> int:
 
 def asks_agent_due_diligence(text: str) -> bool:
     return bool(_AGENT_REFERENCE.search(text) and _AGENT_DUE_DILIGENCE.search(text) and not _AGENT_ASK.search(text))
+
+
+def mentions_agent_without_asking_for_one(text: str) -> bool:
+    """"An agent is offering me X for AED 3.3M, fair price?" or "agent commission in Dubai": the question is about
+    the price, yield or fee, so it is answered normally instead of with a broker list. Asking for a broker
+    ("recommend a broker", "best agents in JVC", "I need a realtor") is never caught here."""
+    text = text or ""
+    return bool(_AGENT_REFERENCE.search(text) and _AGENT_AS_PARTY.search(text) and not _AGENT_ASK.search(text))
 
 
 # A number sample the buyer made up ("grew from 100 to 130 in a hypothetical sample"): arithmetic, not a market lookup.
@@ -401,7 +417,7 @@ def verified_guidance(question: str) -> str | None:
             )
         if re.search(r"\b(?:unnamed|unidentified)\b.{0,35}\breport\b", text, re.I):
             return (
-                "I can't substantiate an occupancy figure from an unnamed report. Ask for its title, issuing "
+                "To confirm the occupancy figure, first identify the report. Ask for its title, issuing "
                 "authority, publication date, the period covered and a link or table reference. Check the exact area, "
                 "property types, stock counted and how the report defines occupied units and calculates the rate."
             )
@@ -550,13 +566,13 @@ def live_vacancy_answer(question: str, memory=None) -> str | None:
     if occupied_ok:
         timeline = f"your {purchase_days}-day purchase timeline" if purchase_days else "your purchase timeline"
         return (
-            f"I can't verify any {unit}units{where}{under} with documented possession. For an occupied unit, "
+            f"Possession dates for {unit}units{where}{under} still need written confirmation. For an occupied unit, "
             "ask for the current tenancy agreement and written evidence of the agreed move-out date. "
             f"Confirm that the possession date fits {timeline} before committing."
         ) + fees
     return (
-        f"I can't confirm any currently vacant {unit}units to view{where}{under}. A completed sale or a project page "
-        "doesn't establish the status of a specific unit today.\n\n"
+        f"Viewings for vacant {unit}units{where}{under} still need confirmation from the listing agent. "
+        "Sales records and project pages describe the property, while vacancy can change daily.\n\n"
         "For each candidate, get the building and unit number, "
         f"a dated written confirmation of vacancy, and an available viewing slot from the listing agent.{fees}"
         + (f" Confirm the seller can close within your {purchase_days}-day deadline." if purchase_days else "")
@@ -696,6 +712,10 @@ def scope_note(question: str | None, answer: str | None) -> str | None:
         return None
     missing = []
     period = _PERIOD.search(text)
+    # "Handing over in 2027" names a handover or completion year, not a sales period.
+    if period and re.search(r"\b(?:hand(?:ing|s|ed)?\s*over|handovers?|complet\w*|deliver\w*|ready)\b[^.?!\d]{0,25}$",
+                            text[:period.start()], re.I):
+        period = None
     if period and period.group(0).lower() not in said.lower():
         missing.append(f"the period you named ({period.group(0).strip()})")
     if _RENT_ASK.search(text) and "sale" in said.lower() and not re.search(r"\brent", said, re.I):
@@ -732,6 +752,14 @@ def documents_block(info: dict | None, question: str = "") -> str | None:
     lines = [f"**Official documents for {info['project']}**" + (f" ({', '.join(bits)})" if bits else "") + ":", ""]
     lines += [f"- {_document_label(doc)} ({_file_type(doc)})" for doc in docs]
     plans = [doc for doc in docs if doc["kind"] == "Floor plans"]
+    if plans and question:
+        from app.answers.intent_route import parse_bedrooms
+
+        requested = parse_bedrooms(question)
+        if requested and not any(parse_bedrooms(doc.get("file")) for doc in plans):
+            layouts = " and ".join("studio" if n == 0 else f"{n}-bedroom" for n in requested)
+            lines.extend(["", f"These are project-wide files. The file names alone do not identify "
+                          f"the **{layouts} layouts** or confirm their floor areas."])
     if re.search(r"\bpdfs?\b", question, re.I) and plans and all(_file_type(doc) == "image" for doc in plans):
         lines.append("- The floor plans are on file as image files, not as a PDF.")
     if re.search(r"\bphase\b", question, re.I):

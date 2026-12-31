@@ -51,7 +51,8 @@ def test_strong_original_search_skips_text_generation():
 
 
 @pytest.mark.parametrize("direct", [False, True])
-def test_named_project_chat_uses_hypothesis_only_to_find_real_evidence(monkeypatch, direct):
+@pytest.mark.parametrize("chat_judge", [None, "PASS"], indirect=True)
+def test_named_project_chat_uses_hypothesis_only_to_find_real_evidence(monkeypatch, direct, chat_judge):
     monkeypatch.setattr(catalog, "project_mention_candidates", lambda _: [PROJECT])
     monkeypatch.setattr(catalog, "place_named", lambda _: None)
     monkeypatch.setattr("app.listings.tools.latest_sale_date", lambda: None)
@@ -92,6 +93,8 @@ def test_named_project_chat_uses_hypothesis_only_to_find_real_evidence(monkeypat
     assert len(planning_calls) == 1
     assert embedder.drafts == ([] if direct else ["Hypothetical gym and private infinity pool."])
     assert len(calls) == (0 if direct else 1)
+    if chat_judge is not None:
+        assert chat_judge == [out["answer"]]
 
 
 def test_empty_real_passages_do_not_generate_a_hypothetical_document():

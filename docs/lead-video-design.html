@@ -100,7 +100,7 @@ html { scroll-behavior: smooth; }
     <a href="#flow">One-click flow</a>
     <a href="#buyer">Buyer view</a>
     <a href="#data">Where data comes from</a>
-    <a href="#luma">How Luma is used</a>
+    <a href="#grok">How Grok is used</a>
     <a href="#video">The video</a>
     <a href="#today">What exists</a>
     <a href="#api">API</a>
@@ -112,14 +112,14 @@ html { scroll-behavior: smooth; }
     <header>
       <div class="eyebrow">Design · Agent lead chat</div>
       <h1>One click, one property, one video</h1>
-      <p class="lede">The agent picks a property the buyer is interested in and clicks Generate. ACOT collects the photos and facts itself, Luma turns the real photos into moving shots, and the finished video goes into the chat.</p>
+      <p class="lede">The agent picks a property the buyer is interested in and clicks Generate. ACOT collects the photos and facts itself, Grok turns the real photos into moving shots, and the finished video goes into the chat.</p>
       <div class="meta"><span>Updated 26 Nov 2026</span><span>Repos: Acot-AI-, ACOT-BACKEND, acout-frontend</span><span>Status: building</span></div>
     </header>
 
     <section>
       <h2 id="idea">The idea</h2>
       <p>Agents today keep brochures, amenity sheets and photos in their own drive and send them file by file. The buyer has to open each one. Instead, the agent clicks once and the buyer gets one short vertical video in the chat.</p>
-      <div class="decision"><b>Decided:</b> the agent uploads nothing and fills nothing in. All data is collected automatically. Luma is the video engine.</div>
+      <div class="decision"><b>Decided:</b> the agent uploads nothing and fills nothing in. All data is collected automatically. Grok Imagine Video 1.5 Lite via Runway provides optional motion.</div>
     </section>
 
     <section>
@@ -129,10 +129,10 @@ html { scroll-behavior: smooth; }
   1. Collect     ACOT catalog: project, photos, latest sale and rent, handover
                  later: developer's official page for extra photos and amenities
   2. Script      fixed template from those facts; Google voice
-  3. Luma        each real photo → a 5 s moving shot (in parallel, cached)
-  4. Assemble    FFmpeg: Luma shots + voice + captions + logo → 9:16 MP4
+  3. Grok        selected real photos → 5 s moving shots (in parallel, cached)
+  4. Assemble    FFmpeg: Grok shots + voice + captions + logo → 9:16 MP4
   5. Share       agent previews → Send to buyer → plays in the chat</pre>
-      <p>If Luma fails or is switched off for a shot, that shot falls back to the existing slow-zoom photo, so the video still finishes. A property with too little data shows "Not enough data for this property yet" instead of a weak video.</p>
+      <p>If Grok fails or is switched off for a shot, that shot falls back to the existing slow-zoom photo, so the video still finishes. A property with too little data shows "Not enough data for this property yet" instead of a weak video.</p>
     </section>
 
     <section>
@@ -176,13 +176,13 @@ html { scroll-behavior: smooth; }
     </section>
 
     <section>
-      <h2 id="luma">How Luma is used</h2>
+      <h2 id="grok">How Grok is used</h2>
       <ul>
-        <li><b>Image to video only.</b> Each shot starts from a real photo, with a prompt to keep the building, layout and materials unchanged and add no people or text. Luma never invents a scene from text, so the video can't show a pool or view the property doesn't have.</li>
-        <li><b>Parallel.</b> Up to 4 shots are requested at once, so the wait is about one Luma generation, not one per photo.</li>
-        <li><b>Cached per photo.</b> A finished shot is kept on disk, keyed by the photo. The next agent who generates the same property pays nothing for Luma and waits only for voice and assembly.</li>
-        <li><b>Capped.</b> At most 8 Luma shots per video (setting <code>VIDEO_LUMA_MAX_SHOTS</code>).</li>
-        <li><b>Switch.</b> On when <code>LUMA_AGENTS_API_KEY</code> is set; <code>VIDEO_LUMA_ENABLED=false</code> turns it off.</li>
+        <li><b>Image to video only.</b> Each shot starts from a real photo, with a prompt to keep the building, layout and materials unchanged and add no people or text. Preview generated clips to check that details still match the original photos.</li>
+        <li><b>Parallel.</b> Up to four shots can be requested at once. Provider queues can affect render time.</li>
+        <li><b>Cached per photo.</b> Matching finished clips are reused from disk without another generation request.</li>
+        <li><b>Capped.</b> The default cap is two new shots for cinematic videos without amenity photos and three otherwise. Override it with <code>VIDEO_GROK_MAX_SHOTS</code>.</li>
+        <li><b>Switch.</b> On when <code>RUNWAYML_API_SECRET</code> is set; <code>VIDEO_GROK_ENABLED=false</code> turns it off.</li>
       </ul>
     </section>
 
@@ -192,7 +192,7 @@ html { scroll-behavior: smooth; }
         <thead><tr><th>Part</th><th>Length</th><th>Content</th></tr></thead>
         <tbody>
           <tr><td>Intro</td><td>about 5 s</td><td>First photo, property and community name</td></tr>
-          <tr><td>Property</td><td>about 24 s</td><td>3 to 4 Luma shots; developer, bedrooms, recent sale, recent rent, handover</td></tr>
+          <tr><td>Property</td><td>about 24 s</td><td>Grok clips and local photo motion, developer, bedrooms, recent sale, recent rent, handover</td></tr>
           <tr><td>Close</td><td>about 4 s</td><td>"Ask your ACOT agent about a viewing"</td></tr>
         </tbody>
       </table></div>
@@ -205,8 +205,8 @@ html { scroll-behavior: smooth; }
         <thead><tr><th>Part</th><th>File</th><th>State</th></tr></thead>
         <tbody>
           <tr><td>Searches, facts, script, voice</td><td><code>history.py</code>, <code>pack.py</code>, <code>script.py</code>, <code>tts.py</code>, <code>narration.py</code></td><td><span class="pill ok">Built</span>; single-property support added</td></tr>
-          <tr><td>Photo motion and assembly</td><td><code>motion.py</code>, <code>render.py</code></td><td><span class="pill ok">Built</span>; now takes Luma shots</td></tr>
-          <tr><td>Luma shots</td><td><code>luma.py</code></td><td><span class="pill ok">Built</span>; parallel and cached</td></tr>
+          <tr><td>Photo motion and assembly</td><td><code>motion.py</code>, <code>render.py</code></td><td><span class="pill ok">Built</span>; now takes Grok shots</td></tr>
+          <tr><td>Grok shots</td><td><code>grok.py</code></td><td><span class="pill ok">Built</span>; parallel and cached</td></tr>
           <tr><td>Nest proxy</td><td><code>agent-lead-video.*</code></td><td><span class="pill ok">Built</span>; adds send and the signed buyer link</td></tr>
           <tr><td>Agent UI and chat player</td><td><code>ChatPlusMenu.tsx</code>, <code>ChatMessageBody.tsx</code></td><td><span class="pill ok">Added</span></td></tr>
           <tr><td>Jobs</td><td><code>jobs.py</code></td><td><span class="pill todo">In memory</span>; finished files survive a restart</td></tr>
@@ -234,7 +234,7 @@ html { scroll-behavior: smooth; }
     <section>
       <h2 id="build">Build order</h2>
       <ol>
-        <li><b>Now:</b> one-click single-property video from ACOT data, Luma shots with fallback, chat player, send to buyer.</li>
+        <li><b>Now:</b> one-click single-property video from ACOT data, Grok shots with fallback, chat player, send to buyer.</li>
         <li><b>Next:</b> collector for developer sites and web search, with sources kept.</li>
         <li><b>Then:</b> jobs in the database, videos in a cloud bucket, a ready-made video reused per property.</li>
         <li><b>Later:</b> chapter shortcuts and action buttons under the player.</li>
@@ -246,7 +246,7 @@ html { scroll-behavior: smooth; }
       <div class="scroll"><table>
         <thead><tr><th>Question</th><th>Suggested answer</th></tr></thead>
         <tbody>
-          <tr><td>Luma cost per video</td><td>Check against the Luma plan; about 4 to 8 shots per video, cached per photo</td></tr>
+          <tr><td>Grok cost per video</td><td>Check Runway developer pricing for each new five-second 720p image-to-video clip</td></tr>
           <tr><td>Which sites may be collected from</td><td>ACOT data and developers' official pages only</td></tr>
           <tr><td>Property Finder photos already in the catalog</td><td>Prefer ACOT bucket photos until licensing is settled</td></tr>
           <tr><td>Buyer link lifetime</td><td>Signed link with no expiry for now; add expiry when videos move to a bucket</td></tr>
