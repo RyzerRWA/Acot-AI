@@ -59,6 +59,7 @@ def test_refresh_backfills_after_sync_and_preserves_synced_data(monkeypatch, emb
     monkeypatch.setattr(mr, "_get_pool", lambda: SimpleNamespace(connection=lambda: nullcontext(conn)))
     monkeypatch.setattr(mr.httpx, "Client", lambda **_: nullcontext(object()))
     monkeypatch.setattr(mr, "_backfill_embeddings", backfill)
+    monkeypatch.setattr(mr, "_copy_photos", lambda: events.append(("photos", None)) or 2)
     monkeypatch.setattr(mr, "_data_cache", None)
     monkeypatch.setenv("PROPAI_API_KEY", "test")
     lock = Mock()
@@ -68,6 +69,7 @@ def test_refresh_backfills_after_sync_and_preserves_synced_data(monkeypatch, emb
     assert events[:-1] == [
         *(("sync", job) for job in mr.JOBS),
         ("status", None),
+        ("photos", None),
         *(event for view in mr.VIEWS for event in (
             ("lock_timeout", "set local lock_timeout = '10s'"),
             ("view", f"refresh materialized view concurrently public.{view}"),

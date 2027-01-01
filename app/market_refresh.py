@@ -68,6 +68,13 @@ def _backfill_embeddings() -> int:
     return sum(embed_table(table, None) for table in TABLES)
 
 
+def _copy_photos() -> int:
+    _sync()  # puts scripts/ on the path
+    from scripts.propai_project_images import copy_missing
+
+    return copy_missing()
+
+
 def _ensure_table():
     global _table_ready
     if _table_ready:
@@ -123,6 +130,11 @@ def _run(trigger: str, run_id: int, lock: psycopg.Connection):
         added = {j: _count(j) - before[j] for j in JOBS}
         if unfinished or not status_done or not communities_done:
             status = "partial"  # the request allowance or Prop-AI's rate limit stopped it; the next run carries on
+        try:  # before the views, which pick each community's cover
+            log.info("market refresh copied %s project photos", _copy_photos())
+        except Exception:  # the market data is still good; the next refresh tries the photos again
+            log.exception("market refresh photo copy failed")
+            status, error = "partial", "Market data refreshed, but new project photos could not be copied."
         for view in VIEWS:
             with _get_pool().connection() as c:
                 # These populated views have unique indexes in migrations 015/016.
@@ -134,7 +146,7 @@ def _run(trigger: str, run_id: int, lock: psycopg.Connection):
         except Exception:  # synced market data is usable; retry missing vectors during the next refresh
             log.exception("market refresh embedding backfill failed")
             status = "partial"
-            error = "Market data refreshed, but some embeddings could not be generated."
+            error = error or "Market data refreshed, but some embeddings could not be generated."
     except Exception as exc:  # noqa: BLE001 - recorded and shown in the admin, never silent
         log.exception("market refresh failed")
         status, error = "failed", str(exc)[:300]
