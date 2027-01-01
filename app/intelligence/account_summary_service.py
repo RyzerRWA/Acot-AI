@@ -2,12 +2,13 @@ import threading
 import time
 from datetime import datetime, timezone
 
-from app.database.postgres_client import get_postgres_client
+from app.database.core_db import core_url
+from app.database.postgres_client import PostgresClient
 from app.intelligence.account_summary_llm import generate_account_profile
 from app.intelligence.chat_pattern_analyzer import analyze_questions
 
 
-db = get_postgres_client()
+db = PostgresClient(core_url())  # user plans
 
 
 # ============================================================

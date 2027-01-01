@@ -494,7 +494,3 @@ class PostgresClient:
         params: Optional[Dict[str, Any]] = None
     ) -> PostgresRPC:
         return PostgresRPC(self, self._schema, function_name, params)
-
-
-def get_postgres_client() -> PostgresClient:
-    return PostgresClient()

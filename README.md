@@ -86,6 +86,7 @@ Set values in the appropriate local env file or process environment. The variabl
 | Where | Setting | Purpose |
 | --- | --- | --- |
 | Python AI `.env` | `DATABASE_URL` | PostgreSQL connection string for the AI and video data paths. |
+| Python AI `.env` | `CORE_DATABASE_URL` | Optional. Users, chats and agents, once they are in a different database from the market data in `DATABASE_URL`. Leave it out while there is one database. |
 | Python AI `.env` | `OPENAI_API_KEY`, `OPENAI_MODEL` | OpenAI credentials and configured chat model. `OPENAI_BASE_URL` defaults to `https://api.openai.com/v1`. |
 | Python AI `.env` | `ACOT_RESPONSE_JUDGE_ENABLED=0` | The judge is off by default. Use `1` on an isolated local AI process for judge-enabled QA. |
 | Python AI `.env` | `ACOT_PUBLIC_SEARCH` | Controls public-source fallback. |
