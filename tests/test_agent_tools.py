@@ -65,6 +65,8 @@ def test_aed_amounts_are_whole_with_commas():
     from app.agent.loop import format_aed
     assert format_aed("AED 848888.5 and AED 1,500,000 and 3134342.9 درهم, 2026, 7.5%") == \
         "AED 848,889 and AED 1,500,000 and 3,134,343 درهم, 2026, 7.5%"
+    assert format_aed("AED 58.8 rent per sq ft / AED 650.3 price per sq ft") == \
+        "AED 58.8 rent per sq ft / AED 650.3 price per sq ft"
 
 
 def test_search_flags_unusual_yield_and_limited_sales():
@@ -123,6 +125,34 @@ def test_one_card_per_property_and_per_community_in_area_answers():
     assert [p["key"] for p in projects] == ["K1", "K2", "K3"]  # same property once, every project kept
     areas = _shown_projects(answer, {"card_rows": rows, "tools_used": {"area_ranking", "records_query"}})
     assert [p["key"] for p in areas] == ["K1", "K3"]  # one card per community
+
+
+def test_wrong_yield_division_and_demand_from_counts_are_rewritten():
+    from app.agent.loop import evidence_problems
+
+    ctx = {"yield_rows": [{"typical_price": 723000, "typical_annual_rent": 63000, "gross_yield_pct": 9.16,
+                           "rent_per_sqft": 63.0, "price_per_sqft": 688.0}]}
+    problems = evidence_problems("Gross yield is 8.71% from AED 63,000 rent and AED 723,000 price.", ctx)
+    assert problems and "9.16" in problems[0]
+    assert evidence_problems("Gross yield is 9.16% from 63.0 rent per sq ft and 688.0 price per sq ft.", ctx) == []
+    assert evidence_problems("Gross yield is 9.16% from AED 63/sq ft and AED 688/sq ft.", ctx)
+    from app.agent.loop import pin_yield_basis
+    pinned = pin_yield_basis("Gross yield is 9.16% from AED 63 / AED 688.", ctx)
+    assert "63.0" in pinned and "688.0" in pinned
+    assert "AED 63 /" not in pinned
+    assert evidence_problems("Strong demand is clear from 400 rent contracts.", {})
+    assert evidence_problems("Strong demand is clear from 400 rent contracts.", {"contract_types_split": True}) == []
+    net_ctx = {"question": "What is my net rental yield?",
+               "calculations": [{"operation": "yield", "net_yield_pct": 6.14}]}
+    assert evidence_problems("Net rental yield is 7.29%.", net_ctx)
+    assert evidence_problems("Net rental yield is 6.14% after vacancy and costs.", net_ctx) == []
+    price_ctx = {"question": "What maximum price should I pay?",
+                 "calculations": [{"operation": "max_price", "max_price_aed": 375000}]}
+    assert evidence_problems("The maximum price is 8% of the annual rental income.", price_ctx)
+    assert evidence_problems("The maximum price is AED 375,000.", price_ctx) == []
+    user_ctx = {"question": "The median sale price is AED 735,000 and the median rent is AED 105,000."}
+    assert evidence_problems("The retrieved median sale price is AED 730,050.", user_ctx)
+    assert evidence_problems("Your AED 735,000 and AED 105,000 imply 14.29%. Records show AED 730,050.", user_ctx) == []
 
 
 def test_fresh_handover_prefers_latest_estimate_and_actual_completion():

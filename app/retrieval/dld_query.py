@@ -683,8 +683,9 @@ def _timeline_table(rows: list[dict], period: str, group: str) -> str:
 _MIN_MEDIAN = 5  # a median of fewer records is not published
 
 
-def _report_sections(spec: dict, today: date) -> dict:
-    """Every section of a sales or rent report for one scope, straight from SQL."""
+def _report_sections(spec: dict, today: date, averages=()) -> dict:
+    """Every section of a sales or rent report for one scope, straight from SQL. `averages` names fields whose
+    arithmetic mean every section also carries."""
     from concurrent.futures import ThreadPoolExecutor
 
     sales = spec["table"] == "sales"
@@ -702,6 +703,12 @@ def _report_sections(spec: dict, today: date) -> dict:
     }
     if sales:
         queries["by_mortgage"] = {**base, "group_by": ["mortgage"], "limit": 3, "metrics": [m("count"), m("median", money)]}
+    if averages:
+        for name, query in queries.items():
+            have = {(x["fn"], x["field"]) for x in query["metrics"]}
+            wanted = ([("median", unit)] if name == "by_bedrooms" else []) \
+                + [(fn, f) for f in averages for fn in ("median", "avg")]
+            query["metrics"] = query["metrics"] + [m(fn, f) for fn, f in dict.fromkeys(wanted) if (fn, f) not in have]
     compile_spec(queries["totals"], today)  # resolve the place names once, before the parallel queries
     with ThreadPoolExecutor(len(queries)) as pool:
         futures = {name: pool.submit(lambda q: fetch(*compile_spec(q, today)), q) for name, q in queries.items()}
@@ -717,6 +724,8 @@ def _report_sections(spec: dict, today: date) -> dict:
     for name, rows in sections.items():
         for row in rows:
             for key, value in row.items():  # whole AED, rounded once, so evidence and report show the same figure
+                if averages and "_avg_" in key and key.endswith("per_sqft"):
+                    continue  # a requested mean rate keeps its one decimal
                 if key.startswith("metric_") and value is not None:
                     row[key] = int(Decimal(str(value)).quantize(Decimal(1), rounding=ROUND_HALF_UP))
             if "metric_1_count_none" in row and row["metric_1_count_none"] < _MIN_MEDIAN:  # hide medians of tiny groups
