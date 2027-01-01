@@ -185,3 +185,16 @@ def test_a_named_property_type_or_no_bedrooms_is_left_as_asked():
     assert not tools._homes_only(offices) and len(offices["filters"]) == 2
     whole_area = {"filters": [], "group_by": ["property_type"]}
     assert not tools._homes_only(whole_area) and whole_area["filters"] == []
+
+
+def test_the_user_sees_each_step_and_the_times_are_kept(monkeypatch):
+    async def fine(name, args, ctx):
+        return {"ok": True, "median_rent_aed": 85500}
+
+    seen = []
+    monkeypatch.setattr("app.core.progress._channel", NS(get=lambda: lambda step, detail: seen.append(detail)))
+    done = _agent(monkeypatch, fine)
+    assert seen == ["Checking registered sales and rents", "Writing your answer"]
+    assert set(done["timing_ms"]) == {"agent_model", "agent_lookups", "agent_rewrite", "agent_cards"}
+    # "agent" itself marks the old agent's answers (answer_writer), so it is never used as a name here
+    assert "agent" not in done["timing_ms"]
