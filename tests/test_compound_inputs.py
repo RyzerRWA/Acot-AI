@@ -720,8 +720,8 @@ def test_portfolio_compares_matched_unit_categories_and_preserves_partial(monkey
     from app.answers.finance_calc import strategy_comparison
     q = "Split AED 3m across three apartments or purchase one?"
     plan = _strategy("portfolio_split", total_budget=(3000000, "AED 3m"), unit_count=(3, "three apartments"))
-    rows = [[dict(name="Oak", location_key="a", price=900000, median_rent_aed=54000, sales_count=22, rent_contracts=8)],
-            [dict(name="Elm", location_key="b", price=2500000, median_rent_aed=125000, sales_count=12, rent_contracts=9)]]
+    rows = [[dict(name="Oak", location_key="a", price=900000, median_rent_aed=54000, gross_yield_pct=6.0, sales_count=22, rent_contracts=8)],
+            [dict(name="Elm", location_key="b", price=2500000, median_rent_aed=125000, gross_yield_pct=5.0, sales_count=12, rent_contracts=9)]]
     def matching_rows(filters, **kwargs):
         assert filters["property_types"] == ["apartment"] and filters["ready_only"]
         assert filters["max_price"] == (1000000 if filters["bedrooms"] == 0 else 3000000)

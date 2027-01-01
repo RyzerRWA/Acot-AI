@@ -298,10 +298,10 @@ def test_area_metrics_use_recorded_sales_and_rental_contracts(monkeypatch):
 
     def records(sql, params):
         assert "public.propai_sales" in sql and "public.propai_rents" in sql
-        assert "development_status = 'Existing'" in sql and params == ("AREA", "AREA")
+        assert "development_status = 'Existing'" in sql and params == ("AREA",) * 3
         return [{
             "sales": 100, "prev_sales": 80, "psf": 1331, "prev_psf": 1200,
-            "median_price": 1000000, "median_rent": 75000,
+            "median_price": 1000000, "median_rent": 75000, "median_price_psf": 1000, "median_rent_psf": 75,
             "current_flat_psf": 1331, "old_flat_psf": 1000, "current_year": 2026,
         }]
 

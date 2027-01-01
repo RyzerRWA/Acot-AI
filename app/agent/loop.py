@@ -666,13 +666,6 @@ STEPS = {"records_query": "Checking registered sales and rents", "search_project
          "public_search": "Searching public sources"}
 
 
-# What the user reads while a lookup runs.
-STEPS = {"records_query": "Checking registered sales and rents", "search_projects": "Searching projects",
-         "project_details": "Reading the project's details", "find_agents": "Looking for agents",
-         "area_ranking": "Comparing areas", "developer_track_record": "Checking the developer's record",
-         "public_search": "Searching public sources"}
-
-
 async def run_agent(question: str, memory, llm, *, today=None) -> dict | None:
     """{"answer", "tools", "projects", "seconds"}. Always answers: on a timeout or error it answers from what it
     found so far (never the old pipeline)."""

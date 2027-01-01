@@ -332,7 +332,7 @@ def test_market_summary_uses_the_same_level_for_sales_and_rents(monkeypatch, lev
     from app.retrieval import propai_catalog
 
     def fetch(sql, params):
-        assert sql.count(f"upper({column})") == 2 and params == ("Harbour Point", "Harbour Point")
+        assert sql.count(f"upper({column})") == 3 and params == ("Harbour Point",) * 3
         return [{"sales": 102, "current_year": 2026}]
 
     monkeypatch.setattr(propai_catalog, "exact_sales_area", lambda _: ("Harbour Point", level))

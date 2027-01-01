@@ -216,7 +216,7 @@ def market_signals(official: str | tuple[str, str] | None) -> dict | None:
              from growth_sample where not current_window having count(*) >= 30) as old_flat_psf,
             extract(year from current_date)::int as current_year
         """,
-        (_param(sale_label, level), _param(label, level)),
+        (_param(sale_label, level), _param(label, level), _param(label, level)),
     )
     row = rows[0] if rows else {}
     if not row.get("sales"):
