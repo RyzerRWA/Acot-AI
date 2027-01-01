@@ -268,6 +268,16 @@ HOME_TYPES = "Apartment,Villa,Hotel Apartment,Stacked Townhouse"
 
 
 _COMMERCIAL = re.compile(r"\b(?:shops?|offices?|retail|commercial|warehouses?)\b", re.I)
+# "1-bed near shops", "close to my office": a place nearby, not the property the user asks about.
+_NEARBY = re.compile(r"\b(?:near(?:by)?|close to|next to|beside|opposite|(?:walk|walking distance|minutes?|mins?|drive|"
+                     r"commute)\s+(?:to|from))\s+(?:[\w'-]+\s+){0,3}?(?:shops?|offices?|retail|warehouses?)\b"
+                     r"|\b(?:shops?|offices?|retail)\s+(?:nearby|close by|within walking)\b", re.I)
+
+
+def _asks_commercial(question: str) -> bool:
+    return bool(_COMMERCIAL.search(_NEARBY.sub(" ", question or "")))
+
+
 _NEW_AND_RENEWAL = re.compile(r"\b(?:new|renew(?:al|ed|als)?)\b", re.I)
 _BEDROOM_ASK = re.compile(
     r"\b(?:studios?|bedrooms?|1[\s-]?beds?|2[\s-]?beds?|one[\s-]?bedrooms?|two[\s-]?bedrooms?)\b", re.I)
@@ -291,7 +301,7 @@ def _fit_question_scope(spec: dict, question: str) -> str:
     groups = spec.setdefault("group_by", [])
     bedroom_scope = any(isinstance(item, dict) and item.get("field") == "bedrooms" for item in filters) \
         or "bedrooms" in groups or bool(_BEDROOM_ASK.search(text))
-    commercial = bool(_COMMERCIAL.search(text))
+    commercial = _asks_commercial(text)
     if bedroom_scope and not commercial:
         typed = next((item for item in filters if isinstance(item, dict) and item.get("field") == "property_type"), None)
         if typed is None:
@@ -445,7 +455,7 @@ async def _records_query(args: dict, ctx: dict) -> dict:
     if spec.get("places"):
         spec["places"] = places
     question = str(ctx.get("question") or "")
-    homes_only = False if _COMMERCIAL.search(question) else _homes_only(spec)
+    homes_only = False if _asks_commercial(question) else _homes_only(spec)
     scope_note = _fit_question_scope(spec, question)
     if "contract_type" in (spec.get("group_by") or []):
         ctx["contract_types_split"] = True
@@ -563,7 +573,7 @@ async def _records_query(args: dict, ctx: dict) -> dict:
             "gross_yield_pct is median rent per sq ft divided by median price per sq ft, ready homes only, "
             "part-share sales left out. Quote gross_yield_pct together with rent_per_sqft and price_per_sqft. "
             "Do not divide typical_annual_rent by typical_price.")
-    if ctx.get("contract_types_split") and mode == "aggregate":
+    if mode == "aggregate" and "contract_type" in (spec.get("group_by") or []):
         overall_spec = {**spec, "group_by": [g for g in (spec.get("group_by") or []) if g != "contract_type"]}
         try:
             overall_sql, overall_params = await asyncio.to_thread(engine.compile_spec, overall_spec, today)
