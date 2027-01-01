@@ -308,3 +308,16 @@ def test_a_bedroom_breakdown_keeps_unknown_rows_and_the_same_overall_total(monke
     assert out["bedroom_reconciliation"]["counts_match"] is True
     assert {"field": "property_type", "op": "in", "value": tools.HOME_TYPES} in seen[0]["filters"]
     assert seen[1]["group_by"] == []
+
+
+def test_the_user_sees_each_step_and_the_times_are_kept(monkeypatch):
+    async def fine(name, args, ctx):
+        return {"ok": True, "median_rent_aed": 85500}
+
+    seen = []
+    monkeypatch.setattr("app.core.progress._channel", NS(get=lambda: lambda step, detail: seen.append(detail)))
+    done = _agent(monkeypatch, fine)
+    assert seen == ["Checking registered sales and rents", "Writing your answer"]
+    assert set(done["timing_ms"]) == {"agent_model", "agent_lookups", "agent_rewrite", "agent_cards"}
+    # "agent" itself marks the old agent's answers (answer_writer), so it is never used as a name here
+    assert "agent" not in done["timing_ms"]

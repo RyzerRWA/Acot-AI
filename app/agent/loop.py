@@ -378,34 +378,52 @@ def rule_problems(answer: str) -> list[str]:
     return problems
 
 
+def _quoted_yields(answer: str, ctx: dict) -> list[dict]:
+    """The yield rows whose percentage the answer quotes; areas it never mentions owe nothing."""
+    shown = {float(x) for x in re.findall(r"(\d+(?:\.\d+)?)\s*%", answer or "")}
+    return [row for row in ctx.get("yield_rows") or []
+            if None not in (row.get("rent_per_sqft"), row.get("price_per_sqft"), row.get("gross_yield_pct"))
+            and float(row["gross_yield_pct"]) in shown]
+
+
+def _shows_rates(answer: str, row: dict) -> bool:
+    compact = (answer or "").replace(",", "")
+    return all(re.search(rf"(?<![\d.]){re.escape(f'{float(row[k]):.1f}')}(?!\d)", compact)
+               for k in ("rent_per_sqft", "price_per_sqft"))
+
+
+_PAYMENT_PLAN = re.compile(r"payment[\s-]*(?:plan|schedule)|instal?lments?|milestones?"
+                           r"|\b(?:booking|construction)\b.*\bhandover\b", re.I | re.S)
+
+
 def evidence_problems(answer: str, ctx: dict) -> list[str]:
     """Figures the model can recompute the wrong way even when every number came from a tool."""
     problems = []
     text = answer or ""
     if re.search(r"\b(?:strong|high|robust)\s+demand\b", text, re.I) and not ctx.get("contract_types_split"):
         problems.append('contract counts are recorded rental activity; say "recorded rental activity" unless new and renewal contracts were separated')
+    true_yields = {float(r["gross_yield_pct"]) for r in ctx.get("yield_rows") or [] if r.get("gross_yield_pct") is not None}
     for row in ctx.get("yield_rows") or []:
         price, rent, yielded = row.get("typical_price"), row.get("typical_annual_rent"), row.get("gross_yield_pct")
         if not price or not rent or yielded is None:
             continue
         wrong = round(100 * float(rent) / float(price), 2)
-        if abs(wrong - float(yielded)) <= 0.15:
+        if abs(wrong - float(yielded)) <= 0.15 or wrong in true_yields:
             continue
         if re.search(rf"\b{re.escape(f'{wrong:.2f}')}\s*%", text):
             problems.append(
                 f"{wrong:.2f}% is typical rent divided by typical price. Quote gross_yield_pct {yielded}% "
                 f"from rent per sq ft {row.get('rent_per_sqft')} / price per sq ft {row.get('price_per_sqft')}.")
-        rent_psf, price_psf = row.get("rent_per_sqft"), row.get("price_per_sqft")
-        if rent_psf is None or price_psf is None or "sq ft" not in text.lower():
-            continue
-        if f"{float(rent_psf):.1f}" not in text or f"{float(price_psf):.1f}" not in text:
+    for row in _quoted_yields(text, ctx):
+        if "sq ft" in text.lower() and not _shows_rates(text, row):
             problems.append(
-                f"quote the yield rates with one decimal: rent per sq ft {float(rent_psf):.1f} / "
-                f"price per sq ft {float(price_psf):.1f}, which give {yielded}%.")
+                f"quote the yield rates with one decimal: rent per sq ft {float(row['rent_per_sqft']):.1f} / "
+                f"price per sq ft {float(row['price_per_sqft']):.1f}, which give {row['gross_yield_pct']}%.")
     question = str(ctx.get("question") or "")
     compact = text.replace(",", "")
+    written = user_numbers(text)
     for amount in user_numbers(question):
-        if amount >= 10_000 and str(int(amount)) not in compact and f"{amount / 1_000_000:g}" not in text.lower():
+        if amount >= 10_000 and amount not in written:
             problems.append(f"keep the user's figure AED {amount:,.0f} in the answer and label any later retrieved figure separately")
             break
     asked_net = bool(re.search(r"\bnet\b.{0,20}\byield\b|\byield\b.{0,20}\bnet\b", question, re.I))
@@ -417,7 +435,7 @@ def evidence_problems(answer: str, ctx: dict) -> list[str]:
         if calc.get("operation") == "payment_plan" and calc.get("status") == "conflict" and str(int(calc.get("total_pct") or 0)) not in compact:
             problems.append(f"the payment-plan milestones add up to {calc.get('total_pct')}%, not 100%")
     pcts = [float(x) for x in re.findall(r"(\d+(?:\.\d+)?)\s*%", question)]
-    if len(pcts) >= 3 and abs(sum(pcts) - 100) > 0.5 and str(int(round(sum(pcts)))) not in compact:
+    if _PAYMENT_PLAN.search(question) and len(pcts) >= 3 and abs(sum(pcts) - 100) > 0.5 and str(int(round(sum(pcts)))) not in compact:
         problems.append(f"the stated payment-plan percentages add up to {sum(pcts):g}%, not 100%")
     recon = ctx.get("bedroom_reconciliation") or {}
     if recon and recon.get("counts_match") is False:
@@ -445,27 +463,24 @@ def pin_yield_basis(answer: str, ctx: dict) -> str:
     """If the written rates were rounded, restore the tool's one-decimal rent and price per sq ft."""
     from decimal import ROUND_HALF_UP, Decimal
 
-    rows = [row for row in (ctx.get("yield_rows") or [])
-            if row.get("rent_per_sqft") is not None and row.get("price_per_sqft") is not None]
-    missing = [row for row in rows
-               if f"{float(row['rent_per_sqft']):.1f}" not in (answer or "")
-               or f"{float(row['price_per_sqft']):.1f}" not in (answer or "")]
-    if not answer or not missing:
+    missing = [row for row in _quoted_yields(answer, ctx) if not _shows_rates(answer, row)]
+    if not missing:
         return answer
     if len(missing) == 1:
         row = missing[0]
         for raw in (row["rent_per_sqft"], row["price_per_sqft"]):
-            shown = f"{float(raw):.1f}"
-            whole = str(int(Decimal(str(raw)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)))
-            if whole != shown:
-                answer = re.sub(rf"(?<![\d.]){re.escape(whole)}(?![\d.])", shown, answer)
-        if f"{float(row['rent_per_sqft']):.1f}" in answer and f"{float(row['price_per_sqft']):.1f}" in answer:
+            whole = int(Decimal(str(raw)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+            # Only a figure written as money or a rate: "63 sales" and "AED 63,000" stay as they are.
+            number = rf"(?:{whole:,}|{whole})(?![\d,.]*\d)"
+            answer = re.sub(rf"(?<=AED ){number}|(?<![\d.,]){number}(?=\s*(?:AED|/|per)\s*(?:per\s*)?sq)",
+                            f"{float(raw):,.1f}", answer, flags=re.I)
+        if _shows_rates(answer, row):
             return answer
     bits = []
     for row in missing[:4]:
         name = row.get("community") or row.get("project") or row.get("place") or "This yield"
-        bits.append(f"{name}: {float(row['rent_per_sqft']):.1f} rent per sq ft / "
-                    f"{float(row['price_per_sqft']):.1f} price per sq ft = {row.get('gross_yield_pct')}%.")
+        bits.append(f"{name}: {float(row['rent_per_sqft']):,.1f} rent per sq ft / "
+                    f"{float(row['price_per_sqft']):,.1f} price per sq ft = {row.get('gross_yield_pct')}%.")
     return answer.rstrip() + "\n\nYield basis: " + " ".join(bits)
 
 
@@ -644,10 +659,18 @@ async def _closing_answer(llm, messages: list, ctx: dict) -> str:
     return averages.fill(pin_yield_basis(answer, ctx), ctx) or WAIT_REPLY
 
 
+# What the user reads while a lookup runs.
+STEPS = {"records_query": "Checking registered sales and rents", "search_projects": "Searching projects",
+         "project_details": "Reading the project's details", "find_agents": "Looking for agents",
+         "area_ranking": "Comparing areas", "developer_track_record": "Checking the developer's record",
+         "public_search": "Searching public sources"}
+
+
 async def run_agent(question: str, memory, llm, *, today=None) -> dict | None:
     """{"answer", "tools", "projects", "seconds"}. Always answers: on a timeout or error it answers from what it
     found so far (never the old pipeline)."""
     from app.answers.turn_resolve import market_today
+    from app.core.progress import report
 
     started = time.monotonic()
     earlier = " ".join(str(t.get("user_question") or t.get("question") or "") for t in (getattr(memory, "turns", None) or [])[-8:])
@@ -670,6 +693,11 @@ async def run_agent(question: str, memory, llm, *, today=None) -> dict | None:
         messages[0]["content"] += ("\n\nAmounts in the current question (quote these as the user's budget, never "
                                    "another figure): " + ", ".join(f"AED {v:,.0f}" for v in amounts))
     used, calls = [], 0
+    spent = {"agent_model": 0, "agent_lookups": 0, "agent_rewrite": 0, "agent_cards": 0}  # ms, saved with the answer
+
+    def since(at: float) -> int:
+        return round((time.monotonic() - at) * 1000)
+
     started = time.monotonic()
     try:
         async with asyncio.timeout(TIMEOUT_SECONDS):
@@ -677,7 +705,9 @@ async def run_agent(question: str, memory, llm, *, today=None) -> dict | None:
             for round_number in range(MAX_ROUNDS + 1):
                 last_round = (round_number == MAX_ROUNDS or calls >= MAX_CALLS
                               or (round_number and time.monotonic() - started > GATHER_SECONDS))
+                at = time.monotonic()
                 response = await _chat(llm, messages, tools=not last_round)
+                spent["agent_model"] += since(at)
                 message = response.choices[0].message
                 tool_calls = getattr(message, "tool_calls", None) or []
                 if not tool_calls:
@@ -731,7 +761,12 @@ async def run_agent(question: str, memory, llm, *, today=None) -> dict | None:
                     # A web search asked in the same round as database tools runs alongside them; it only
                     # needs to know the database was consulted.
                     ctx["database_checked"] = True
+                at = time.monotonic()
+                for step in dict.fromkeys(STEPS[p[0].function.name] for p in planned if p[0].function.name in STEPS):
+                    report("fetching", step)
                 results = await asyncio.gather(*(run(*p) for p in planned))
+                spent["agent_lookups"] += since(at)
+                report("writing", "Writing your answer")
                 for (call, args, _), result in zip(planned, results):
                     used.append({"tool": call.function.name, "args": args,
                                  "ok": result.get("ok") is not False, "empty": bool(result.get("empty"))})
@@ -750,7 +785,10 @@ async def run_agent(question: str, memory, llm, *, today=None) -> dict | None:
                              {"role": "user", "content": "Rewrite your answer fixing only this: " + "; ".join(problems)
                               + ". Use only numbers from the tool results; use the calculate tool's results for "
                                 "derived numbers. Keep everything else."}]
+                at = time.monotonic()
+                report("checking", "Checking the figures")
                 response = await _chat(llm, messages, tools=False)
+                spent["agent_rewrite"] = since(at)
                 first, answer = answer, format_aed((response.choices[0].message.content or "").strip())
                 if not answer:  # keep the first answer, minus any unverified figures
                     answer = first
@@ -789,9 +827,12 @@ async def run_agent(question: str, memory, llm, *, today=None) -> dict | None:
         pass
     seconds = round(time.monotonic() - started, 2)
     log.info("agent answered tools=%s seconds=%s", [u["tool"] for u in used], seconds)
+    at = time.monotonic()
     projects = await asyncio.to_thread(_shown_projects, answer, ctx)
     communities = await asyncio.to_thread(_shown_communities, answer, ctx, projects)
-    return {"answer": answer, "tools": used, "projects": projects, "communities": communities, "seconds": seconds}
+    spent["agent_cards"] = since(at)
+    return {"answer": answer, "tools": used, "projects": projects, "communities": communities, "seconds": seconds,
+            "timing_ms": spent}
 
 
 def enabled() -> bool:

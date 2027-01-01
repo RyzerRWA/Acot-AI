@@ -97,16 +97,25 @@ def _pct(part, whole):
     return round(part / whole * 100, 2) if whole else None
 
 
+_AMOUNT = r"(\d+(?:,\d{3})*(?:\.\d+)?)(?![\d,.]*\d)\s*(k\b)?"
+_RATE = r"\s*(?:AED\s*)?(?:%|psf\b|monthly|(?:/|per|an?|each|every)\s*(?:sq|square|month|m2|sqm))"  # not a yearly total
+_COST_LABEL = r"\s*(?:AED\s*)?(?:in\s+|for\s+)?(?:service charge|maintenance)"
+_RATED_COST = re.compile(rf"(?:service charges?|maintenance)[^\d.;?]{{0,20}}{_AMOUNT}{_RATE}"
+                         rf"|{_AMOUNT}{_RATE}[^\d,.;?]{{0,15}}(?:service charge|maintenance)", re.I)
+_RATED_NOTE = ("The user gave a cost as a rate (per sq ft, per month or %), and it is not included here. Say so, and ask "
+               "for the yearly AED amount; do not present this as the net yield after that cost.")
+
+
 def _stated_costs(question: str) -> dict:
     """Vacancy and yearly costs the user wrote in the question."""
     text = question or ""
     found = {}
-    if (match := re.search(r"(?:AED\s*)?(\d[\d,]*(?:\.\d+)?)\s*(?:in\s+)?service charges?|"
-                           r"service charges?\s*(?:of|:)?\s*(?:AED\s*)?(\d[\d,]*(?:\.\d+)?)", text, re.I)):
-        found["service_charge_aed"] = _num(match.group(1) or match.group(2))
-    if (match := re.search(r"(?:AED\s*)?(\d[\d,]*(?:\.\d+)?)\s*(?:in\s+)?maintenance|"
-                           r"maintenance(?:\s+expenses?)?\s*(?:of|:)?\s*(?:AED\s*)?(\d[\d,]*(?:\.\d+)?)", text, re.I)):
-        found["maintenance_aed"] = _num(match.group(1) or match.group(2))
+    for key, label in (("service_charge_aed", r"service charges?"), ("maintenance_aed", r"maintenance(?:\s+expenses?)?")):
+        # The figure after the label first: in "rent 80,000, service charge 12,000" the 80,000 is the rent.
+        match = re.search(rf"{label}\s*(?:of|is|are|at|:|=)?\s*(?:AED\s*)?{_AMOUNT}(?!{_RATE}|{_COST_LABEL})", text, re.I) \
+            or re.search(rf"{_AMOUNT}\s*(?:AED\s*)?(?:in\s+|for\s+)?{label}", text, re.I)
+        if match:
+            found[key] = _num(match.group(1)) * (1000 if match.group(2) else 1)
     if (match := re.search(r"(\d+(?:\.\d+)?)\s+months?\s+(?:of\s+)?vacan", text, re.I)):
         found["vacancy_months"] = _num(match.group(1))
     elif (match := re.search(r"\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+months?\s+(?:of\s+)?vacan", text, re.I)):
@@ -176,6 +185,8 @@ def _yield(args, ctx):
         out.update(breakdown)
         out["note"] = ("Net yield uses rent after vacancy, minus service charges and maintenance, divided by price. "
                        "Quote vacancy_loss_aed, collected_rent_aed, annual_expenses_aed, net_annual_income_aed and net_yield_pct.")
+    if not (service and maintenance) and _RATED_COST.search(str((ctx or {}).get("question") or "")):
+        out["note"] = _RATED_NOTE
     return out
 
 
