@@ -31,7 +31,8 @@ ALLOWANCE = int(os.getenv("MARKET_REFRESH_REQUESTS", "3000"))
 MANUAL_GAP = timedelta(minutes=10)  # a second manual run this soon is refused, so the button cannot burn the quota
 JOBS = ("sales", "rents", "projects")
 TABLE = {"sales": "propai_sales", "rents": "propai_rents", "projects": "propai_raw"}
-VIEWS = ("propai_project_prices", "propai_derived_projects", "propai_area_stats", "propai_master_stats")
+# In this order: the saved projects read the first two, and the area and community figures read the saved projects.
+VIEWS = ("propai_project_prices", "propai_derived_projects", "propai_projects_saved", "propai_area_stats", "propai_master_stats")
 LOCK_KEY = 7_201_126
 STALE_RUN = timedelta(hours=6)  # a "running" row older than this is a run that died with its process
 
@@ -66,6 +67,13 @@ def _backfill_embeddings() -> int:
     from scripts.embed_propai_tables import TABLES, embed_table
 
     return sum(embed_table(table, None) for table in TABLES)
+
+
+def _copy_photos() -> int:
+    _sync()  # puts scripts/ on the path
+    from scripts.propai_project_images import copy_missing
+
+    return copy_missing()
 
 
 def _ensure_table():
@@ -123,9 +131,14 @@ def _run(trigger: str, run_id: int, lock: psycopg.Connection):
         added = {j: _count(j) - before[j] for j in JOBS}
         if unfinished or not status_done or not communities_done:
             status = "partial"  # the request allowance or Prop-AI's rate limit stopped it; the next run carries on
+        try:  # before the views, which pick each community's cover
+            log.info("market refresh copied %s project photos", _copy_photos())
+        except Exception:  # the market data is still good; the next refresh tries the photos again
+            log.exception("market refresh photo copy failed")
+            status, error = "partial", "Market data refreshed, but new project photos could not be copied."
         for view in VIEWS:
             with _get_pool().connection() as c:
-                # These populated views have unique indexes in migrations 015/016.
+                # These populated views have unique indexes in migrations 015/016/026.
                 # Keep the previous snapshot readable while PostgreSQL builds the new one.
                 c.execute("set local lock_timeout = '10s'")
                 c.execute(f"refresh materialized view concurrently public.{view}")
@@ -134,7 +147,7 @@ def _run(trigger: str, run_id: int, lock: psycopg.Connection):
         except Exception:  # synced market data is usable; retry missing vectors during the next refresh
             log.exception("market refresh embedding backfill failed")
             status = "partial"
-            error = "Market data refreshed, but some embeddings could not be generated."
+            error = error or "Market data refreshed, but some embeddings could not be generated."
     except Exception as exc:  # noqa: BLE001 - recorded and shown in the admin, never silent
         log.exception("market refresh failed")
         status, error = "failed", str(exc)[:300]
