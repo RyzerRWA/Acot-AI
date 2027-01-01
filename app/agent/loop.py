@@ -528,10 +528,18 @@ async def _closing_answer(llm, messages: list, ctx: dict) -> str:
     return answer or WAIT_REPLY
 
 
+# What the user reads while a lookup runs.
+STEPS = {"records_query": "Checking registered sales and rents", "search_projects": "Searching projects",
+         "project_details": "Reading the project's details", "find_agents": "Looking for agents",
+         "area_ranking": "Comparing areas", "developer_track_record": "Checking the developer's record",
+         "public_search": "Searching public sources"}
+
+
 async def run_agent(question: str, memory, llm, *, today=None) -> dict | None:
     """{"answer", "tools", "projects", "seconds"}. Always answers: on a timeout or error it answers from what it
     found so far (never the old pipeline)."""
     from app.answers.turn_resolve import market_today
+    from app.core.progress import report
 
     started = time.monotonic()
     earlier = " ".join(str(t.get("user_question") or t.get("question") or "") for t in (getattr(memory, "turns", None) or [])[-8:])
@@ -546,6 +554,11 @@ async def run_agent(question: str, memory, llm, *, today=None) -> dict | None:
         messages[0]["content"] += ("\n\nAmounts in the current question (quote these as the user's budget, never "
                                    "another figure): " + ", ".join(f"AED {v:,.0f}" for v in amounts))
     used, calls = [], 0
+    spent = {"agent_model": 0, "agent_lookups": 0, "agent_rewrite": 0, "agent_cards": 0}  # ms, saved with the answer
+
+    def since(at: float) -> int:
+        return round((time.monotonic() - at) * 1000)
+
     started = time.monotonic()
     try:
         async with asyncio.timeout(TIMEOUT_SECONDS):
@@ -553,7 +566,9 @@ async def run_agent(question: str, memory, llm, *, today=None) -> dict | None:
             for round_number in range(MAX_ROUNDS + 1):
                 last_round = (round_number == MAX_ROUNDS or calls >= MAX_CALLS
                               or (round_number and time.monotonic() - started > GATHER_SECONDS))
+                at = time.monotonic()
                 response = await _chat(llm, messages, tools=not last_round)
+                spent["agent_model"] += since(at)
                 message = response.choices[0].message
                 tool_calls = getattr(message, "tool_calls", None) or []
                 if not tool_calls:
@@ -607,7 +622,12 @@ async def run_agent(question: str, memory, llm, *, today=None) -> dict | None:
                     # A web search asked in the same round as database tools runs alongside them; it only
                     # needs to know the database was consulted.
                     ctx["database_checked"] = True
+                at = time.monotonic()
+                for step in dict.fromkeys(STEPS[p[0].function.name] for p in planned if p[0].function.name in STEPS):
+                    report("fetching", step)
                 results = await asyncio.gather(*(run(*p) for p in planned))
+                spent["agent_lookups"] += since(at)
+                report("writing", "Writing your answer")
                 for (call, args, _), result in zip(planned, results):
                     used.append({"tool": call.function.name, "args": args,
                                  "ok": result.get("ok") is not False, "empty": bool(result.get("empty"))})
@@ -626,7 +646,10 @@ async def run_agent(question: str, memory, llm, *, today=None) -> dict | None:
                              {"role": "user", "content": "Rewrite your answer fixing only this: " + "; ".join(problems)
                               + ". Use only numbers from the tool results; use the calculate tool's results for "
                                 "derived numbers. Keep everything else."}]
+                at = time.monotonic()
+                report("checking", "Checking the figures")
                 response = await _chat(llm, messages, tools=False)
+                spent["agent_rewrite"] = since(at)
                 first, answer = answer, format_aed((response.choices[0].message.content or "").strip())
                 if not answer:  # keep the first answer, minus any unverified figures
                     answer = first
@@ -664,9 +687,12 @@ async def run_agent(question: str, memory, llm, *, today=None) -> dict | None:
         pass
     seconds = round(time.monotonic() - started, 2)
     log.info("agent answered tools=%s seconds=%s", [u["tool"] for u in used], seconds)
+    at = time.monotonic()
     projects = await asyncio.to_thread(_shown_projects, answer, ctx)
     communities = await asyncio.to_thread(_shown_communities, answer, ctx, projects)
-    return {"answer": answer, "tools": used, "projects": projects, "communities": communities, "seconds": seconds}
+    spent["agent_cards"] = since(at)
+    return {"answer": answer, "tools": used, "projects": projects, "communities": communities, "seconds": seconds,
+            "timing_ms": spent}
 
 
 def enabled() -> bool:

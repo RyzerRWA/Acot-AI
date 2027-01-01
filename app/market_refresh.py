@@ -31,7 +31,8 @@ ALLOWANCE = int(os.getenv("MARKET_REFRESH_REQUESTS", "3000"))
 MANUAL_GAP = timedelta(minutes=10)  # a second manual run this soon is refused, so the button cannot burn the quota
 JOBS = ("sales", "rents", "projects")
 TABLE = {"sales": "propai_sales", "rents": "propai_rents", "projects": "propai_raw"}
-VIEWS = ("propai_project_prices", "propai_derived_projects", "propai_area_stats", "propai_master_stats")
+# In this order: the saved projects read the first two, and the area and community figures read the saved projects.
+VIEWS = ("propai_project_prices", "propai_derived_projects", "propai_projects_saved", "propai_area_stats", "propai_master_stats")
 LOCK_KEY = 7_201_126
 STALE_RUN = timedelta(hours=6)  # a "running" row older than this is a run that died with its process
 
@@ -137,7 +138,7 @@ def _run(trigger: str, run_id: int, lock: psycopg.Connection):
             status, error = "partial", "Market data refreshed, but new project photos could not be copied."
         for view in VIEWS:
             with _get_pool().connection() as c:
-                # These populated views have unique indexes in migrations 015/016.
+                # These populated views have unique indexes in migrations 015/016/026.
                 # Keep the previous snapshot readable while PostgreSQL builds the new one.
                 c.execute("set local lock_timeout = '10s'")
                 c.execute(f"refresh materialized view concurrently public.{view}")
